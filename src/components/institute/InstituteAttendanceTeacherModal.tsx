@@ -66,7 +66,7 @@ export default function InstituteAttendanceTeacherModal({
     };
   };
 
-  // Detect current teacher device GPS
+  // Detect current teacher device GPS (high accuracy with indoor network fallback)
   const handleDetectGps = () => {
     if (!navigator.geolocation) {
       setGpsError('Geolocation is not supported by your browser.');
@@ -80,14 +80,30 @@ export default function InstituteAttendanceTeacherModal({
         setInstituteLng(Number(pos.coords.longitude.toFixed(6)));
         setGpsDetecting(false);
       },
-      (err) => {
-        console.warn('GPS detection failed:', err);
-        setGpsError('Could not get precise GPS location. Using default institute coordinates.');
-        setGpsDetecting(false);
+      () => {
+        // Fallback for indoor desktop/Mac/Safari browsers
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            setInstituteLat(Number(pos.coords.latitude.toFixed(6)));
+            setInstituteLng(Number(pos.coords.longitude.toFixed(6)));
+            setGpsDetecting(false);
+          },
+          (err) => {
+            console.warn('GPS detection failed:', err);
+            setGpsError('Could not get device GPS. Please allow location access or enter coordinates manually.');
+            setGpsDetecting(false);
+          },
+          { enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 }
+        );
       },
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 6000, maximumAge: 30000 }
     );
   };
+
+  // Auto-detect classroom GPS on modal open so coords don't default to New Delhi
+  useEffect(() => {
+    handleDetectGps();
+  }, []);
 
   // Start attendance session
   const handleStartSession = async () => {

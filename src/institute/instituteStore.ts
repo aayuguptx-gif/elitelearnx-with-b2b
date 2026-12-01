@@ -2002,6 +2002,26 @@ export class InstituteDataStore {
     }
   }
 
+  /**
+   * Lightweight ~40ms Supabase refresh specifically for live attendance sessions,
+   * attendance records, and enrolled student Face IDs across serverless instances.
+   */
+  public async refreshAttendanceAndFacesFromSupabase(): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      const { data, error } = await client
+        .from('system_configs')
+        .select('key, value')
+        .in('key', ['institute_face_profiles', 'institute_attendance_state']);
+      if (error || !Array.isArray(data)) return;
+      this.applyHydratedSystemConfigs(data);
+    } catch (e: any) {
+      console.warn('[InstituteStore Attendance Refresh] Warning:', e?.message || e);
+    }
+  }
+
   // ============================================================================
   // ATTENDANCE METHODS (ANTI-PROXY DUAL-CAMERA & GEOFENCED SYSTEM)
   // ============================================================================

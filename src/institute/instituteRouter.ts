@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import crypto from 'crypto';
-import { supabase } from '../lib/supabase';
+import { supabase, USE_SUPABASE } from '../lib/supabase';
 import { hashPassword, verifyPassword } from '../utils/password';
 import { sanitizeUserForClient } from '../utils/userSerializer';
 import { validateStrongPassword } from '../utils/validation';
@@ -1292,219 +1292,287 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       const identifier = String(loginIdOrEmail).trim();
       const identifierLower = identifier.toLowerCase();
       const identifierUpper = identifier.toUpperCase();
-      const members = instituteStore.getMembers();
-      const institutes = instituteStore.getInstitutes();
+      const rawPassword = String(password).trim();
 
-      // Step 1: Match by unique Institute Login ID (e.g., ELX-INST-TCH-001 or ELX-INST-STU-0001 or ELX-INST-ADMIN)
-      let matchedMember = members.find(
-        m => m.status !== 'deleted' && m.loginId && m.loginId.toLowerCase() === identifierLower
-      );
+      const resolveAndVerifyLogin = async (): Promise<{
+        errorStatus?: number;
+        errorBody?: any;
+        matchedMember?: any;
+        targetUser?: any;
+        usersMutated: boolean;
+        membersMutated: boolean;
+      }> => {
+        const members = instituteStore.getMembers();
+        const institutes = instituteStore.getInstitutes();
 
-      // Check director login ID pattern directly if not matched: e.g. ELX-PC-ADMIN or ADMIN-PC
-      if (!matchedMember) {
-        const instByCode = institutes.find(i => {
-          const codeUpper = (i.code || '').toUpperCase();
-          return Boolean(codeUpper) && (
-            identifierUpper === `ELX-${codeUpper}-ADMIN` ||
-            identifierUpper === `ADMIN-${codeUpper}` ||
-            identifierUpper === `ELX-${codeUpper}`
-          );
-        });
-        if (instByCode) {
-          matchedMember = members.find(m => m.instituteId === instByCode.id && m.role === 'institute_admin') || {
-            id: `mem-admin-${instByCode.id}`,
-            instituteId: instByCode.id,
-            userId: instByCode.ownerUserId || `usr-admin-${instByCode.id}`,
-            role: 'institute_admin',
-            name: instByCode.ownerName || instByCode.name || 'Institute Director',
-            email: instByCode.contactEmail,
-            loginId: `ELX-${(instByCode.code || '').toUpperCase()}-ADMIN`,
-            status: 'active',
-            mustResetPassword: false
-          } as any;
-        }
-      }
-
-      // Step 2: Match by unique Email address
-      if (!matchedMember) {
-        const emailMatches = members.filter(
-          m => m.status !== 'deleted' && m.email && m.email.toLowerCase() === identifierLower
+        // Step 1: Match by unique Institute Login ID
+        let matchedMember = members.find(
+          m => m.status !== 'deleted' && m.loginId && m.loginId.toLowerCase() === identifierLower
         );
-        if (emailMatches.length > 1) {
-          const uniqueInstituteIds = Array.from(new Set(emailMatches.map(m => m.instituteId)));
-          if (uniqueInstituteIds.length > 1) {
-            return res.status(400).json({
-              success: false,
-              error:
-                'This email is linked to multiple institute profiles. Please sign in using your unique Institute Login ID (e.g. ELX-XXXX-TCH-0001) to access the correct institute.'
-            });
-          } else {
-            matchedMember = emailMatches.find(m => m.role === 'institute_admin') || emailMatches[0];
-          }
-        } else if (emailMatches.length === 1) {
-          matchedMember = emailMatches[0];
-        } else {
-          // Check if email matches institute director contactEmail
-          const instByEmail = institutes.find(i => i.contactEmail && i.contactEmail.toLowerCase().trim() === identifierLower);
-          if (instByEmail) {
-            matchedMember = {
-              id: `mem-admin-${instByEmail.id}`,
-              instituteId: instByEmail.id,
-              userId: instByEmail.ownerUserId || `usr-admin-${instByEmail.id}`,
+
+        // Check director login ID pattern directly if not matched
+        if (!matchedMember) {
+          const instByCode = institutes.find(i => {
+            const codeUpper = (i.code || '').toUpperCase();
+            return Boolean(codeUpper) && (
+              identifierUpper === `ELX-${codeUpper}-ADMIN` ||
+              identifierUpper === `ADMIN-${codeUpper}` ||
+              identifierUpper === `ELX-${codeUpper}`
+            );
+          });
+          if (instByCode) {
+            matchedMember = members.find(m => m.instituteId === instByCode.id && m.role === 'institute_admin') || {
+              id: `mem-admin-${instByCode.id}`,
+              instituteId: instByCode.id,
+              userId: instByCode.ownerUserId || `usr-admin-${instByCode.id}`,
               role: 'institute_admin',
-              name: instByEmail.ownerName || instByEmail.name || 'Institute Director',
-              email: instByEmail.contactEmail,
-              loginId: `ELX-${(instByEmail.code || '').toUpperCase()}-ADMIN`,
+              name: instByCode.ownerName || instByCode.name || 'Institute Director',
+              email: instByCode.contactEmail,
+              loginId: `ELX-${(instByCode.code || '').toUpperCase()}-ADMIN`,
               status: 'active',
               mustResetPassword: false
             } as any;
           }
         }
-      }
 
-      if (matchedMember && matchedMember.status === 'suspended') {
-        return res.status(403).json({
-          success: false,
-          error: 'Your institute account is currently suspended. Please contact your institute administrator.'
-        });
-      }
-
-      const users = serverDb.getUsers();
-      let usersMutated = false;
-      let membersMutated = false;
-      let targetUser = matchedMember
-        ? users.find((u: any) => u.id === matchedMember.userId || (u.email && u.email.toLowerCase() === (matchedMember.email || '').toLowerCase()))
-        : users.find((u: any) => u.email && u.email.toLowerCase() === identifier.toLowerCase());
-
-      const inst = matchedMember
-        ? institutes.find(i => i.id === matchedMember.instituteId)
-        : institutes.find(i => i.contactEmail && i.contactEmail.toLowerCase() === identifierLower);
-
-      // Auto-heal missing target user for institute member or director
-      if (!targetUser) {
-        if (matchedMember) {
-          const newUid = matchedMember.userId || genId('usr');
-          if (matchedMember.userId !== newUid) {
-            matchedMember.userId = newUid;
-            instituteStore.setMembers(members);
-            membersMutated = true;
+        // Step 2: Match by unique Email address
+        if (!matchedMember) {
+          const emailMatches = members.filter(
+            m => m.status !== 'deleted' && m.email && m.email.toLowerCase() === identifierLower
+          );
+          if (emailMatches.length > 1) {
+            const uniqueInstituteIds = Array.from(new Set(emailMatches.map(m => m.instituteId)));
+            if (uniqueInstituteIds.length > 1) {
+              return {
+                errorStatus: 400,
+                errorBody: {
+                  success: false,
+                  error:
+                    'This email is linked to multiple institute profiles. Please sign in using your unique Institute Login ID (e.g. ELX-XXXX-TCH-0001) to access the correct institute.'
+                },
+                usersMutated: false,
+                membersMutated: false
+              };
+            }
+            matchedMember = emailMatches.find(m => m.role === 'institute_admin') || emailMatches[0];
+          } else if (emailMatches.length === 1) {
+            matchedMember = emailMatches[0];
+          } else {
+            const instByEmail = institutes.find(i => i.contactEmail && i.contactEmail.toLowerCase().trim() === identifierLower);
+            if (instByEmail) {
+              matchedMember = {
+                id: `mem-admin-${instByEmail.id}`,
+                instituteId: instByEmail.id,
+                userId: instByEmail.ownerUserId || `usr-admin-${instByEmail.id}`,
+                role: 'institute_admin',
+                name: instByEmail.ownerName || instByEmail.name || 'Institute Director',
+                email: instByEmail.contactEmail,
+                loginId: `ELX-${(instByEmail.code || '').toUpperCase()}-ADMIN`,
+                status: 'active',
+                mustResetPassword: false
+              } as any;
+            }
           }
-          targetUser = {
-            id: newUid,
-            name: matchedMember.name || 'Institute Member',
-            email: matchedMember.email || `${matchedMember.loginId.toLowerCase()}@institute.local`,
-            role: matchedMember.role === 'institute_admin' ? 'admin' : 'user',
-            plan: 'Free' as any,
-            createdAt: matchedMember.createdAt || new Date().toISOString(),
-            creditsRemaining: 10,
-            signupBonusGranted: true,
-            onboardingCompleted: true
-          };
-          users.push(targetUser);
-          serverDb.setUsers(users);
-          usersMutated = true;
-        } else if (inst) {
-          const ownerUid = inst.ownerUserId || genId('usr');
-          inst.ownerUserId = ownerUid;
-          targetUser = {
-            id: ownerUid,
-            name: inst.ownerName || inst.name || 'Institute Director',
-            email: inst.contactEmail,
-            role: 'user' as any,
-            plan: 'Free' as any,
-            createdAt: inst.createdAt || new Date().toISOString(),
-            creditsRemaining: 50,
-            signupBonusGranted: true,
-            onboardingCompleted: true
-          };
-          users.push(targetUser);
-          serverDb.setUsers(users);
-          usersMutated = true;
-        } else if (identifierLower === 'ayusheditz63@gmail.com' || isAdmin(identifierLower)) {
-          targetUser = {
-            id: 'admin-id',
-            name: 'Ayush Admin',
-            email: identifierLower,
-            role: 'admin' as any,
-            plan: 'Lifetime' as any,
-            createdAt: new Date().toISOString(),
-            creditsRemaining: 500,
-            signupBonusGranted: true,
-            onboardingCompleted: true
-          };
-          users.push(targetUser);
-          serverDb.setUsers(users);
-          usersMutated = true;
         }
-      }
 
-      if (!targetUser) {
-        return res.status(401).json({ success: false, error: 'Invalid credentials.' });
-      }
+        if (matchedMember && matchedMember.status === 'suspended') {
+          return {
+            errorStatus: 403,
+            errorBody: {
+              success: false,
+              error: 'Your institute account is currently suspended. Please contact your institute administrator.'
+            },
+            usersMutated: false,
+            membersMutated: false
+          };
+        }
 
-      // Strict Password Verification (Salted scrypt; legacy unhashed accounts can only adopt explicit non-default override once)
-      let isValidPassword = false;
-      const rawPassword = String(password).trim();
+        const users = serverDb.getUsers();
+        let usersMutated = false;
+        let membersMutated = false;
 
-      if (targetUser.passwordHash) {
-        const verification = verifyPassword(rawPassword, targetUser.passwordHash);
-        if (verification.valid) {
-          isValidPassword = true;
-          if (verification.needsUpgrade) {
-            targetUser.passwordHash = hashPassword(rawPassword);
+        // Collect all matching user candidates (prefer exact userId + hashed password)
+        const candidateUsers: any[] = [];
+        if (matchedMember) {
+          const byId = users.filter((u: any) => u.id === matchedMember.userId);
+          const mEmailLower = (matchedMember.email || '').trim().toLowerCase();
+          const byEmail = mEmailLower
+            ? users.filter((u: any) => u.email && u.email.trim().toLowerCase() === mEmailLower && u.id !== matchedMember.userId)
+            : [];
+          candidateUsers.push(...byId, ...byEmail);
+        } else {
+          candidateUsers.push(
+            ...users.filter((u: any) => u.email && u.email.trim().toLowerCase() === identifierLower)
+          );
+        }
+        // Sort so users with passwordHash come first
+        candidateUsers.sort((a, b) => (b.passwordHash ? 1 : 0) - (a.passwordHash ? 1 : 0));
+
+        let targetUser = candidateUsers[0];
+        const inst = matchedMember
+          ? institutes.find(i => i.id === matchedMember.instituteId)
+          : institutes.find(i => i.contactEmail && i.contactEmail.toLowerCase() === identifierLower);
+
+        // Auto-heal missing target user for institute member or director
+        if (!targetUser) {
+          if (matchedMember) {
+            const newUid = matchedMember.userId || genId('usr');
+            if (matchedMember.userId !== newUid) {
+              matchedMember.userId = newUid;
+              instituteStore.setMembers(members);
+              membersMutated = true;
+            }
+            targetUser = {
+              id: newUid,
+              name: matchedMember.name || 'Institute Member',
+              email: matchedMember.email || `${matchedMember.loginId.toLowerCase()}@institute.local`,
+              role: matchedMember.role === 'institute_admin' ? 'admin' : 'user',
+              plan: 'Free' as any,
+              createdAt: matchedMember.createdAt || new Date().toISOString(),
+              creditsRemaining: 10,
+              signupBonusGranted: true,
+              onboardingCompleted: true
+            };
+            users.push(targetUser);
+            serverDb.setUsers(users);
+            usersMutated = true;
+          } else if (inst) {
+            const ownerUid = inst.ownerUserId || genId('usr');
+            inst.ownerUserId = ownerUid;
+            targetUser = {
+              id: ownerUid,
+              name: inst.ownerName || inst.name || 'Institute Director',
+              email: inst.contactEmail,
+              role: 'user' as any,
+              plan: 'Free' as any,
+              createdAt: inst.createdAt || new Date().toISOString(),
+              creditsRemaining: 50,
+              signupBonusGranted: true,
+              onboardingCompleted: true
+            };
+            users.push(targetUser);
+            serverDb.setUsers(users);
+            usersMutated = true;
+          } else if (identifierLower === 'ayusheditz63@gmail.com' || isAdmin(identifierLower)) {
+            targetUser = {
+              id: 'admin-id',
+              name: 'Ayush Admin',
+              email: identifierLower,
+              role: 'admin' as any,
+              plan: 'Lifetime' as any,
+              createdAt: new Date().toISOString(),
+              creditsRemaining: 500,
+              signupBonusGranted: true,
+              onboardingCompleted: true
+            };
+            users.push(targetUser);
             serverDb.setUsers(users);
             usersMutated = true;
           }
         }
-      }
 
-      if (!isValidPassword && inst && matchedMember) {
-        const customStudentPass = (inst.defaultStudentPassword || 'Student@123').trim();
-        const customTeacherPass = (inst.defaultTeacherPassword || 'Teacher@123').trim();
-
-        if (matchedMember.role === 'institute_student') {
-          if (rawPassword === customStudentPass || rawPassword === 'Student@123') isValidPassword = true;
-        } else if (matchedMember.role === 'teacher' || matchedMember.role === 'institute_admin') {
-          if (rawPassword === customTeacherPass || rawPassword === 'Teacher@123') isValidPassword = true;
+        if (!targetUser) {
+          return {
+            errorStatus: 401,
+            errorBody: { success: false, error: 'Invalid credentials.' },
+            usersMutated,
+            membersMutated
+          };
         }
 
-        if (isValidPassword) {
-          targetUser.passwordHash = hashPassword(rawPassword);
-          serverDb.setUsers(users);
-          usersMutated = true;
-          matchedMember.mustResetPassword = true;
-          instituteStore.setMembers(members);
-          membersMutated = true;
-        }
-      }
-
-      // Supabase Auth fallback for institute members/directors
-      if (!isValidPassword) {
-        const candidateEmail = targetUser.email || matchedMember?.email || (identifier.includes('@') ? identifier : undefined);
-        if (candidateEmail && (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL)) {
-          try {
-            const { data: sbAuth, error: sbErr } = await supabase.auth.signInWithPassword({
-              email: candidateEmail,
-              password: rawPassword
-            });
-            if (!sbErr && sbAuth?.user) {
+        let isValidPassword = false;
+        const usersToCheck = candidateUsers.length > 0 ? candidateUsers : [targetUser];
+        for (const cand of usersToCheck) {
+          if (cand.passwordHash) {
+            const verification = verifyPassword(rawPassword, cand.passwordHash);
+            if (verification.valid) {
               isValidPassword = true;
-              targetUser.passwordHash = hashPassword(rawPassword);
-              if (matchedMember && matchedMember.userId !== targetUser.id) {
-                matchedMember.userId = targetUser.id;
+              targetUser = cand;
+              if (verification.needsUpgrade) {
+                cand.passwordHash = hashPassword(rawPassword);
+                serverDb.setUsers(users);
+                usersMutated = true;
+              }
+              if (matchedMember && matchedMember.userId !== cand.id) {
+                matchedMember.userId = cand.id;
                 instituteStore.setMembers(members);
                 membersMutated = true;
               }
-              serverDb.setUsers(users);
-              usersMutated = true;
+              break;
             }
-          } catch (e) {}
+          }
         }
+
+        if (!isValidPassword && inst && matchedMember) {
+          const customStudentPass = (inst.defaultStudentPassword || 'Student@123').trim();
+          const customTeacherPass = (inst.defaultTeacherPassword || 'Teacher@123').trim();
+
+          if (matchedMember.role === 'institute_student') {
+            if (rawPassword === customStudentPass || rawPassword === 'Student@123') isValidPassword = true;
+          } else if (matchedMember.role === 'teacher' || matchedMember.role === 'institute_admin') {
+            if (rawPassword === customTeacherPass || rawPassword === 'Teacher@123') isValidPassword = true;
+          }
+
+          if (isValidPassword) {
+            targetUser.passwordHash = hashPassword(rawPassword);
+            serverDb.setUsers(users);
+            usersMutated = true;
+            matchedMember.mustResetPassword = true;
+            instituteStore.setMembers(members);
+            membersMutated = true;
+          }
+        }
+
+        if (!isValidPassword) {
+          const candidateEmail = targetUser.email || matchedMember?.email || (identifier.includes('@') ? identifier : undefined);
+          if (candidateEmail && (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL)) {
+            try {
+              const { data: sbAuth, error: sbErr } = await supabase.auth.signInWithPassword({
+                email: candidateEmail,
+                password: rawPassword
+              });
+              if (!sbErr && sbAuth?.user) {
+                isValidPassword = true;
+                targetUser.passwordHash = hashPassword(rawPassword);
+                if (matchedMember && matchedMember.userId !== targetUser.id) {
+                  matchedMember.userId = targetUser.id;
+                  instituteStore.setMembers(members);
+                  membersMutated = true;
+                }
+                serverDb.setUsers(users);
+                usersMutated = true;
+              }
+            } catch (e) {}
+          }
+        }
+
+        if (!isValidPassword) {
+          return {
+            errorStatus: 401,
+            errorBody: { success: false, error: 'Invalid credentials.' },
+            usersMutated,
+            membersMutated
+          };
+        }
+
+        return { matchedMember, targetUser, usersMutated, membersMutated };
+      };
+
+      let loginResult = await resolveAndVerifyLogin();
+      // If cache was stale on a serverless instance (new student/reset password), force fresh Supabase hydration and retry once
+      if (loginResult.errorStatus === 401 && USE_SUPABASE) {
+        await Promise.allSettled([
+          serverDb.hydrateFromSupabaseOnStartup(),
+          instituteStore.refreshFromSupabase()
+        ]);
+        loginResult = await resolveAndVerifyLogin();
       }
 
-      if (!isValidPassword) {
-        return res.status(401).json({ success: false, error: 'Invalid credentials.' });
+      if (loginResult.errorStatus) {
+        return res.status(loginResult.errorStatus).json(loginResult.errorBody);
       }
+
+      const { matchedMember, targetUser, usersMutated, membersMutated } = loginResult;
 
       await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
@@ -1578,13 +1646,14 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     if (uIdx === -1) {
       return res.status(404).json({ success: false, error: 'User not found.' });
     }
-    if (users[uIdx].passwordHash && verifyPassword(String(newPassword), users[uIdx].passwordHash).valid) {
+    const cleanNewPass = String(newPassword || '').trim();
+    if (users[uIdx].passwordHash && verifyPassword(cleanNewPass, users[uIdx].passwordHash).valid) {
       return res.status(400).json({
         success: false,
         error: 'New password must be different from your temporary password.'
       });
     }
-    users[uIdx].passwordHash = hashPassword(String(newPassword));
+    users[uIdx].passwordHash = hashPassword(cleanNewPass);
     serverDb.setUsers(users);
 
     const authEmailClean = (auth.userObj?.email || users[uIdx]?.email || '').toLowerCase().trim();
@@ -2387,6 +2456,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
         idempotencyKey
       });
 
+      await Promise.all([serverDb.flushCriticalSync(), instituteStore.flushCriticalSync()]);
+
       return res.json({
         success: true,
         duplicate: result.duplicate,
@@ -2532,6 +2603,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
         }
       }
 
+      await Promise.all([serverDb.flushCriticalSync(), instituteStore.flushCriticalSync()]);
+
       return res.json({
         success: true,
         createdCount: created.length,
@@ -2573,6 +2646,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       member.updatedAt = nowIso;
       instituteStore.setMembers(members);
       serverDb.revokeUserSessions(member.userId);
+      await Promise.all([serverDb.flushCriticalSync(), instituteStore.flushCriticalSync()]);
       return res.json({
         success: true,
         message: 'Student access suspended. Historical attempts, notes, and reports are preserved.',
@@ -2585,6 +2659,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       member.suspendedReason = undefined;
       member.updatedAt = nowIso;
       instituteStore.setMembers(members);
+      await instituteStore.flushCriticalSync();
       return res.json({
         success: true,
         message: 'Student access reactivated.',
@@ -2674,12 +2749,26 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       const uIdx = users.findIndex((u: any) => u.id === member.userId);
       if (uIdx !== -1) {
         users[uIdx].passwordHash = hashPassword(nextPass);
-        serverDb.setUsers(users);
+      } else {
+        users.push({
+          id: member.userId,
+          name: member.name || 'Institute Member',
+          email: member.email || `${member.loginId.toLowerCase()}@institute.local`,
+          role: member.role === 'institute_admin' ? 'admin' : 'user',
+          passwordHash: hashPassword(nextPass),
+          plan: 'Free' as any,
+          createdAt: nowIso,
+          creditsRemaining: 10,
+          signupBonusGranted: true,
+          onboardingCompleted: true
+        });
       }
+      serverDb.setUsers(users);
       member.mustResetPassword = true;
       member.updatedAt = nowIso;
       instituteStore.setMembers(members);
       serverDb.revokeUserSessions(member.userId);
+      await Promise.all([serverDb.flushCriticalSync(), instituteStore.flushCriticalSync()]);
       return res.json({
         success: true,
         message: `Password for ${member.name} (${member.loginId}) reset to: ${nextPass}`,
@@ -2870,6 +2959,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       instituteStore.setBatches(batches);
     }
 
+    await Promise.all([serverDb.flushCriticalSync(), instituteStore.flushCriticalSync()]);
+
     return res.json({
       success: true,
       teacher: teacherMember,
@@ -2966,14 +3057,28 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     const uIdx = users.findIndex((u: any) => u.id === member.userId);
     if (uIdx !== -1) {
       users[uIdx].passwordHash = hashPassword(nextPass);
-      serverDb.setUsers(users);
+    } else {
+      users.push({
+        id: member.userId,
+        name: member.name || 'Teacher',
+        email: member.email || `${member.loginId.toLowerCase()}@institute.local`,
+        role: 'user',
+        passwordHash: hashPassword(nextPass),
+        plan: 'Free' as any,
+        createdAt: new Date().toISOString(),
+        creditsRemaining: 10,
+        signupBonusGranted: true,
+        onboardingCompleted: true
+      });
     }
+    serverDb.setUsers(users);
 
     const nowIso = new Date().toISOString();
     member.mustResetPassword = true;
     member.updatedAt = nowIso;
     instituteStore.setMembers(members);
     serverDb.revokeUserSessions(member.userId);
+    await Promise.all([serverDb.flushCriticalSync(), instituteStore.flushCriticalSync()]);
 
     return res.json({
       success: true,
@@ -7634,6 +7739,8 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
       const session = instituteStore.getAttendanceSession(sessionId);
       if (!session || session.instituteId !== instituteId) {
         return res.status(404).json({ success: false, error: 'Attendance session not found.' });
@@ -7654,14 +7761,10 @@ ${combinedContent}
       const rollingToken = computeRollingQrToken(session.id, session.secretToken, windowIndex);
       const rollingPasscode = computeRollingPasscode(session.id, session.secretToken, windowIndex);
 
+      // Compact QR payload (~52 bytes -> crisp Version 3 QR code)
       const qrPayload = JSON.stringify({
-        sid: session.id,
-        tok: rollingToken,
-        w: windowIndex,
-        lat: session.instituteLat,
-        lng: session.instituteLng,
-        r: session.allowedRadiusMeters,
-        instId: session.instituteId
+        s: session.id,
+        t: rollingToken
       });
 
       const attendees = instituteStore.getAttendanceRecordsForSession(sessionId);
@@ -7723,11 +7826,17 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
+      const freshMember = ctx.member
+        ? (instituteStore.getMembers().find(m => m.id === ctx.member!.id) || ctx.member)
+        : ctx.member;
+
       const batchId = req.query.batchId as string;
       let targetBatchId = batchId;
 
-      if (!targetBatchId && ctx.member && Array.isArray(ctx.member.batchIds) && ctx.member.batchIds.length > 0) {
-        targetBatchId = ctx.member.batchIds[0];
+      if (!targetBatchId && freshMember && Array.isArray(freshMember.batchIds) && freshMember.batchIds.length > 0) {
+        targetBatchId = freshMember.batchIds[0];
       }
 
       if (!targetBatchId) {
@@ -7742,9 +7851,9 @@ ${combinedContent}
       // Check if this student already marked
       const existing = instituteStore
         .getAttendanceRecordsForSession(session.id)
-        .find(r => r.studentId === ctx.userId || (ctx.member && r.studentId === ctx.member.id));
+        .find(r => r.studentId === ctx.userId || (freshMember && r.studentId === freshMember.id));
 
-      const isFaceEnrolled = Boolean(ctx.member?.registeredFacePhoto || ctx.member?.faceEnrolled);
+      const isFaceEnrolled = Boolean(freshMember?.registeredFacePhoto);
 
       return res.json({
         success: true,
@@ -7780,7 +7889,12 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
-      if (ctx.effectiveRole === 'institute_student' && ctx.member?.registeredFacePhoto) {
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+      const freshEnrollMember = ctx.member
+        ? (instituteStore.getMembers().find(m => m.id === ctx.member!.id) || ctx.member)
+        : ctx.member;
+
+      if (ctx.effectiveRole === 'institute_student' && freshEnrollMember?.registeredFacePhoto) {
         return res.status(403).json({
           success: false,
           error: 'Your Face ID is already enrolled and locked. Contact your Institute Admin to reset it.'
@@ -7856,6 +7970,8 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
       const { sessionId, token, passcode, studentLat, studentLng } = req.body;
       if (!sessionId || (!token && !passcode)) {
         return res.status(400).json({ success: false, error: 'Session ID and live QR token or 6-character code are required.' });
@@ -7866,7 +7982,9 @@ ${combinedContent}
         return res.status(404).json({ success: false, error: 'Attendance session not found.' });
       }
 
-      const member = ctx.member;
+      const member = ctx.member
+        ? (instituteStore.getMembers().find(m => m.id === ctx.member!.id) || ctx.member)
+        : ctx.member;
       const studentId = member ? member.id : ctx.userId;
 
       if (ctx.effectiveRole === 'institute_student' && member) {
@@ -7991,6 +8109,8 @@ ${combinedContent}
         });
       }
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
       const session = instituteStore.getAttendanceSession(sessionId);
       if (!session || session.instituteId !== instituteId) {
         return res.status(404).json({ success: false, error: 'Attendance session not found.' });
@@ -8000,7 +8120,9 @@ ${combinedContent}
         return res.status(400).json({ success: false, error: 'This attendance session has already ended or expired.' });
       }
 
-      const member = ctx.member;
+      const member = ctx.member
+        ? (instituteStore.getMembers().find(m => m.id === ctx.member!.id) || ctx.member)
+        : ctx.member;
       const studentId = member ? member.id : ctx.userId;
       const studentName = member?.name || ctx.userObj?.name || 'Student';
       const studentLoginId = member?.loginId || ctx.userObj?.email || studentId;

@@ -5,7 +5,19 @@
 // ============================================================================
 
 import crypto from 'crypto';
-import { generateGeminiQueued } from '../server/services/aiProviders';
+import { GoogleGenAI } from '@google/genai';
+import { serverDb } from '../serverDb';
+import {
+  generateWithTimeout,
+  getAiTestSimulation,
+  generateGeminiQueued
+} from '../server/services/aiProviders';
+import {
+  isKeyInCooldown,
+  recordKeyQuotaCooldown,
+  clearKeyCooldown,
+  isRetryableAiError
+} from './aiQueue';
 
 export interface LivenessChallengeDefinition {
   id: string;
@@ -286,28 +298,101 @@ function parseJsonResponse(rawText: string): any | null {
 }
 
 async function runVisionJsonPrompt(parts: any[], label: string): Promise<any | null> {
-  const models = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
-  for (const model of models) {
-    try {
-      const response: any = await generateGeminiQueued(
-        {
-          model,
-          contents: { parts },
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0
-          }
-        },
-        25_000,
-        label,
-        'high'
-      );
-      const parsed = parseJsonResponse(response?.text || '');
-      if (parsed && typeof parsed === 'object') {
-        return parsed;
+  const models = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'];
+
+  // Preserve unit-test simulation path
+  const sim = getAiTestSimulation();
+  if (sim?.enabled) {
+    for (const model of models.slice(0, 2)) {
+      try {
+        const response: any = await generateGeminiQueued(
+          {
+            model,
+            contents: { parts },
+            config: { responseMimeType: 'application/json', temperature: 0 }
+          },
+          25_000,
+          label,
+          'high'
+        );
+        const parsed = parseJsonResponse(response?.text || '');
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch (err: any) {
+        console.warn(`[FaceBiometrics:${label}] Model ${model} failed:`, err?.message || err);
       }
-    } catch (err: any) {
-      console.warn(`[FaceBiometrics:${label}] Model ${model} failed:`, err?.message || err);
+    }
+    return null;
+  }
+
+  // Build ordered key pool from all registered DB keys + env fallback
+  const dbKeys = serverDb.getGeminiKeys().filter(k => k.enabled && k.key && k.key.trim().length > 0);
+  const orderedKeys = [...dbKeys].sort((a, b) => {
+    const aCool = isKeyInCooldown(a.id);
+    const bCool = isKeyInCooldown(b.id);
+    if (!aCool && bCool) return -1;
+    if (aCool && !bCool) return 1;
+    if (a.health === 'healthy' && b.health !== 'healthy') return -1;
+    if (a.health !== 'healthy' && b.health === 'healthy') return 1;
+    if (a.role === 'primary' && b.role !== 'primary') return -1;
+    if (a.role !== 'primary' && b.role === 'primary') return 1;
+    return (a.errorCount || 0) - (b.errorCount || 0);
+  });
+
+  const apiConfig = serverDb.getApi();
+  const envKey = (apiConfig.useCustomKey ? apiConfig.geminiKey : '') ||
+    process.env.GEMINI_API_KEY_PRIMARY ||
+    process.env.GEMINI_API_KEY ||
+    '';
+
+  const keyEntries: Array<{ id?: string; key: string }> = orderedKeys.map(k => ({ id: k.id, key: k.key.trim() }));
+  if (envKey.trim() && !keyEntries.some(e => e.key === envKey.trim())) {
+    keyEntries.push({ key: envKey.trim() });
+  }
+
+  if (keyEntries.length === 0) {
+    console.warn(`[FaceBiometrics:${label}] No active Gemini API keys configured.`);
+    return null;
+  }
+
+  const maxKeysPerModel = Math.min(4, keyEntries.length);
+  for (const model of models) {
+    for (let i = 0; i < maxKeysPerModel; i++) {
+      const entry = keyEntries[i];
+      if (entry.id && isKeyInCooldown(entry.id) && i < maxKeysPerModel - 1) {
+        continue;
+      }
+      try {
+        const client = new GoogleGenAI({
+          apiKey: entry.key,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        });
+        const response: any = await generateWithTimeout(
+          client.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              responseMimeType: 'application/json',
+              temperature: 0
+            }
+          }),
+          20_000,
+          `FaceBiometrics(${model})`
+        );
+        const parsed = parseJsonResponse(response?.text || '');
+        if (parsed && typeof parsed === 'object') {
+          if (entry.id) clearKeyCooldown(entry.id);
+          return parsed;
+        }
+      } catch (err: any) {
+        const msg = String(err?.message || err || '');
+        const status = err?.status || err?.statusCode || 0;
+        console.warn(`[FaceBiometrics:${label}] Model ${model} key #${i + 1} failed:`, msg.slice(0, 140));
+        if (entry.id && (status === 429 || msg.includes('429') || msg.toLowerCase().includes('quota'))) {
+          recordKeyQuotaCooldown(entry.id);
+        } else if (!isRetryableAiError(err) && status !== 401 && status !== 403 && !msg.includes('404')) {
+          break;
+        }
+      }
     }
   }
   return null;

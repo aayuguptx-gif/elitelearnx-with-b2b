@@ -83,6 +83,7 @@ export default function InstituteAttendanceStudentModal({
   const enrollStreamRef = useRef<MediaStream | null>(null);
   const scanIntervalRef = useRef<any>(null);
   const qrHandledRef = useRef<boolean>(false);
+  const qrScanInFlightRef = useRef<boolean>(false);
   const neutralSamplePixelsRef = useRef<Uint8ClampedArray | null>(null);
 
   const getAuthHeaders = (): Record<string, string> => {
@@ -145,7 +146,7 @@ export default function InstituteAttendanceStudentModal({
         if (isMounted) setFetchingSession(false);
       }
 
-      // Fetch Geolocation
+      // Fetch Geolocation (with indoor low-accuracy fallback)
       if (!navigator.geolocation) {
         if (isMounted) {
           setGpsError('Geolocation is not supported by your browser.');
@@ -157,17 +158,27 @@ export default function InstituteAttendanceStudentModal({
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           if (!isMounted) return;
-          const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-          setGpsCoords(coords);
+          setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
           setGpsLoading(false);
         },
-        (err) => {
+        () => {
           if (!isMounted) return;
-          console.warn('GPS error:', err);
-          setGpsError('GPS Location permission denied. Please allow location access to verify physical presence.');
-          setGpsLoading(false);
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              if (!isMounted) return;
+              setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+              setGpsLoading(false);
+            },
+            (err) => {
+              if (!isMounted) return;
+              console.warn('GPS error:', err);
+              setGpsError('GPS Location permission denied. Please allow location access to verify physical presence.');
+              setGpsLoading(false);
+            },
+            { enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 }
+          );
         },
-        { enableHighAccuracy: true, timeout: 10000 }
+        { enableHighAccuracy: true, timeout: 6000, maximumAge: 30000 }
       );
     }
 
@@ -192,12 +203,21 @@ export default function InstituteAttendanceStudentModal({
         setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
         setGpsLoading(false);
       },
-      (err) => {
-        console.warn('GPS error:', err);
-        setGpsError('GPS Location permission denied. Allow location access to verify physical presence.');
-        setGpsLoading(false);
+      () => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+            setGpsLoading(false);
+          },
+          (err) => {
+            console.warn('GPS error:', err);
+            setGpsError('GPS Location permission denied. Allow location access to verify physical presence.');
+            setGpsLoading(false);
+          },
+          { enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 }
+        );
       },
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 6000, maximumAge: 30000 }
     );
   };
 
@@ -407,33 +427,41 @@ export default function InstituteAttendanceStudentModal({
       clearInterval(scanIntervalRef.current);
       scanIntervalRef.current = null;
     }
+    qrScanInFlightRef.current = false;
     const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
     scanIntervalRef.current = setInterval(async () => {
-      if (qrHandledRef.current) return;
+      if (qrHandledRef.current || qrScanInFlightRef.current) return;
       const video = backVideoRef.current;
       if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
 
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      if (!ctx) return;
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      qrScanInFlightRef.current = true;
+      try {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        if (!ctx) return;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-      const rawValue = await detectQrFromCanvas(canvas);
-      if (rawValue && !qrHandledRef.current) {
-        try {
-          const parsed = JSON.parse(rawValue);
-          if (parsed.sid && parsed.tok) {
-            handleQrCodeDetected(parsed);
-          }
-        } catch {
-          if (rawValue.length > 5) {
-            handleQrCodeDetected({ sid: activeSession?.id, tok: rawValue });
+        const rawValue = await detectQrFromCanvas(canvas);
+        if (rawValue && !qrHandledRef.current) {
+          try {
+            const parsed = JSON.parse(rawValue);
+            const sid = parsed.s || parsed.sid;
+            const tok = parsed.t || parsed.tok;
+            if (sid && tok) {
+              handleQrCodeDetected({ sid, tok });
+            }
+          } catch {
+            if (rawValue.length > 5) {
+              handleQrCodeDetected({ sid: activeSession?.id, tok: rawValue });
+            }
           }
         }
+      } finally {
+        qrScanInFlightRef.current = false;
       }
-    }, 250);
+    }, 200);
   };
 
   // Step 1: Strictly validate live QR/code + GPS on server and receive randomized liveness challenge
@@ -466,6 +494,12 @@ export default function InstituteAttendanceStudentModal({
         stopAllCameras();
         setVerificationResult(data.record);
         setActiveStep('success');
+        return;
+      }
+      if (data.code === 'FACE_NOT_ENROLLED') {
+        setIsFaceEnrolled(false);
+        setActiveStep('enroll_face');
+        startEnrollmentCamera();
         return;
       }
       if (!res.ok || !data.success) {
@@ -680,6 +714,13 @@ export default function InstituteAttendanceStudentModal({
       });
 
       const data = await res.json();
+      if (data.code === 'FACE_NOT_ENROLLED') {
+        setIsFaceEnrolled(false);
+        setChallengeData(null);
+        setActiveStep('enroll_face');
+        startEnrollmentCamera();
+        return;
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Attendance verification failed.');
       }
@@ -1123,11 +1164,11 @@ export default function InstituteAttendanceStudentModal({
                       </button>
                     </div>
 
-                    {/* Starting / Error Overlay */}
-                    {cameraStatus === 'starting' && (
+                    {/* Starting / Validating Overlay */}
+                    {(cameraStatus === 'starting' || isRequestingChallenge) && (
                       <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center gap-2 text-white text-xs z-10">
                         <RefreshCw className="w-6 h-6 animate-spin text-indigo-400" />
-                        <span>Activating back camera...</span>
+                        <span>{isRequestingChallenge ? 'QR Scanned! Validating live session...' : 'Activating back camera...'}</span>
                       </div>
                     )}
 
