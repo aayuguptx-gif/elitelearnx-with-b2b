@@ -8249,6 +8249,9 @@ ${combinedContent}
         instituteId,
         batchId: session.batchId,
         batchName: session.batchName,
+        subject: session.subject,
+        teacherId: session.teacherId,
+        teacherName: session.teacherName,
         studentId,
         studentName,
         studentLoginId,
@@ -8305,7 +8308,7 @@ ${combinedContent}
     }
   });
 
-  // 6. Teacher/Admin: List Attendance Records with filtering
+  // 6. Teacher/Admin: List Attendance Records with multi-dimensional filtering (date, class/subject, teacher, batch)
   app.get('/api/institute/:instituteId/attendance/records', async (req: Request, res: Response) => {
     try {
       const { instituteId } = req.params;
@@ -8319,20 +8322,109 @@ ${combinedContent}
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
 
-      const batchId = req.query.batchId as string;
-      const sessionId = req.query.sessionId as string;
+      const batchId = typeof req.query.batchId === 'string' && req.query.batchId !== 'all' ? req.query.batchId.trim() : '';
+      const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+      const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';
+      const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
+      const subjectFilter = typeof req.query.subject === 'string' && req.query.subject !== 'all' ? req.query.subject.trim().toLowerCase() : '';
+      const teacherFilter = typeof req.query.teacherId === 'string' && req.query.teacherId !== 'all' ? req.query.teacherId.trim().toLowerCase() : '';
 
-      let records = sessionId
+      const allSessions = instituteStore.listAttendanceSessions(instituteId);
+      const sessionMap = new Map<string, AttendanceSession>(allSessions.map(s => [s.id, s]));
+      const instBatches = instituteStore.getBatches().filter(b => b.instituteId === instituteId);
+      const batchMap = new Map<string, string>(instBatches.map(b => [b.id, b.name]));
+      const instTimetable = instituteStore.getTimetable().filter(t => t.instituteId === instituteId);
+      const instTeachers = instituteStore
+        .getMembers()
+        .filter(m => m.instituteId === instituteId && m.status !== 'deleted' && (m.role === 'teacher' || m.role === 'institute_admin'));
+
+      const rawRecords = sessionId
         ? instituteStore.getAttendanceRecordsForSession(sessionId)
-        : instituteStore.listAttendanceRecords(instituteId, batchId);
+        : instituteStore.listAttendanceRecords(instituteId, batchId || undefined);
 
-      return res.json({ success: true, count: records.length, records });
+      const enrichedRecords = rawRecords.map(r => {
+        const sess = sessionMap.get(r.sessionId);
+        const tsDate = r.timestamp ? new Date(r.timestamp) : null;
+        const isoDate = tsDate && !Number.isNaN(tsDate.getTime()) ? tsDate.toISOString().slice(0, 10) : '';
+        return {
+          ...r,
+          batchName: r.batchName || sess?.batchName || batchMap.get(r.batchId) || 'General',
+          subject: r.subject || sess?.subject || r.batchName || batchMap.get(r.batchId) || 'General',
+          teacherId: r.teacherId || sess?.teacherId || '',
+          teacherName: r.teacherName || sess?.teacherName || 'Faculty',
+          date: isoDate
+        };
+      });
+
+      const filteredRecords = enrichedRecords.filter(r => {
+        if (batchId && r.batchId !== batchId) return false;
+        if (dateFilter && r.date !== dateFilter) return false;
+        if (dateFrom && r.date && r.date < dateFrom) return false;
+        if (dateTo && r.date && r.date > dateTo) return false;
+        if (subjectFilter) {
+          const recSubj = (r.subject || '').toLowerCase();
+          if (recSubj !== subjectFilter && !recSubj.includes(subjectFilter)) return false;
+        }
+        if (teacherFilter) {
+          const tId = (r.teacherId || '').toLowerCase();
+          const tName = (r.teacherName || '').toLowerCase();
+          if (tId !== teacherFilter && tName !== teacherFilter && !tName.includes(teacherFilter)) return false;
+        }
+        return true;
+      });
+
+      filteredRecords.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+      // Collect rich filter dropdown options from sessions, records, timetable, and staff
+      const subjectSet = new Set<string>();
+      for (const s of allSessions) if (s.subject?.trim()) subjectSet.add(s.subject.trim());
+      for (const r of enrichedRecords) if (r.subject?.trim()) subjectSet.add(r.subject.trim());
+      for (const t of instTimetable) if (t.subject?.trim()) subjectSet.add(t.subject.trim());
+
+      const teacherMap = new Map<string, { id: string; name: string }>();
+      for (const m of instTeachers) {
+        const key = m.userId || m.id;
+        if (key && m.name) teacherMap.set(key, { id: key, name: m.name });
+      }
+      for (const s of allSessions) {
+        if (s.teacherId && s.teacherName) {
+          if (!teacherMap.has(s.teacherId)) teacherMap.set(s.teacherId, { id: s.teacherId, name: s.teacherName });
+        } else if (s.teacherName) {
+          const key = s.teacherName.trim().toLowerCase();
+          if (!teacherMap.has(key)) teacherMap.set(key, { id: s.teacherName.trim(), name: s.teacherName.trim() });
+        }
+      }
+      for (const r of enrichedRecords) {
+        if (r.teacherId && r.teacherName && !teacherMap.has(r.teacherId)) {
+          teacherMap.set(r.teacherId, { id: r.teacherId, name: r.teacherName });
+        }
+      }
+      for (const t of instTimetable) {
+        if (t.teacherName?.trim()) {
+          const existing = Array.from(teacherMap.values()).some(x => x.name.toLowerCase() === t.teacherName!.trim().toLowerCase());
+          if (!existing) {
+            teacherMap.set(`tt:${t.teacherName.trim().toLowerCase()}`, { id: t.teacherName.trim(), name: t.teacherName.trim() });
+          }
+        }
+      }
+
+      return res.json({
+        success: true,
+        count: filteredRecords.length,
+        records: filteredRecords,
+        filterOptions: {
+          subjects: Array.from(subjectSet).sort((a, b) => a.localeCompare(b)),
+          teachers: Array.from(teacherMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+          batches: instBatches.map(b => ({ id: b.id, name: b.name }))
+        }
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Failed to fetch attendance records.' });
     }
   });
 
-  // 7. Student: My Attendance History
+  // 7. Student: Complete Daily + Subject-wise Attendance History & Analytics
   app.get('/api/institute/:instituteId/attendance/student/history', async (req: Request, res: Response) => {
     try {
       const { instituteId } = req.params;
@@ -8347,16 +8439,189 @@ ${combinedContent}
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
 
-      const studentId = ctx.member ? ctx.member.id : ctx.userId;
-      const records = instituteStore
-        .getAttendanceRecordsForStudent(studentId)
-        .concat(instituteStore.getAttendanceRecordsForStudent(ctx.userId));
+      const candidateStudentIds = new Set<string>(
+        [ctx.member?.id, ctx.member?.userId, ctx.userId].filter(Boolean) as string[]
+      );
+      const studentBatchIds = new Set<string>(ctx.member?.batchIds || []);
 
-      // Deduplicate
-      const uniqueRecords = Array.from(new Map(records.map(r => [r.id, r])).values());
-      uniqueRecords.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      const rawStudentRecords = Array.from(candidateStudentIds).flatMap(id =>
+        instituteStore.getAttendanceRecordsForStudent(id)
+      );
+      const uniqueRecords = Array.from(
+        new Map(rawStudentRecords.filter(r => r.instituteId === instituteId).map(r => [r.id, r])).values()
+      );
+      const recordBySessionId = new Map<string, AttendanceRecord>();
+      for (const r of uniqueRecords) {
+        if (r.sessionId) recordBySessionId.set(r.sessionId, r);
+      }
 
-      return res.json({ success: true, count: uniqueRecords.length, records: uniqueRecords });
+      const allInstSessions = instituteStore.listAttendanceSessions(instituteId);
+      const sessionMap = new Map<string, AttendanceSession>(allInstSessions.map(s => [s.id, s]));
+      const instBatches = instituteStore.getBatches().filter(b => b.instituteId === instituteId);
+      const batchMap = new Map<string, string>(instBatches.map(b => [b.id, b.name]));
+      const studentTimetable = instituteStore
+        .getTimetable()
+        .filter(t => t.instituteId === instituteId && (studentBatchIds.size === 0 || studentBatchIds.has(t.batchId)));
+
+      const uniqueEnrichedRecords = uniqueRecords
+        .map(r => {
+          const sess = sessionMap.get(r.sessionId);
+          return {
+            ...r,
+            batchName: r.batchName || sess?.batchName || batchMap.get(r.batchId) || 'General',
+            subject: r.subject || sess?.subject || r.batchName || batchMap.get(r.batchId) || 'General',
+            teacherId: r.teacherId || sess?.teacherId || '',
+            teacherName: r.teacherName || sess?.teacherName || 'Faculty'
+          };
+        })
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+      const nowMs = Date.now();
+      const relevantSessions = allInstSessions.filter(
+        s => studentBatchIds.has(s.batchId) || recordBySessionId.has(s.id)
+      );
+
+      interface StudentAttendanceEntry {
+        id: string;
+        sessionId: string;
+        date: string;
+        timestamp: string;
+        subject: string;
+        batchId: string;
+        batchName: string;
+        teacherId: string;
+        teacherName: string;
+        status: 'present' | 'flagged' | 'absent' | 'pending';
+        verificationMethod?: string;
+        distanceMeters?: number;
+        faceConfidenceScore?: number;
+      }
+
+      const entries: StudentAttendanceEntry[] = [];
+      const coveredRecordIds = new Set<string>();
+
+      for (const sess of relevantSessions) {
+        const rec = recordBySessionId.get(sess.id);
+        const tsIso = rec?.timestamp || sess.createdAt;
+        const tsDate = tsIso ? new Date(tsIso) : new Date();
+        const isoDate = !Number.isNaN(tsDate.getTime()) ? tsDate.toISOString().slice(0, 10) : '';
+        const isStillOpen =
+          sess.status === 'active' &&
+          (!sess.expiresAt || new Date(sess.expiresAt).getTime() > nowMs);
+
+        if (rec) {
+          coveredRecordIds.add(rec.id);
+        }
+
+        entries.push({
+          id: rec?.id || `sess-entry-${sess.id}`,
+          sessionId: sess.id,
+          date: isoDate,
+          timestamp: tsIso,
+          subject: rec?.subject || sess.subject || sess.batchName || batchMap.get(sess.batchId) || 'General',
+          batchId: sess.batchId,
+          batchName: rec?.batchName || sess.batchName || batchMap.get(sess.batchId) || 'General',
+          teacherId: rec?.teacherId || sess.teacherId || '',
+          teacherName: rec?.teacherName || sess.teacherName || 'Faculty',
+          status: rec ? rec.status : isStillOpen ? 'pending' : 'absent',
+          verificationMethod: rec?.verificationMethod,
+          distanceMeters: rec?.distanceMeters,
+          faceConfidenceScore: rec?.faceConfidenceScore
+        });
+      }
+
+      for (const rec of uniqueEnrichedRecords) {
+        if (coveredRecordIds.has(rec.id)) continue;
+        const tsDate = rec.timestamp ? new Date(rec.timestamp) : new Date();
+        const isoDate = !Number.isNaN(tsDate.getTime()) ? tsDate.toISOString().slice(0, 10) : '';
+        entries.push({
+          id: rec.id,
+          sessionId: rec.sessionId,
+          date: isoDate,
+          timestamp: rec.timestamp,
+          subject: rec.subject,
+          batchId: rec.batchId,
+          batchName: rec.batchName,
+          teacherId: rec.teacherId,
+          teacherName: rec.teacherName,
+          status: rec.status,
+          verificationMethod: rec.verificationMethod,
+          distanceMeters: rec.distanceMeters,
+          faceConfidenceScore: rec.faceConfidenceScore
+        });
+      }
+
+      entries.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+      // Collect all subjects from history entries + student timetable before filtering
+      const subjectSet = new Set<string>();
+      for (const e of entries) if (e.subject?.trim()) subjectSet.add(e.subject.trim());
+      for (const t of studentTimetable) if (t.subject?.trim()) subjectSet.add(t.subject.trim());
+
+      // Optional query filters
+      const subjectFilter = typeof req.query.subject === 'string' && req.query.subject !== 'all' ? req.query.subject.trim().toLowerCase() : '';
+      const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const monthFilter = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+
+      const filteredEntries = entries.filter(e => {
+        if (subjectFilter && e.subject.toLowerCase() !== subjectFilter && !e.subject.toLowerCase().includes(subjectFilter)) {
+          return false;
+        }
+        if (dateFilter && e.date !== dateFilter) return false;
+        if (monthFilter && !e.date.startsWith(monthFilter)) return false;
+        return true;
+      });
+
+      // Overall summary & subject-wise stats (based on finalized/marked entries, excluding live 'pending')
+      let totalSessions = 0;
+      let presentCount = 0;
+      let absentCount = 0;
+      const bySubject = new Map<string, { subject: string; total: number; present: number; absent: number }>();
+
+      for (const subj of subjectSet) {
+        bySubject.set(subj.toLowerCase(), { subject: subj, total: 0, present: 0, absent: 0 });
+      }
+
+      for (const e of entries) {
+        if (e.status === 'pending') continue;
+        totalSessions += 1;
+        const isPresent = e.status === 'present';
+        if (isPresent) presentCount += 1;
+        else absentCount += 1;
+
+        const key = (e.subject || 'General').trim().toLowerCase();
+        if (!bySubject.has(key)) {
+          bySubject.set(key, { subject: e.subject || 'General', total: 0, present: 0, absent: 0 });
+        }
+        const bucket = bySubject.get(key)!;
+        bucket.total += 1;
+        if (isPresent) bucket.present += 1;
+        else bucket.absent += 1;
+      }
+
+      const subjectStats = Array.from(bySubject.values())
+        .map(s => ({
+          ...s,
+          percentage: s.total > 0 ? Math.round((s.present / s.total) * 100) : 0
+        }))
+        .sort((a, b) => a.subject.localeCompare(b.subject));
+
+      const summary = {
+        totalSessions,
+        presentCount,
+        absentCount,
+        attendancePercent: totalSessions > 0 ? Math.round((presentCount / totalSessions) * 100) : 0
+      };
+
+      return res.json({
+        success: true,
+        count: filteredEntries.length,
+        records: uniqueEnrichedRecords,
+        entries: filteredEntries,
+        summary,
+        subjectStats,
+        subjects: Array.from(subjectSet).sort((a, b) => a.localeCompare(b))
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Failed to fetch student history.' });
     }

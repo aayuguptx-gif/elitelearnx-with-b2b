@@ -38,6 +38,7 @@ import ThemeToggle from '../../ThemeToggle';
 import { isBrowserFullscreen, exitBrowserFullscreen, requestBrowserFullscreen } from '../../../utils/fullscreenManager';
 import { type InstitutePortalContext } from '../portalTypes';
 import InstituteAttendanceStudentModal from '../InstituteAttendanceStudentModal';
+import StudentCalendarAttendancePanel from '../components/StudentCalendarAttendancePanel';
 
 
 export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePortalContext }) {
@@ -113,6 +114,7 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
 
   const [showAttendanceModal, setShowAttendanceModal] = React.useState<boolean>(false);
   const [todayAttendanceRecord, setTodayAttendanceRecord] = React.useState<any>(null);
+  const [attendanceRefreshKey, setAttendanceRefreshKey] = React.useState<number>(0);
 
   // ==========================================================================
   // DEDICATED INSTITUTE STUDENT PORTAL VIEW (PART J)
@@ -419,6 +421,15 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
               Mark Attendance Now
             </button>
           </div>
+
+          {/* STUDENT CALENDAR + TIMETABLE + SUBJECT/DATE ATTENDANCE REPORT */}
+          <StudentCalendarAttendancePanel
+            instituteId={selectedInstituteId}
+            timetable={studentPortalData.timetable || []}
+            refreshKey={attendanceRefreshKey}
+            themePrimary={themePrimary}
+            onOpenAttendanceModal={() => setShowAttendanceModal(true)}
+          />
 
           {/* LIVE EXAM START POPUP BANNER (10-MINUTE ENTRY WINDOW) */}
           {liveEntryExams.length > 0 && !activeExamSession && (
@@ -1813,6 +1824,7 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
             onClose={() => setShowAttendanceModal(false)}
             onAttendanceSuccess={(rec) => {
               setTodayAttendanceRecord(rec);
+              setAttendanceRefreshKey(k => k + 1);
             }}
           />
         )}

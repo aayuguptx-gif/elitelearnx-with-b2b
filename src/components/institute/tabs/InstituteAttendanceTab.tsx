@@ -30,11 +30,32 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
 
   const [showTeacherModal, setShowTeacherModal] = useState<boolean>(false);
   const [records, setRecords] = useState<any[]>([]);
+  const [filterOptions, setFilterOptions] = useState<{
+    subjects: string[];
+    teachers: { id: string; name: string }[];
+    batches: { id: string; name: string }[];
+  }>({ subjects: [], teachers: [], batches: [] });
   const [loadingRecords, setLoadingRecords] = useState<boolean>(false);
   const [selectedBatchFilter, setSelectedBatchFilter] = useState<string>('all');
+  const [selectedDateFilter, setSelectedDateFilter] = useState<string>('');
+  const [selectedSubjectFilter, setSelectedSubjectFilter] = useState<string>('all');
+  const [selectedTeacherFilter, setSelectedTeacherFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   const batches = dashboardData?.batches || [];
+  const members = dashboardData?.members || [];
+  const timetable = dashboardData?.timetable || [];
+
+  const getLocalDateKey = (isoOrDate: string) => {
+    const d = new Date(isoOrDate);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const todayLocalKey = getLocalDateKey(new Date().toISOString());
 
   const getAuthHeaders = (): Record<string, string> => {
     const token = (typeof window !== 'undefined' ? localStorage.getItem('token') : '') || '';
@@ -45,18 +66,25 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
     };
   };
 
-  // Fetch attendance records on tab load
+  // Fetch attendance records on tab load (filtering applied cleanly with local timezone accuracy)
   const loadAttendanceRecords = async () => {
     if (!selectedInstituteId) return;
     setLoadingRecords(true);
     try {
       const url = `/api/institute/${selectedInstituteId}/attendance/records${
-        selectedBatchFilter !== 'all' ? `?batchId=${selectedBatchFilter}` : ''
+        selectedBatchFilter !== 'all' ? `?batchId=${encodeURIComponent(selectedBatchFilter)}` : ''
       }`;
       const res = await fetch(url, { headers: getAuthHeaders(), cache: 'no-store' });
       const data = await res.json();
       if (data.success) {
         setRecords(data.records || []);
+        if (data.filterOptions) {
+          setFilterOptions({
+            subjects: Array.isArray(data.filterOptions.subjects) ? data.filterOptions.subjects : [],
+            teachers: Array.isArray(data.filterOptions.teachers) ? data.filterOptions.teachers : [],
+            batches: Array.isArray(data.filterOptions.batches) ? data.filterOptions.batches : []
+          });
+        }
       }
     } catch (err) {
       console.warn('Failed to load attendance records:', err);
@@ -81,18 +109,77 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
 
   if (activeTab !== 'attendance') return null;
 
-  // Filtered records
+  const availableSubjects = Array.from(
+    new Set([
+      ...filterOptions.subjects,
+      ...timetable.map((t: any) => t.subject).filter(Boolean),
+      ...records.map(r => r.subject).filter(Boolean)
+    ])
+  ).sort((a, b) => a.localeCompare(b));
+
+  const teacherOptionMap = new Map<string, { id: string; name: string }>();
+  for (const t of filterOptions.teachers) {
+    if (t?.name) teacherOptionMap.set(t.id || t.name.toLowerCase(), { id: t.id || t.name, name: t.name });
+  }
+  for (const m of members) {
+    if (m?.status !== 'deleted' && (m?.role === 'teacher' || m?.role === 'institute_admin') && m?.name) {
+      const key = m.userId || m.id || m.name.toLowerCase();
+      if (!teacherOptionMap.has(key)) teacherOptionMap.set(key, { id: key, name: m.name });
+    }
+  }
+  const availableTeachers = Array.from(teacherOptionMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+
+  // Filtered records across Date, Class/Subject, Teacher, Batch, and Search
   const filteredRecords = records.filter(r => {
     if (selectedBatchFilter !== 'all' && r.batchId !== selectedBatchFilter) return false;
+    if (selectedDateFilter) {
+      const localDay = getLocalDateKey(r.timestamp);
+      if (localDay !== selectedDateFilter && r.date !== selectedDateFilter) return false;
+    }
+    if (selectedSubjectFilter !== 'all') {
+      const recSubj = (r.subject || r.batchName || '').trim().toLowerCase();
+      if (recSubj !== selectedSubjectFilter.trim().toLowerCase()) return false;
+    }
+    if (selectedTeacherFilter !== 'all') {
+      const filterObj = availableTeachers.find(t => t.id === selectedTeacherFilter);
+      const targetId = selectedTeacherFilter.toLowerCase();
+      const targetName = (filterObj?.name || '').trim().toLowerCase();
+      const recTeacherId = (r.teacherId || '').toLowerCase();
+      const recTeacherName = (r.teacherName || '').trim().toLowerCase();
+      const idMatch = recTeacherId && recTeacherId === targetId;
+      const nameMatch = targetName && recTeacherName === targetName;
+      if (!idMatch && !nameMatch) return false;
+    }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       const matchName = r.studentName?.toLowerCase().includes(q);
       const matchLogin = r.studentLoginId?.toLowerCase().includes(q);
       const matchBatch = r.batchName?.toLowerCase().includes(q);
-      return matchName || matchLogin || matchBatch;
+      const matchSubject = r.subject?.toLowerCase().includes(q);
+      const matchTeacher = r.teacherName?.toLowerCase().includes(q);
+      return matchName || matchLogin || matchBatch || matchSubject || matchTeacher;
     }
     return true;
   });
+
+  const hasActiveFilters =
+    selectedBatchFilter !== 'all' ||
+    Boolean(selectedDateFilter) ||
+    selectedSubjectFilter !== 'all' ||
+    selectedTeacherFilter !== 'all' ||
+    searchQuery.trim().length > 0;
+
+  const clearAllFilters = () => {
+    setSelectedBatchFilter('all');
+    setSelectedDateFilter('');
+    setSelectedSubjectFilter('all');
+    setSelectedTeacherFilter('all');
+    setSearchQuery('');
+  };
+
+  const uniqueStudentsCount = new Set(filteredRecords.map(r => r.studentId || r.studentLoginId)).size;
+  const uniqueSubjectsCount = new Set(filteredRecords.map(r => r.subject || r.batchName).filter(Boolean)).size;
+  const uniqueTeachersCount = new Set(filteredRecords.map(r => r.teacherName || r.teacherId).filter(Boolean)).size;
 
   // Export full filtered list to CSV
   const handleExportCsv = () => {
@@ -100,22 +187,39 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       alert('No attendance records to export.');
       return;
     }
-    const headers = ['Record ID', 'Student Name', 'Login ID', 'Batch', 'Status', 'Method', 'Distance (m)', 'Timestamp'];
+    const headers = [
+      'Record ID',
+      'Date',
+      'Class / Subject',
+      'Teacher',
+      'Batch',
+      'Student Name',
+      'Login ID',
+      'Status',
+      'Method',
+      'Distance (m)',
+      'Face Confidence (%)',
+      'Timestamp'
+    ];
     const rows = filteredRecords.map(r => [
       `"${r.id}"`,
+      `"${getLocalDateKey(r.timestamp)}"`,
+      `"${r.subject || r.batchName || 'General'}"`,
+      `"${r.teacherName || 'Faculty'}"`,
+      `"${r.batchName || ''}"`,
       `"${r.studentName}"`,
       `"${r.studentLoginId}"`,
-      `"${r.batchName || ''}"`,
       `"${r.status}"`,
       `"${r.verificationMethod || 'camera'}"`,
       r.distanceMeters || 0,
+      r.faceConfidenceScore || '',
       `"${new Date(r.timestamp).toLocaleString()}"`
     ]);
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Institute_Attendance_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `Institute_Attendance_${selectedDateFilter || new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -204,51 +308,139 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       </div>
 
       {/* Attendance Logs Table Section */}
-      <div className="p-6 rounded-3xl bg-white dark:bg-[#1E1E1E] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+      <div className="p-4 sm:p-6 rounded-3xl bg-white dark:bg-[#1E1E1E] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
           <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Filter className="w-4 h-4 text-indigo-500" />
               Student Attendance Records
             </h3>
             <p className="text-xs text-slate-500">
-              Complete historical audit trail of marked attendances with verification metadata
+              Filter attendance logs by Date, Class / Subject, Teacher, or Batch
             </p>
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto">
-            {/* Batch Filter */}
-            <select
-              value={selectedBatchFilter}
-              onChange={e => setSelectedBatchFilter(e.target.value)}
-              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none"
-            >
-              <option value="all">All Batches</option>
-              {batches.map((b: any) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
-
-            {/* Search Input */}
-            <div className="relative flex-1 sm:w-48">
-              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search student..."
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none"
-              />
-            </div>
-
+          <div className="flex items-center gap-2 self-end sm:self-auto">
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 cursor-pointer"
+              >
+                Clear Filters
+              </button>
+            )}
             <button
+              type="button"
               onClick={loadAttendanceRecords}
-              className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 transition-colors"
+              className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 transition-colors cursor-pointer"
               title="Refresh Records"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingRecords ? 'animate-spin' : ''}`} />
             </button>
+          </div>
+        </div>
+
+        {/* Multi-Filter Controls: Date, Class/Subject, Teacher, Batch, Search */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {/* Date Filter */}
+          <div className="flex items-center gap-1.5">
+            <input
+              type="date"
+              value={selectedDateFilter}
+              onChange={e => setSelectedDateFilter(e.target.value)}
+              aria-label="Filter by Date"
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-indigo-500/30"
+            />
+            <button
+              type="button"
+              onClick={() => setSelectedDateFilter(selectedDateFilter === todayLocalKey ? '' : todayLocalKey)}
+              className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
+                selectedDateFilter === todayLocalKey
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100'
+              }`}
+              title="Toggle Today's Attendance"
+            >
+              Today
+            </button>
+          </div>
+
+          {/* Class / Subject Filter */}
+          <select
+            value={selectedSubjectFilter}
+            onChange={e => setSelectedSubjectFilter(e.target.value)}
+            aria-label="Filter by Class or Subject"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-indigo-500/30"
+          >
+            <option value="all">All Classes / Subjects</option>
+            {availableSubjects.map(subj => (
+              <option key={subj} value={subj}>
+                {subj}
+              </option>
+            ))}
+          </select>
+
+          {/* Teacher Filter */}
+          <select
+            value={selectedTeacherFilter}
+            onChange={e => setSelectedTeacherFilter(e.target.value)}
+            aria-label="Filter by Teacher"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-indigo-500/30"
+          >
+            <option value="all">All Teachers</option>
+            {availableTeachers.map(t => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </select>
+
+          {/* Batch Filter */}
+          <select
+            value={selectedBatchFilter}
+            onChange={e => setSelectedBatchFilter(e.target.value)}
+            aria-label="Filter by Batch"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-indigo-500/30"
+          >
+            <option value="all">All Batches</option>
+            {batches.map((b: any) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+
+          {/* Search Input */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search student, class, teacher..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-indigo-500/30"
+            />
+          </div>
+        </div>
+
+        {/* Filtered Analytics Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+            <div className="text-[10px] font-bold uppercase text-slate-500">Filtered Entries</div>
+            <div className="text-lg font-black text-slate-900 dark:text-white">{filteredRecords.length}</div>
+          </div>
+          <div className="p-3 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50">
+            <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400">Unique Students</div>
+            <div className="text-lg font-black text-emerald-700 dark:text-emerald-300">{uniqueStudentsCount}</div>
+          </div>
+          <div className="p-3 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/50">
+            <div className="text-[10px] font-bold uppercase text-indigo-700 dark:text-indigo-400">Classes / Subjects</div>
+            <div className="text-lg font-black text-indigo-700 dark:text-indigo-300">{uniqueSubjectsCount}</div>
+          </div>
+          <div className="p-3 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50">
+            <div className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-400">Teachers</div>
+            <div className="text-lg font-black text-amber-700 dark:text-amber-300">{uniqueTeachersCount}</div>
           </div>
         </div>
 
@@ -259,7 +451,9 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
               <Users className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600" />
               <p className="text-sm font-medium">No attendance records found</p>
               <p className="text-xs text-slate-400">
-                Click &quot;Launch Live Attendance Session&quot; to begin marking attendance for a class.
+                {hasActiveFilters
+                  ? 'Try adjusting or clearing your Date, Class, Teacher, or Batch filters.'
+                  : 'Click "Launch Live Attendance Session" to begin marking attendance for a class.'}
               </p>
             </div>
           ) : (
@@ -267,11 +461,13 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-400 font-semibold uppercase tracking-wider text-[10px]">
                   <th className="py-3 px-3">Student</th>
+                  <th className="py-3 px-3">Class / Subject</th>
+                  <th className="py-3 px-3">Teacher</th>
                   <th className="py-3 px-3">Batch</th>
-                  <th className="py-3 px-3">Timestamp</th>
+                  <th className="py-3 px-3">Date &amp; Time</th>
                   <th className="py-3 px-3">Method</th>
-                  <th className="py-3 px-3">GPS Distance</th>
-                  <th className="py-3 px-3">Face Verification</th>
+                  <th className="py-3 px-3">GPS</th>
+                  <th className="py-3 px-3">Face Match</th>
                   <th className="py-3 px-3 text-right">Status</th>
                 </tr>
               </thead>
@@ -286,16 +482,26 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
                         {r.studentLoginId}
                       </div>
                     </td>
+                    <td className="py-3 px-3 font-semibold text-indigo-700 dark:text-indigo-300">
+                      {r.subject || r.batchName || 'General'}
+                    </td>
+                    <td className="py-3 px-3 text-slate-700 dark:text-slate-300">
+                      {r.teacherName || 'Faculty'}
+                    </td>
                     <td className="py-3 px-3 font-medium text-slate-700 dark:text-slate-300">
                       {r.batchName || 'General'}
                     </td>
                     <td className="py-3 px-3 text-slate-500 whitespace-nowrap">
-                      {new Date(r.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })},{' '}
-                      {new Date(r.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' })}
+                      {new Date(r.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })} •{' '}
+                      {new Date(r.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </td>
                     <td className="py-3 px-3">
                       <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800">
-                        {r.verificationMethod === 'dual_camera' ? 'Dual Cam' : 'Sequential'}
+                        {r.verificationMethod === 'laptop_webcam'
+                          ? 'Webcam'
+                          : r.verificationMethod === 'dual_camera'
+                          ? 'Dual Cam'
+                          : 'Sequential'}
                       </span>
                     </td>
                     <td className="py-3 px-3">
@@ -316,7 +522,7 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
                     </td>
                     <td className="py-3 px-3 text-right">
                       <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                        PRESENT
+                        {String(r.status || 'present').toUpperCase()}
                       </span>
                     </td>
                   </tr>
@@ -332,6 +538,7 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
         <InstituteAttendanceTeacherModal
           instituteId={selectedInstituteId}
           batches={batches}
+          timetable={timetable}
           brandTheme={{ primaryColor: themePrimary }}
           onClose={() => {
             setShowTeacherModal(false);

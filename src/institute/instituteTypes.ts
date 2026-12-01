@@ -486,6 +486,9 @@ export interface AttendanceRecord {
   instituteId: string;
   batchId: string;
   batchName?: string;
+  subject?: string;
+  teacherId?: string;
+  teacherName?: string;
   studentId: string;
   studentName: string;
   studentLoginId: string;

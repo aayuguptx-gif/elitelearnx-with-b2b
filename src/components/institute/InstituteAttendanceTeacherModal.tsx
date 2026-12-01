@@ -24,6 +24,7 @@ import { hexToRgba } from '../../utils/brandTheme';
 interface InstituteAttendanceTeacherModalProps {
   instituteId: string;
   batches: any[];
+  timetable?: any[];
   brandTheme?: any;
   onClose: () => void;
 }
@@ -31,6 +32,7 @@ interface InstituteAttendanceTeacherModalProps {
 export default function InstituteAttendanceTeacherModal({
   instituteId,
   batches,
+  timetable = [],
   brandTheme,
   onClose
 }: InstituteAttendanceTeacherModalProps) {
@@ -244,6 +246,17 @@ export default function InstituteAttendanceTeacherModal({
   const selectedBatch = batches.find(b => b.id === selectedBatchId);
   const attendancePercent = totalBatchStudents > 0 ? Math.round((attendeesCount / totalBatchStudents) * 100) : 0;
 
+  const subjectSuggestions = Array.from(
+    new Set(
+      [
+        ...timetable.filter((t: any) => !selectedBatchId || t.batchId === selectedBatchId).map((t: any) => t.subject),
+        ...timetable.map((t: any) => t.subject)
+      ]
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .map(s => s.trim())
+    )
+  );
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in overflow-y-auto">
       <div className="relative w-full max-w-4xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[92vh]">
@@ -316,15 +329,23 @@ export default function InstituteAttendanceTeacherModal({
                 {/* Subject / Topic */}
                 <div>
                   <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-1.5">
-                    Subject / Lecture Topic
+                    Class / Subject Name
                   </label>
                   <input
                     type="text"
+                    list="institute-attendance-subjects"
                     placeholder="e.g. Physics - Laws of Motion"
                     value={subjectName}
                     onChange={e => setSubjectName(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
                   />
+                  {subjectSuggestions.length > 0 && (
+                    <datalist id="institute-attendance-subjects">
+                      {subjectSuggestions.map(subj => (
+                        <option key={subj} value={subj} />
+                      ))}
+                    </datalist>
+                  )}
                 </div>
               </div>
 
