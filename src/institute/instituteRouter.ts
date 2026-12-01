@@ -1577,9 +1577,13 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     users[uIdx].passwordHash = hashPassword(String(newPassword));
     serverDb.setUsers(users);
 
+    const authEmailClean = (auth.userObj?.email || users[uIdx]?.email || '').toLowerCase().trim();
     const members = instituteStore.getMembers();
     for (const m of members) {
-      if (m.userId === auth.userId) {
+      if (
+        m.userId === auth.userId ||
+        (authEmailClean && m.email && m.email.toLowerCase().trim() === authEmailClean)
+      ) {
         m.mustResetPassword = false;
         m.updatedAt = new Date().toISOString();
       }
@@ -4010,14 +4014,21 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
         ? ctx.userId
         : String(req.query.studentUserId || ctx.userId);
 
-    const member = instituteStore
-      .getMembers()
-      .find(
-        m =>
-          m.instituteId === ctx.institute.id &&
-          m.userId === targetStudentUserId &&
-          m.status !== 'deleted'
-      );
+    const member =
+      (ctx.effectiveRole === 'institute_student' && ctx.member ? ctx.member : null) ||
+      instituteStore
+        .getMembers()
+        .find(
+          m =>
+            m.instituteId === ctx.institute.id &&
+            m.userId === targetStudentUserId &&
+            m.status !== 'deleted'
+        );
+
+    const candidateStudentIds = new Set<string>([
+      targetStudentUserId,
+      ...(member?.userId ? [member.userId] : [])
+    ]);
 
     const studentBatchIds = new Set(member?.batchIds || []);
     const allBatches = instituteStore
@@ -4028,7 +4039,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       a =>
         a.instituteId === ctx.institute.id &&
         a.status === 'active' &&
-        ((Array.isArray(a.studentUserIds) && a.studentUserIds.includes(targetStudentUserId)) ||
+        ((Array.isArray(a.studentUserIds) && a.studentUserIds.some(id => candidateStudentIds.has(id))) ||
           (Array.isArray(a.batchIds) && a.batchIds.some(bId => studentBatchIds.has(bId))))
     );
 
@@ -4048,7 +4059,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
 
     const progressList = instituteStore
       .getStudentProgress()
-      .filter(p => p.instituteId === ctx.institute.id && p.studentUserId === targetStudentUserId);
+      .filter(p => p.instituteId === ctx.institute.id && candidateStudentIds.has(p.studentUserId));
     const progressByAssignment = new Map<string, InstituteStudentProgress>();
     for (const p of progressList) {
       progressByAssignment.set(p.assignmentId, p);
