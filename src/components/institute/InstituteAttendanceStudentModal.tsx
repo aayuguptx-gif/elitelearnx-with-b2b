@@ -48,7 +48,9 @@ export default function InstituteAttendanceStudentModal({
   const [isEnrollingFace, setIsEnrollingFace] = useState<boolean>(false);
 
   // Camera states
-  const [isDualSupported, setIsDualSupported] = useState<boolean>(false);
+  const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
+  const [qrFacingMode, setQrFacingMode] = useState<'environment' | 'user'>('environment');
+  const [useMobileCodeMode, setUseMobileCodeMode] = useState<boolean>(false);
   const [activeStep, setActiveStep] = useState<'enroll_face' | 'scan_qr' | 'snap_face' | 'verifying' | 'success'>('scan_qr');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [scannedQrData, setScannedQrData] = useState<any | null>(null);
@@ -70,6 +72,7 @@ export default function InstituteAttendanceStudentModal({
   const frontStreamRef = useRef<MediaStream | null>(null);
   const enrollStreamRef = useRef<MediaStream | null>(null);
   const scanIntervalRef = useRef<any>(null);
+  const qrHandledRef = useRef<boolean>(false);
 
   const getAuthHeaders = (): Record<string, string> => {
     const token = (typeof window !== 'undefined' ? localStorage.getItem('token') : '') || '';
@@ -200,20 +203,77 @@ export default function InstituteAttendanceStudentModal({
     }
   };
 
+  // Attach MediaStream reliably for iOS Safari / Android Chrome / Desktop
+  const attachStreamToVideo = (videoEl: HTMLVideoElement | null, stream: MediaStream | null) => {
+    if (!videoEl || !stream) return;
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.setAttribute('playsinline', 'true');
+    videoEl.setAttribute('webkit-playsinline', 'true');
+    if (videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+    }
+    videoEl.play().catch(() => {});
+  };
+
+  // Request back or front camera with progressive mobile-safe fallbacks
+  const requestCameraStream = async (preferredFacing: 'environment' | 'user'): Promise<MediaStream> => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera API unavailable. Please open this page in HTTPS.');
+    }
+
+    if (preferredFacing === 'environment') {
+      const attempts: MediaStreamConstraints[] = [
+        { video: { facingMode: { exact: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
+      ];
+      for (const constraints of attempts) {
+        try {
+          return await navigator.mediaDevices.getUserMedia(constraints);
+        } catch {
+          // Try next constraint
+        }
+      }
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const rearCam = devices.find(
+          d => d.kind === 'videoinput' && /back|rear|environment/i.test(d.label || '')
+        );
+        if (rearCam?.deviceId) {
+          return await navigator.mediaDevices.getUserMedia({
+            video: { deviceId: { exact: rearCam.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: false
+          });
+        }
+      } catch {
+        // Ignore enumerateDevices fallback errors
+      }
+      return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+  };
+
   // Start Front Camera for One-Time Face Registration
   const startEnrollmentCamera = async () => {
     stopAllCameras();
     setCameraError(null);
+    setCameraStatus('starting');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }
-      });
+      const stream = await requestCameraStream('user');
       enrollStreamRef.current = stream;
-      if (enrollVideoRef.current) {
-        enrollVideoRef.current.srcObject = stream;
-      }
+      attachStreamToVideo(enrollVideoRef.current, stream);
+      setCameraStatus('active');
     } catch (err: any) {
       console.warn('Enrollment camera error:', err);
+      setCameraStatus('error');
       setCameraError('Unable to access front camera for Face ID registration.');
     }
   };
@@ -239,7 +299,9 @@ export default function InstituteAttendanceStudentModal({
       setIsFaceEnrolled(true);
       setActiveStep('scan_qr');
       stopAllCameras();
-      initCameras();
+      setTimeout(() => {
+        initCameras(qrFacingMode, useMobileCodeMode);
+      }, 250);
     } catch (err: any) {
       alert(err.message || 'Error registering Face ID');
     } finally {
@@ -247,88 +309,85 @@ export default function InstituteAttendanceStudentModal({
     }
   };
 
-  // Start Camera Stream for QR (Mobile) or Webcam Face (Laptop/Desktop)
-  const initCameras = async () => {
+  // Start single active camera stream (Back Camera QR on mobile, or Front Webcam on Laptop / Code Fallback)
+  const initCameras = async (
+    facingOverride: 'environment' | 'user' = qrFacingMode,
+    forceCodeMode: boolean = useMobileCodeMode
+  ) => {
     setCameraError(null);
+    setCameraStatus('starting');
+    qrHandledRef.current = false;
     stopAllCameras();
 
     try {
-      if (!isMobileDevice) {
-        // Laptop / Mac / Desktop: Open front user webcam directly facing student
-        const frontStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }
-        });
+      if (!isMobileDevice || forceCodeMode) {
+        // Laptop / Mac / Desktop OR Mobile 6-digit fallback: Front webcam only
+        const frontStream = await requestCameraStream('user');
         frontStreamRef.current = frontStream;
-        if (frontVideoRef.current) {
-          frontVideoRef.current.srcObject = frontStream;
-        }
+        attachStreamToVideo(frontVideoRef.current, frontStream);
+        setCameraStatus('active');
         return;
       }
 
-      // Mobile: 1. Back Camera for QR scanning
-      const backStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } }
-      });
+      // Mobile Step 1: Open ONLY the Back Camera (iOS Safari stops the first track if two cameras open at once)
+      const backStream = await requestCameraStream(facingOverride);
       backStreamRef.current = backStream;
-      if (backVideoRef.current) {
-        backVideoRef.current.srcObject = backStream;
-      }
-
-      // 2. Try simultaneous Front Camera (Dual camera check)
-      try {
-        const frontStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'user' }, width: { ideal: 320 }, height: { ideal: 240 } }
-        });
-        frontStreamRef.current = frontStream;
-        if (frontVideoRef.current) {
-          frontVideoRef.current.srcObject = frontStream;
-        }
-        setIsDualSupported(true);
-      } catch (frontErr) {
-        console.info('Dual camera concurrent stream unavailable on this device. Using smart sequential flow.');
-        setIsDualSupported(false);
-      }
+      attachStreamToVideo(backVideoRef.current, backStream);
+      setCameraStatus('active');
 
       // Start QR Scanner loop
       startQrScanning();
     } catch (err: any) {
       console.warn('Camera access error:', err);
-      setCameraError('Camera access failed. Please ensure camera permissions are allowed in your browser.');
+      setCameraStatus('error');
+      setCameraError(
+        err?.message?.includes('HTTPS')
+          ? err.message
+          : 'Camera access failed. Please allow camera permission and tap Retry Camera.'
+      );
     }
   };
 
-  // Switch to Front Camera for Face Snap (in sequential mode)
+  // Switch cleanly from Back Camera to Front Camera for Face Snap (sequential mobile flow)
   const openFrontCameraForSnap = async () => {
     stopAllCameras();
+    setCameraError(null);
+    setCameraStatus('starting');
+    // Allow iOS AVCaptureSession ~250ms to release the rear lens cleanly
+    await new Promise(resolve => setTimeout(resolve, 250));
     try {
-      const frontStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }
-      });
+      const frontStream = await requestCameraStream('user');
       frontStreamRef.current = frontStream;
-      if (frontVideoRef.current) {
-        frontVideoRef.current.srcObject = frontStream;
-      }
+      attachStreamToVideo(frontVideoRef.current, frontStream);
+      setCameraStatus('active');
     } catch (err) {
-      setCameraError('Unable to open front camera for face verification.');
+      console.warn('Front camera snap error:', err);
+      setCameraStatus('error');
+      setCameraError('Unable to open front camera for face verification. Please tap Retry.');
     }
   };
 
   // Continuous frame scanning for QR code
   const startQrScanning = () => {
+    if (scanIntervalRef.current) {
+      clearInterval(scanIntervalRef.current);
+      scanIntervalRef.current = null;
+    }
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
 
     scanIntervalRef.current = setInterval(async () => {
+      if (qrHandledRef.current) return;
       const video = backVideoRef.current;
-      if (!video || video.readyState < 2) return;
+      if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
 
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
       const rawValue = await detectQrFromCanvas(canvas);
-      if (rawValue) {
+      if (rawValue && !qrHandledRef.current) {
         try {
           const parsed = JSON.parse(rawValue);
           if (parsed.sid && parsed.tok) {
@@ -340,26 +399,29 @@ export default function InstituteAttendanceStudentModal({
           }
         }
       }
-    }, 400);
+    }, 250);
   };
 
-  // Handle successful QR detection
+  // Handle successful QR detection -> release back cam -> open front cam
   const handleQrCodeDetected = (parsedPayload: any) => {
-    if (scanIntervalRef.current) {
-      clearInterval(scanIntervalRef.current);
-      scanIntervalRef.current = null;
-    }
+    if (qrHandledRef.current) return;
+    qrHandledRef.current = true;
+    stopAllCameras();
     setScannedQrData(parsedPayload);
+    setActiveStep('snap_face');
+    openFrontCameraForSnap();
+  };
 
-    // If dual camera was active, instantly take front face snapshot!
-    if (isDualSupported && frontVideoRef.current) {
-      captureFaceFromVideo(frontVideoRef.current);
-      submitAttendanceVerification(parsedPayload);
-    } else {
-      // Sequential flow: Transition to Front Camera face snap
-      setActiveStep('snap_face');
-      openFrontCameraForSnap();
-    }
+  const handleFlipQrCamera = () => {
+    const nextFacing: 'environment' | 'user' = qrFacingMode === 'environment' ? 'user' : 'environment';
+    setQrFacingMode(nextFacing);
+    initCameras(nextFacing, false);
+  };
+
+  const handleToggleMobileCodeMode = () => {
+    const nextMode = !useMobileCodeMode;
+    setUseMobileCodeMode(nextMode);
+    initCameras(qrFacingMode, nextMode);
   };
 
   // Capture face snapshot with real-time biometric liveness & presence analysis
@@ -472,7 +534,7 @@ export default function InstituteAttendanceStudentModal({
           studentLat: currentLat,
           studentLng: currentLng,
           capturedFaceBase64: photoToUse,
-          verificationMethod: forcedMethod || (isDualSupported ? 'dual_camera' : 'sequential_camera'),
+          verificationMethod: forcedMethod || 'sequential_camera',
           deviceInfo: navigator.userAgent
         })
       });
@@ -492,7 +554,7 @@ export default function InstituteAttendanceStudentModal({
     } catch (err: any) {
       alert(err.message || 'Verification Error');
       setActiveStep('scan_qr');
-      initCameras();
+      initCameras(qrFacingMode, useMobileCodeMode);
     } finally {
       setIsSubmitting(false);
     }
@@ -501,46 +563,63 @@ export default function InstituteAttendanceStudentModal({
   // Trigger camera once session & geofence are confirmed and face is enrolled
   useEffect(() => {
     if (activeSession && isInsideGeofence !== false && !alreadyMarked && isFaceEnrolled && activeStep === 'scan_qr') {
-      initCameras();
+      initCameras(qrFacingMode, useMobileCodeMode);
     }
   }, [activeSession, isInsideGeofence, alreadyMarked, isFaceEnrolled]);
 
+  // Ensure active MediaStreams remain attached when conditionally rendered video elements mount
+  useEffect(() => {
+    if (activeStep === 'enroll_face' && enrollStreamRef.current) {
+      attachStreamToVideo(enrollVideoRef.current, enrollStreamRef.current);
+    } else if (activeStep === 'scan_qr') {
+      if ((!isMobileDevice || useMobileCodeMode) && frontStreamRef.current) {
+        attachStreamToVideo(frontVideoRef.current, frontStreamRef.current);
+      } else if (isMobileDevice && !useMobileCodeMode && backStreamRef.current) {
+        attachStreamToVideo(backVideoRef.current, backStreamRef.current);
+      }
+    } else if (activeStep === 'snap_face' && frontStreamRef.current) {
+      attachStreamToVideo(frontVideoRef.current, frontStreamRef.current);
+    }
+  }, [activeStep, useMobileCodeMode, cameraStatus]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto">
-      <div className="relative w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[94vh]">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-2 sm:p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto">
+      <div className="relative w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl sm:rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[92dvh]">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center font-bold">
-              <Camera className="w-5 h-5" />
+        <div className="flex items-center justify-between gap-2 px-4 py-3 sm:px-6 sm:py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center font-bold shrink-0">
+              <Camera className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
                 Mark Live Attendance
               </h3>
-              <p className="text-[11px] text-slate-500">
+              <p className="text-[11px] text-slate-500 truncate">
                 {studentName} • Biometric Camera Verification
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={() => {
               stopAllCameras();
               onClose();
             }}
-            className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            aria-label="Close modal"
+            className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="p-6 overflow-y-auto space-y-5 flex-1">
+        <div className="p-3.5 sm:p-6 overflow-y-auto space-y-3.5 sm:space-y-4 flex-1">
           {/* Geolocation Check Banner */}
-          <div className="p-3.5 rounded-2xl border transition-all text-xs flex items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-3 rounded-2xl border transition-all text-xs flex items-center justify-between gap-2.5 bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700">
+            <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
               <MapPin
-                className={`w-4 h-4 flex-shrink-0 ${
+                className={`w-4 h-4 flex-shrink-0 mt-0.5 sm:mt-0 ${
                   isInsideGeofence === true
                     ? 'text-emerald-500'
                     : isInsideGeofence === false
@@ -548,28 +627,54 @@ export default function InstituteAttendanceStudentModal({
                     : 'text-amber-500 animate-pulse'
                 }`}
               />
-              <div className="truncate">
+              <div className="min-w-0 leading-snug">
                 {gpsLoading ? (
                   <span className="text-slate-500">Verifying classroom location...</span>
                 ) : isInsideGeofence === true ? (
                   <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                    Location Verified: Inside Institute ({distanceMeters}m away)
+                    Location Verified: Inside Institute ({distanceMeters}m)
                   </span>
                 ) : isInsideGeofence === false ? (
                   <span className="font-semibold text-rose-600 dark:text-rose-400">
                     Outside Classroom: {distanceMeters}m away (Max: {activeSession?.allowedRadiusMeters || 80}m)
                   </span>
+                ) : gpsError ? (
+                  <span className="text-amber-600 dark:text-amber-400 font-medium">{gpsError}</span>
                 ) : (
                   <span className="text-slate-500">GPS location active</span>
                 )}
               </div>
             </div>
             {isInsideGeofence === true && (
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400">
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400 shrink-0">
                 PASS
               </span>
             )}
           </div>
+
+          {/* Mobile 2-Step Indicator */}
+          {isMobileDevice && activeSession && isInsideGeofence !== false && isFaceEnrolled && !useMobileCodeMode && (activeStep === 'scan_qr' || activeStep === 'snap_face') && (
+            <div className="grid grid-cols-2 gap-2 text-[11px] font-semibold">
+              <div
+                className={`px-2.5 py-1.5 rounded-xl border text-center truncate ${
+                  activeStep === 'scan_qr'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 text-indigo-700 dark:text-indigo-300'
+                    : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                1. Scan QR (Back Cam)
+              </div>
+              <div
+                className={`px-2.5 py-1.5 rounded-xl border text-center truncate ${
+                  activeStep === 'snap_face'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-400 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400'
+                }`}
+              >
+                2. Face Verify (Front Cam)
+              </div>
+            </div>
+          )}
 
           {/* Outside geofence error */}
           {isInsideGeofence === false && (
@@ -613,7 +718,7 @@ export default function InstituteAttendanceStudentModal({
                 </div>
               </div>
 
-              <div className="relative rounded-2xl overflow-hidden bg-slate-900 border-2 border-indigo-500 shadow-inner aspect-[4/3] flex items-center justify-center">
+              <div className="relative rounded-2xl overflow-hidden bg-slate-950 border-2 border-indigo-500 shadow-inner aspect-[3/4] sm:aspect-[4/3] max-h-[46dvh] sm:max-h-none flex items-center justify-center">
                 <video
                   ref={enrollVideoRef}
                   autoPlay
@@ -623,11 +728,11 @@ export default function InstituteAttendanceStudentModal({
                 />
 
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <div className="w-48 h-60 border-2 border-dashed border-indigo-400 rounded-full shadow-[0_0_25px_rgba(99,102,241,0.4)]" />
+                  <div className="w-[54%] max-w-[180px] aspect-[3/4] border-2 border-dashed border-indigo-400 rounded-full shadow-[0_0_25px_rgba(99,102,241,0.4)]" />
                 </div>
 
-                <div className="absolute bottom-3 inset-x-3 text-center pointer-events-none">
-                  <span className="px-3 py-1 rounded-full bg-black/70 backdrop-blur-sm text-indigo-300 text-[11px] font-semibold">
+                <div className="absolute bottom-3 inset-x-3 flex justify-center pointer-events-none">
+                  <span className="inline-block max-w-[92%] px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-indigo-200 text-[11px] font-semibold leading-tight">
                     Look straight at the camera with clear lighting
                   </span>
                 </div>
@@ -699,22 +804,37 @@ export default function InstituteAttendanceStudentModal({
 
           {/* ================= STEP: ATTENDANCE SCAN / VERIFICATION ================= */}
           {activeStep === 'scan_qr' && activeSession && isInsideGeofence !== false && isFaceEnrolled && (
-            <div className="space-y-4">
-              {!isMobileDevice ? (
-                /* ================= LAPTOP / MAC / DESKTOP WEBCAM MODE ================= */
-                <div className="space-y-4 animate-fade-in">
-                  <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-700 dark:text-indigo-300 flex items-center justify-between">
+            <div className="space-y-3.5 sm:space-y-4">
+              {!isMobileDevice || useMobileCodeMode ? (
+                /* ================= WEBCAM + 6-CHAR CODE MODE (LAPTOP / MOBILE FALLBACK) ================= */
+                <div className="space-y-3.5 animate-fade-in">
+                  <div className="p-2.5 sm:p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-700 dark:text-indigo-300 flex flex-wrap items-center justify-between gap-2">
                     <span className="flex items-center gap-2 font-semibold">
-                      <Laptop className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                      Laptop / Mac Mode Detected
+                      {isMobileDevice ? (
+                        <Smartphone className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                      ) : (
+                        <Laptop className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                      )}
+                      {isMobileDevice ? 'Manual Code + Front Face Mode' : 'Laptop / Mac Mode Detected'}
                     </span>
-                    <span className="text-[10px] bg-indigo-100 dark:bg-indigo-900 px-2 py-0.5 rounded font-bold">
-                      Webcam Active
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {isMobileDevice && (
+                        <button
+                          type="button"
+                          onClick={handleToggleMobileCodeMode}
+                          className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 underline cursor-pointer"
+                        >
+                          Back to QR Scan
+                        </button>
+                      )}
+                      <span className="text-[10px] bg-indigo-100 dark:bg-indigo-900 px-2 py-0.5 rounded font-bold">
+                        {cameraStatus === 'starting' ? 'Starting...' : 'Webcam Active'}
+                      </span>
+                    </div>
                   </div>
 
-                  {/* Laptop Webcam Video Feed */}
-                  <div className="relative rounded-2xl overflow-hidden bg-slate-900 border-2 border-indigo-500 shadow-inner aspect-[4/3] flex items-center justify-center">
+                  {/* Webcam Video Feed */}
+                  <div className="relative rounded-2xl overflow-hidden bg-slate-950 border-2 border-indigo-500 shadow-inner aspect-[3/4] sm:aspect-[4/3] max-h-[42dvh] sm:max-h-none flex items-center justify-center">
                     <video
                       ref={frontVideoRef}
                       autoPlay
@@ -725,17 +845,37 @@ export default function InstituteAttendanceStudentModal({
 
                     {/* Face Oval Reticle */}
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                      <div className="w-44 h-56 border-2 border-dashed border-indigo-400 rounded-full shadow-[0_0_25px_rgba(99,102,241,0.4)]" />
+                      <div className="w-[52%] max-w-[170px] aspect-[3/4] border-2 border-dashed border-indigo-400 rounded-full shadow-[0_0_25px_rgba(99,102,241,0.4)]" />
                     </div>
 
-                    <div className="absolute bottom-3 inset-x-3 text-center pointer-events-none">
-                      <span className="px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-indigo-300 text-[11px] font-semibold">
-                        Look straight at your webcam while entering the teacher screen code
+                    {cameraStatus === 'starting' && (
+                      <div className="absolute inset-0 bg-slate-950/75 flex flex-col items-center justify-center gap-2 text-white text-xs">
+                        <RefreshCw className="w-5 h-5 animate-spin text-indigo-400" />
+                        <span>Starting front camera...</span>
+                      </div>
+                    )}
+
+                    <div className="absolute bottom-2.5 inset-x-2.5 flex justify-center pointer-events-none">
+                      <span className="inline-block max-w-[92%] px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-indigo-200 text-[11px] font-semibold leading-tight text-center">
+                        Look straight at camera while entering the teacher screen code
                       </span>
                     </div>
                   </div>
 
-                  {/* Code Input & Submit for Laptop */}
+                  {cameraError && (
+                    <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+                      <span>{cameraError}</span>
+                      <button
+                        type="button"
+                        onClick={() => initCameras(qrFacingMode, useMobileCodeMode)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Code Input & Submit */}
                   <div className="space-y-3 pt-1">
                     <div>
                       <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
@@ -747,7 +887,7 @@ export default function InstituteAttendanceStudentModal({
                         placeholder="e.g. K9X-402"
                         value={laptopPasscodeInput}
                         onChange={e => setLaptopPasscodeInput(e.target.value.toUpperCase())}
-                        className="w-full px-4 py-3 text-center font-mono text-lg font-black tracking-widest rounded-xl border-2 border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-800 text-indigo-900 dark:text-white uppercase outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="w-full px-4 py-2.5 sm:py-3 text-center font-mono text-lg font-black tracking-widest rounded-xl border-2 border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-800 text-indigo-900 dark:text-white uppercase outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
 
@@ -755,45 +895,53 @@ export default function InstituteAttendanceStudentModal({
                       type="button"
                       onClick={handleLaptopSubmit}
                       disabled={isSubmitting || !laptopPasscodeInput.trim()}
-                      className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-lg shadow-indigo-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
+                      className="w-full py-3 sm:py-3.5 px-5 rounded-xl font-bold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-lg shadow-indigo-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
                     >
                       <Camera className="w-4 h-4" />
-                      {isSubmitting ? 'Verifying Face & Code...' : 'Verify Webcam Face & Confirm Attendance'}
+                      {isSubmitting ? 'Verifying Face & Code...' : 'Verify Face & Confirm Attendance'}
                     </button>
                   </div>
                 </div>
               ) : (
-                /* ================= SMARTPHONE CAMERA QR SCANNER ================= */
-                <div className="space-y-4">
-                  <div className="relative rounded-2xl overflow-hidden bg-slate-900 border-2 border-indigo-500/40 shadow-inner aspect-[4/3] flex items-center justify-center">
+                /* ================= SMARTPHONE BACK-CAMERA QR SCANNER (SEQUENTIAL) ================= */
+                <div className="space-y-3.5">
+                  <div className="relative rounded-2xl overflow-hidden bg-slate-950 border-2 border-indigo-500/50 shadow-inner aspect-[3/4] sm:aspect-[4/3] max-h-[46dvh] sm:max-h-none flex items-center justify-center">
                     {/* Back Camera Video */}
                     <video
                       ref={backVideoRef}
                       autoPlay
                       playsInline
                       muted
-                      className="w-full h-full object-cover"
+                      className={`w-full h-full object-cover ${qrFacingMode === 'user' ? 'scale-x-[-1]' : ''}`}
                     />
 
-                    {/* Picture-in-Picture: Front Camera (If Dual Camera is supported) */}
-                    {isDualSupported && (
-                      <div className="absolute top-3 right-3 w-28 h-28 rounded-2xl overflow-hidden border-2 border-emerald-400 shadow-xl bg-slate-950 z-20">
-                        <video
-                          ref={frontVideoRef}
-                          autoPlay
-                          playsInline
-                          muted
-                          className="w-full h-full object-cover scale-x-[-1]"
-                        />
-                        <div className="absolute bottom-1 inset-x-0 text-center text-[9px] font-bold text-emerald-400 bg-black/60 py-0.5">
-                          Front Face
-                        </div>
+                    {/* Flip Camera & Active Lens Pill */}
+                    <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between gap-2 z-20">
+                      <span className="px-2.5 py-1 rounded-full bg-black/65 backdrop-blur-sm text-white text-[10px] font-bold border border-white/15 flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full ${cameraStatus === 'active' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                        {qrFacingMode === 'environment' ? 'Back Camera' : 'Front Camera'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleFlipQrCamera}
+                        className="px-2.5 py-1 rounded-full bg-black/70 hover:bg-black/85 backdrop-blur-sm text-white text-[10px] font-bold border border-white/20 flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Flip Camera
+                      </button>
+                    </div>
+
+                    {/* Starting / Error Overlay */}
+                    {cameraStatus === 'starting' && (
+                      <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center gap-2 text-white text-xs z-10">
+                        <RefreshCw className="w-6 h-6 animate-spin text-indigo-400" />
+                        <span>Activating back camera...</span>
                       </div>
                     )}
 
                     {/* Target QR Reticle Frame */}
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                      <div className="w-52 h-52 border-2 border-indigo-400 rounded-2xl relative animate-pulse shadow-[0_0_20px_rgba(99,102,241,0.4)]">
+                      <div className="w-[64%] max-w-[210px] aspect-square border-2 border-indigo-400 rounded-2xl relative animate-pulse shadow-[0_0_20px_rgba(99,102,241,0.4)]">
                         <div className="absolute top-0 left-0 w-4 h-4 border-t-4 border-l-4 border-indigo-400 -mt-1 -ml-1 rounded-tl" />
                         <div className="absolute top-0 right-0 w-4 h-4 border-t-4 border-r-4 border-indigo-400 -mt-1 -mr-1 rounded-tr" />
                         <div className="absolute bottom-0 left-0 w-4 h-4 border-b-4 border-l-4 border-indigo-400 -mb-1 -ml-1 rounded-bl" />
@@ -801,27 +949,39 @@ export default function InstituteAttendanceStudentModal({
                       </div>
                     </div>
 
-                    {/* Overlay Instruction */}
-                    <div className="absolute bottom-3 inset-x-3 text-center pointer-events-none">
-                      <span className="px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-white text-[11px] font-semibold border border-white/10">
-                        {isDualSupported
-                          ? 'Point back camera at teacher QR (Front camera verifying face)'
-                          : 'Scan the live QR code on teacher screen'}
+                    {/* Clean Overlay Instruction Pill */}
+                    <div className="absolute bottom-3 inset-x-3 flex justify-center pointer-events-none">
+                      <span className="inline-block max-w-[92%] px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-white text-[11px] font-semibold border border-white/10 leading-tight text-center">
+                        Point back camera at teacher QR code
                       </span>
                     </div>
                   </div>
 
                   {cameraError && (
-                    <div className="text-xs text-rose-600 text-center font-medium">
-                      {cameraError}
+                    <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300 font-medium">
+                      <span className="leading-snug">{cameraError}</span>
+                      <button
+                        type="button"
+                        onClick={() => initCameras(qrFacingMode, false)}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                      >
+                        Retry Camera
+                      </button>
                     </div>
                   )}
 
-                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 text-center">
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-center gap-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                      Mobile Camera Scan Active • Anti-Proxy Protection
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 text-center">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      Step 1 of 2 • Front face scan next
                     </span>
+                    <button
+                      type="button"
+                      onClick={handleToggleMobileCodeMode}
+                      className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Can&apos;t scan? Enter 6-Digit Code
+                    </button>
                   </div>
                 </div>
               )}
@@ -830,8 +990,8 @@ export default function InstituteAttendanceStudentModal({
 
           {/* ================= STEP: SNAP FACE (FRONT CAMERA SEQUENTIAL) ================= */}
           {activeStep === 'snap_face' && (
-            <div className="space-y-4 animate-fade-in">
-              <div className="relative rounded-2xl overflow-hidden bg-slate-900 border-2 border-emerald-500 shadow-inner aspect-[4/3] flex items-center justify-center">
+            <div className="space-y-3.5 animate-fade-in">
+              <div className="relative rounded-2xl overflow-hidden bg-slate-950 border-2 border-emerald-500 shadow-inner aspect-[3/4] sm:aspect-[4/3] max-h-[46dvh] sm:max-h-none flex items-center justify-center">
                 <video
                   ref={frontVideoRef}
                   autoPlay
@@ -840,23 +1000,43 @@ export default function InstituteAttendanceStudentModal({
                   className="w-full h-full object-cover scale-x-[-1]"
                 />
 
+                {cameraStatus === 'starting' && (
+                  <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center gap-2 text-white text-xs z-10">
+                    <RefreshCw className="w-6 h-6 animate-spin text-emerald-400" />
+                    <span>Switching to front camera...</span>
+                  </div>
+                )}
+
                 {/* Face Oval Reticle */}
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <div className="w-48 h-60 border-2 border-dashed border-emerald-400 rounded-full shadow-[0_0_25px_rgba(16,185,129,0.4)]" />
+                  <div className="w-[54%] max-w-[180px] aspect-[3/4] border-2 border-dashed border-emerald-400 rounded-full shadow-[0_0_25px_rgba(16,185,129,0.4)]" />
                 </div>
 
-                <div className="absolute bottom-3 inset-x-3 text-center pointer-events-none">
-                  <span className="px-3 py-1 rounded-full bg-black/70 backdrop-blur-sm text-emerald-400 text-[11px] font-semibold border border-emerald-500/20">
-                    Step 2: Look at the camera to verify your face
+                <div className="absolute bottom-3 inset-x-3 flex justify-center pointer-events-none">
+                  <span className="inline-block max-w-[92%] px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-emerald-300 text-[11px] font-semibold border border-emerald-500/20 leading-tight text-center">
+                    Step 2: Center your face inside the oval frame
                   </span>
                 </div>
               </div>
+
+              {cameraError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+                  <span>{cameraError}</span>
+                  <button
+                    type="button"
+                    onClick={openFrontCameraForSnap}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               <button
                 type="button"
                 onClick={handleFaceSnapAndSubmit}
                 disabled={isSubmitting}
-                className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm"
+                className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
               >
                 <Eye className="w-4 h-4" />
                 {isSubmitting ? 'Verifying Face Match...' : 'Verify Face & Confirm Attendance'}

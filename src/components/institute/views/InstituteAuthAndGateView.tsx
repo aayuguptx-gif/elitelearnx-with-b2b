@@ -214,8 +214,8 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
 
     return (
       <div className="min-h-screen bg-[#FCF8F5] dark:bg-[#121212] text-[#171613] dark:text-[#F3F1EC] flex flex-col font-sans">
-        <header className="h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-6 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <header className="min-h-[56px] sm:h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-3 sm:px-6 py-2 sm:py-0 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             {ctx?.user?.roleType !== 'institute_admin' && (
               <button
                 type="button"
@@ -225,20 +225,20 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
                   } catch (_) {}
                   onNavigateHome();
                 }}
-                className="p-2 rounded-xl text-[#625F58] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F0EFEC] dark:hover:bg-[#252525] cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+                className="p-2 rounded-xl text-[#625F58] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F0EFEC] dark:hover:bg-[#252525] cursor-pointer flex items-center gap-1.5 text-xs font-semibold shrink-0"
                 title="Return to Student Platform"
               >
                 <GraduationCap className="h-4 w-4 text-[#7C4DEF]" />
-                <span>Student Platform</span>
+                <span className="hidden sm:inline">Student Platform</span>
               </button>
             )}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <ThemeToggle />
             <button
               type="button"
               onClick={handleInstituteLogout}
-              className="px-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#333] hover:bg-[#F0EFEC] dark:hover:bg-[#252525] text-xs font-semibold flex items-center gap-1.5 text-[#625F58] dark:text-[#A19D95] cursor-pointer"
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#333] hover:bg-[#F0EFEC] dark:hover:bg-[#252525] text-xs font-semibold flex items-center gap-1.5 text-[#625F58] dark:text-[#A19D95] cursor-pointer"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span>Sign Out</span>
@@ -432,8 +432,8 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
   if (!selectedInstituteId || !dashboardData) {
     return (
       <div className="min-h-screen bg-[#FCF8F5] dark:bg-[#121212] text-[#171613] dark:text-[#F3F1EC] flex flex-col">
-        <header className="h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-6 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <header className="min-h-[56px] sm:h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-3 sm:px-6 py-2 sm:py-0 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             {ctx?.user?.roleType !== 'institute_admin' && (
               <>
                 <button
@@ -444,23 +444,23 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
                     } catch (_) {}
                     onNavigateHome();
                   }}
-                  className="p-2 rounded-xl text-[#625F58] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F0EFEC] dark:hover:bg-[#252525] cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+                  className="p-1.5 sm:p-2 rounded-xl text-[#625F58] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F0EFEC] dark:hover:bg-[#252525] cursor-pointer flex items-center gap-1.5 text-xs font-semibold shrink-0"
                   title="Return to Individual Student Platform"
                 >
                   <GraduationCap className="h-4 w-4 text-[#7C4DEF]" />
-                  <span>Student Platform</span>
+                  <span className="hidden sm:inline">Student Platform</span>
                 </button>
-                <span className="text-[#E5DACE] dark:text-[#333333]">|</span>
+                <span className="text-[#E5DACE] dark:text-[#333333] shrink-0">|</span>
               </>
             )}
-            <div className="flex items-center gap-2">
-              <Building2 className="h-5 w-5 text-[#7C4DEF]" />
-              <span className="font-bold text-base tracking-tight">
+            <div className="flex items-center gap-2 min-w-0">
+              <Building2 className="h-5 w-5 text-[#7C4DEF] shrink-0" />
+              <span className="font-bold text-sm sm:text-base tracking-tight truncate">
                 Elite<span className="text-[#7C4DEF]">LearnX</span> Institute Portal
               </span>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <ThemeToggle variant="button" />
             <span className="hidden sm:inline-block text-xs px-2.5 py-1 rounded-full font-bold bg-[#E9DFFF] dark:bg-[#7C4DEF]/30 text-[#7C4DEF] dark:text-[#C3B1FF] border border-[#7C4DEF]/30">
               Institute Mode

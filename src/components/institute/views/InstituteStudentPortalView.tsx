@@ -265,33 +265,33 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
     return (
       <div
         style={instituteScopeStyles}
-        className="institute-mode-scope min-h-screen bg-[#FCF8F5] dark:bg-[#121212] text-[#171613] dark:text-[#F3F1EC] flex flex-col"
+        className="institute-mode-scope min-h-screen bg-[#FCF8F5] dark:bg-[#121212] text-[#171613] dark:text-[#F3F1EC] flex flex-col overflow-x-hidden w-full max-w-full"
       >
         <style dangerouslySetInnerHTML={{ __html: scopedThemeCss }} />
         {/* Scoped Institute Branded Header */}
         <header
-          className="sticky top-0 z-30 h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-4 sm:px-8 flex items-center justify-between"
+          className="sticky top-0 z-30 min-h-[56px] sm:h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-3 sm:px-8 py-2 sm:py-0 flex items-center justify-between gap-2"
           style={{ borderBottomColor: `${themePrimary}40` }}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
             {activeInstitute?.branding?.logoUrl ? (
               <img src={activeInstitute.branding.logoUrl}
                 alt={activeInstitute.name}
-                className="h-9 w-9 rounded-xl object-contain border border-[#E5DACE] dark:border-[#3E3E3E] bg-white dark:bg-[#252525]"
+                className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl object-contain border border-[#E5DACE] dark:border-[#3E3E3E] bg-white dark:bg-[#252525] shrink-0"
               loading="lazy" decoding="async" />
             ) : (
               <div
-                className="h-9 w-9 rounded-xl flex items-center justify-center text-white font-bold text-sm"
+                className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl flex items-center justify-center text-white font-bold text-sm shrink-0"
                 style={{ backgroundColor: themePrimary }}
               >
                 {activeInstitute?.name?.[0] || 'I'}
               </div>
             )}
-            <div>
-              <h1 className="text-sm sm:text-base font-bold text-[#171613] dark:text-white leading-tight">
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-bold text-[#171613] dark:text-white leading-tight truncate">
                 {activeInstitute?.branding?.instituteName || activeInstitute?.name}
               </h1>
-              <p className="text-[10px] text-[#625F58] dark:text-[#A19D95] font-mono">
+              <p className="text-[10px] text-[#625F58] dark:text-[#A19D95] font-mono truncate">
                 Student ID: {studentPortalData.member?.loginId} • Plan valid till{' '}
                 {studentPortalData.member?.planExpiryDate
                   ? new Date(studentPortalData.member.planExpiryDate).toLocaleDateString()
@@ -300,22 +300,25 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {onOpenGamification && (
               <button
                 type="button"
                 onClick={onOpenGamification}
-                className="px-2.5 py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
+                className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
+                title="XP & Streak"
               >
                 <Award className="h-3.5 w-3.5 text-[#7C4DEF]" />
-                <span>XP & Streak</span>
+                <span className="hidden sm:inline">XP & Streak</span>
+                <span className="sm:hidden">XP</span>
               </button>
             )}
             {onOpenWeakTopics && (
               <button
                 type="button"
                 onClick={onOpenWeakTopics}
-                className="px-2.5 py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
+                className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
+                title="Weak Points"
               >
                 <Target className="h-3.5 w-3.5 text-[#7C4DEF]" />
                 <span className="hidden sm:inline">Weak Points</span>
@@ -325,7 +328,8 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
               <button
                 type="button"
                 onClick={onOpenRevision}
-                className="px-2.5 py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
+                className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
+                title="Revision"
               >
                 <RotateCcw className="h-3.5 w-3.5 text-[#7C4DEF]" />
                 <span className="hidden sm:inline">Revision</span>
@@ -335,35 +339,38 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
               <button
                 type="button"
                 onClick={onNavigateHome}
-                className="px-3 py-1.5 rounded-xl bg-[#F0EFEC] dark:bg-[#252525] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-[#171613] dark:text-white text-xs font-semibold cursor-pointer"
+                className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#F0EFEC] dark:bg-[#252525] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-[#171613] dark:text-white text-xs font-semibold cursor-pointer"
                 title="Return to Individual Student Workspace"
               >
-                Workspace Home
+                <span className="hidden sm:inline">Workspace Home</span>
+                <span className="sm:hidden">Home</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => setShowAttendanceModal(true)}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm hover:opacity-95 transition-opacity"
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm hover:opacity-95 transition-opacity"
               title="Mark Live Class Attendance"
             >
               <Camera className="h-3.5 w-3.5" />
-              <span>Mark Attendance</span>
+              <span className="hidden sm:inline">Mark Attendance</span>
+              <span className="sm:hidden">Attend</span>
             </button>
             <ThemeToggle variant="icon-only" />
             <button
               type="button"
               onClick={handleInstituteLogout}
-              className="px-3 py-1.5 rounded-xl bg-[#FBE8E6] dark:bg-rose-950/40 text-[#B42318] dark:text-rose-300 hover:bg-[#F9D8D5] dark:hover:bg-rose-900/50 text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+              aria-label="Logout"
+              className="p-2 sm:px-3 sm:py-1.5 rounded-xl bg-[#FBE8E6] dark:bg-rose-950/40 text-[#B42318] dark:text-rose-300 hover:bg-[#F9D8D5] dark:hover:bg-rose-900/50 text-xs font-semibold cursor-pointer flex items-center gap-1.5"
               title="Log out of Institute Portal"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span>Logout</span>
+              <span className="hidden sm:inline">Logout</span>
             </button>
           </div>
         </header>
 
-        <div className="max-w-6xl w-full mx-auto p-4 sm:p-8 space-y-6">
+        <div className="max-w-6xl w-full mx-auto p-3 sm:p-8 space-y-4 sm:space-y-6">
           {errorMsg && (
             <div className="p-3.5 rounded-xl bg-[#FBE8E6] text-[#B42318] text-xs flex items-center justify-between">
               <span className="flex items-center gap-2">
@@ -384,21 +391,21 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
           )}
 
           {/* LIVE CLASS ATTENDANCE CARD */}
-          <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-indigo-500/5 dark:from-indigo-950/40 dark:via-purple-950/30 dark:to-slate-900 border border-indigo-200 dark:border-indigo-800/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-sm">
-            <div className="flex items-center gap-3.5">
-              <div className="w-11 h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-500/25">
+          <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-indigo-500/5 dark:from-indigo-950/40 dark:via-purple-950/30 dark:to-slate-900 border border-indigo-200 dark:border-indigo-800/60 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3.5 sm:gap-4 shadow-sm">
+            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-500/25">
                 <QrCode className="w-5 h-5" />
               </div>
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
                     Live Anti-Proxy Attendance
                   </h3>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
-                    Dual-Camera + GPS
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap">
+                    Live QR + Face + GPS
                   </span>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                   Scan the live dynamic QR code on the teacher screen to verify presence and earn +15 XP.
                 </p>
               </div>
@@ -406,7 +413,7 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
             <button
               type="button"
               onClick={() => setShowAttendanceModal(true)}
-              className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shrink-0 flex items-center gap-2 shadow-md shadow-indigo-600/20 transition-all cursor-pointer"
+              className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shrink-0 flex items-center gap-2 shadow-md shadow-indigo-600/20 transition-all cursor-pointer"
             >
               <Camera className="w-4 h-4" />
               Mark Attendance Now
