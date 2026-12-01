@@ -1,0 +1,517 @@
+# ELITELEARNX — CRITICAL ATOMIC NOTE + CREDIT FIX, SECURITY HARDENING & FULL FORENSIC AUDIT
+
+## PRIMARY OBJECTIVE
+
+Investigate and safely resolve the confirmed or suspected failures in EliteLearnX's note-generation persistence and credit-deduction workflow.
+
+The reported problems include:
+
+1. The atomic PostgreSQL RPC migration exists locally but may not be deployed to Supabase.
+2. The backend RPC parameter names may not match the SQL function signature.
+3. The current backend may silently fall back to sequential REST writes when the atomic RPC fails.
+4. The transaction helpers may only roll back local JSON/in-memory data, not remote Supabase operations.
+5. The proposed `SECURITY DEFINER` function may permit cross-user credit manipulation if authorization is not enforced correctly.
+6. Database-level idempotency, concurrent requests, transaction rollback and credit consistency have not been conclusively verified.
+
+**Fix the actual root causes, not just the error messages. Preserve the existing website and all working functionality.**
+
+---
+
+# PHASE 0 — STRICT NON-DESTRUCTIVE SAFETY RULES
+
+These rules override every other implementation instruction.
+
+1. Inspect the actual repository, current Git state, relevant source files, Supabase configuration, existing migrations, database access patterns, and note-generation workflow before editing anything.
+2. Establish a recovery point using the project's supported Git/snapshot mechanism. Do not overwrite or discard existing user changes. If a safe snapshot cannot be created, stop before modifying files and report why.
+3. Make the smallest targeted changes possible. Do not rewrite `server.ts`, rebuild the backend, replace the credit system, or redesign the application.
+4. Do not delete, truncate, reset, recreate, rename, or destructively alter existing tables, columns, policies, records, users, notes, credit ledgers, jobs, or subscriptions.
+5. Do not disable RLS, weaken authentication, expose service-role credentials, or introduce public database permissions to make tests pass.
+6. Do not modify unrelated features, UI, styling, onboarding, B2C authentication, Institute Mode, AI provider fallbacks, note generation, quizzes, flashcards, mind maps, revision reminders, weakpoints, Summary Audit, XP, streaks, or subscriptions.
+7. Do not change existing credit prices, feature costs, refunds, or billing semantics without proving a necessary correction and documenting it.
+8. Never print API keys, passwords, access tokens, connection strings, service-role secrets, or environment-file contents. Report configuration status only.
+9. **Never automatically apply a migration to production.** Do not execute production SQL, change production settings, deploy the website, or modify production data. Prepare the migration and verification instructions for manual, reviewed deployment.
+10. Never use real customer accounts, production credits, or production notes for destructive tests.
+11. Do not claim that a migration is deployed, a test passed, a vulnerability was exploited, or production is secure unless the corresponding evidence exists.
+12. If the correct fix cannot be safely established, stop at that boundary and report the blocker rather than guessing.
+13. Preserve backward compatibility wherever possible. If a breaking change is unavoidable, explain the compatibility plan before implementing it.
+14. Do not silently swallow errors. Never report success when database persistence or credit accounting has failed.
+
+## Required initial report
+
+Before making code changes, provide:
+
+- Repository and branch/status overview.
+- Exact files and SQL functions involved.
+- Existing note-save and credit-deduction flow.
+- Existing migration status: local evidence versus verified remote deployment.
+- RPC TypeScript/SQL signature comparison.
+- Current authentication and database-client configuration.
+- Identified risks and proposed minimal patch.
+- Backup/recovery point status.
+
+Then continue with the safe implementation if the repository supports it. Do not stop at a generic recommendation when the actual code is available to inspect.
+
+---
+
+# PHASE 1 — TRACE THE REAL END-TO-END WORKFLOW
+
+Inspect the actual code paths, including relevant sections of `server.ts`, database helpers, Supabase client initialization, SQL migrations, credit ledger operations, job handling, and frontend/API response handling.
+
+Trace this exact workflow:
+
+1. User submits a valid note-generation request.
+2. Authentication identifies the requesting user.
+3. Input validation executes.
+4. Required credit balance is checked.
+5. The generation job starts and invokes the configured AI provider/fallback pipeline.
+6. The generated note is prepared for persistence.
+7. The note and credit deduction are committed to the database.
+8. The credit ledger entry is recorded.
+9. The job becomes Completed only after the required durable writes succeed.
+10. The API returns the correct result and the frontend displays the saved note and updated credit balance.
+
+Identify every path that can create a note, deduct credits, refund credits, retry a job, or mark a job successful.
+
+Do not assume the normal route is the only path. Inspect retry, timeout, duplicate-request, provider-failure, and recovery paths too.
+
+Verify whether `beginTransaction()` and `rollbackTransaction()` operate on a real PostgreSQL transaction or only on local JSON/in-memory state. Never treat a local rollback as a remote Supabase rollback.
+
+---
+
+# PHASE 2 — FIX THE RPC CONTRACT CORRECTLY
+
+Inspect the actual migration and actual TypeScript RPC call. Do not rely on line numbers or the previous audit alone.
+
+The reported SQL function accepts scalar parameters resembling:
+
+- `p_note_id`
+- `p_user_id`
+- `p_title`
+- `p_youtube_url`
+- `p_transcript`
+- `p_pass1_content`
+- `p_pass2_content`
+- `p_language`
+- `p_is_deleted`
+- `p_is_public`
+- `p_share_id`
+- `p_required_credits`
+- `p_description`
+- `p_feature_type`
+- `p_source_type`
+- `p_generation_mode`
+- `p_video_duration_minutes`
+
+However, the reported TypeScript RPC invocation sends parameters resembling:
+
+- `p_user_id`
+- `p_note_id`
+- `p_required_credits`
+- `p_note_payload`
+- `p_ledger_payload`
+
+These contracts may not match. Verify them against the real source.
+
+### Requirements
+
+1. Choose one clear RPC contract and make the SQL declaration and TypeScript invocation match exactly.
+2. Confirm parameter names, types, required values, optional values, defaults, and returned result structure.
+3. Prefer the smallest reliable contract change that fits the existing database schema and application conventions.
+4. Do not create ambiguous overloaded functions that PostgREST cannot reliably resolve.
+5. Do not invent table columns or assume the existing schema. Inspect the real definitions first.
+6. Ensure optional note fields, null values, booleans, IDs, timestamps, and credit amounts are mapped correctly.
+7. Preserve existing note metadata, ownership, source type, generation mode, and other fields currently expected by the application.
+8. Ensure errors are surfaced accurately and cannot be misinterpreted as successful saves.
+9. Provide a schema verification query that confirms the exact deployed function name, argument names, argument types, and return type.
+10. Include a schema-cache refresh instruction only if required after a reviewed migration. Never treat refreshing the cache as a substitute for deploying the correct SQL.
+
+Do not claim the mismatch is fixed merely because TypeScript compiles.
+
+---
+
+# PHASE 3 — IMPLEMENT REAL DATABASE ATOMICITY
+
+The desired invariant is:
+
+**A note, its credit deduction, and its corresponding ledger entry must succeed together or fail together.**
+
+Inspect the real schema and implement a PostgreSQL-side transaction, preferably through one correctly defined RPC, that performs all required database writes atomically.
+
+Within the same PostgreSQL transaction:
+
+1. Verify the authenticated user's authorization.
+2. Lock or otherwise safely serialize access to the relevant user's credit balance.
+3. Validate the requested credit cost.
+4. Verify sufficient available credits.
+5. Validate note ownership and prevent unauthorized ID reuse.
+6. Insert the note using the existing schema and intended ownership.
+7. Deduct the correct number of credits exactly once.
+8. Insert the corresponding credit-ledger record exactly once.
+9. Return a clear, structured success result.
+
+If any required database write fails, PostgreSQL must roll back all changes from that transaction.
+
+### Credit integrity
+
+- Reject negative, zero-if-not-allowed, malformed, or otherwise invalid credit costs according to the existing billing rules.
+- Never trust a client-supplied balance.
+- Use the authoritative database balance and established credit rules.
+- Prevent concurrent requests from spending the same available credits twice.
+- Prevent the balance and ledger from disagreeing.
+- Preserve existing credit accounting semantics and ledger conventions.
+- Inspect the existing schema before deciding how to lock or update the balance.
+- If the project uses a ledger-derived balance or another established accounting design, respect it rather than inventing a second source of truth.
+
+### Idempotency
+
+Inspect the existing job/request identifiers and retry logic.
+
+Implement database-backed idempotency using an existing stable request/job identifier if one is available. If a new field or constraint is genuinely necessary, propose an additive migration and explain why before introducing it.
+
+A repeated request with the same idempotency key must not create a second note, deduct credits again, or insert another charge ledger entry. Its behavior must be deterministic and compatible with existing retries.
+
+Do not rely only on in-memory `completedJobCache`, `activePromises`, frontend button disabling, or process-local locks. These do not guarantee correctness across restarts or multiple server instances.
+
+If a duplicate request arrives with conflicting parameters, reject it safely instead of silently treating it as the original request.
+
+---
+
+# PHASE 4 — FIX RPC AUTHORIZATION AND DATABASE SECURITY
+
+Review the SQL function's `SECURITY DEFINER` behavior, execute grants, ownership, RLS interactions, service-role use, and all ways the function can be called.
+
+The reported concern is that the RPC accepts `p_user_id` and updates `public.users` using that ID without checking whether the caller is authorized to act for that user.
+
+Verify this concern using the actual SQL.
+
+### Required protections
+
+1. An authenticated end user must not be able to supply another user's ID and create notes, deduct credits, or manipulate ledger records for that user.
+2. For authenticated end-user calls, enforce the identity relationship using a trusted server-side authorization check, normally matching `auth.uid()` to the intended user ID.
+3. If the intended design uses a trusted backend service-role client, verify that it actually has the service-role credential and that the credential exists only in the server environment. Do not rely on a client-supplied user ID as proof of authorization.
+4. Keep end-user JWT calls and trusted backend calls distinct. Establish the intended caller model before writing authorization conditions.
+5. Do not blindly permit service-role calls based on a caller-controlled parameter or spoofable request header.
+6. Use a fixed, safe `search_path` for `SECURITY DEFINER` functions and schema-qualify referenced database objects.
+7. Review function ownership, default `PUBLIC` execute permissions, grants to `anon`/`authenticated`, and any other unnecessary execution permissions.
+8. Revoke unnecessary permissions and grant only what the verified application architecture requires.
+9. Keep RLS enabled and preserve existing policies unless a separate, evidenced defect requires a carefully reviewed change.
+10. Do not expose the Supabase service-role key in frontend bundles, logs, error responses, prompts, or generated reports.
+11. Verify that the backend's configured Supabase credential is actually the intended credential without printing its value. If it appears to be an anon/public key, report a critical configuration blocker and do not weaken database security to work around it.
+12. Do not assume `SECURITY DEFINER` bypasses every authorization concern correctly; verify actual behavior.
+
+Create negative tests proving that User A cannot create, modify, or charge User B through direct RPC calls or the application API.
+
+A static code concern is not proof of a successful exploit. Label the finding accurately until a safe isolated test confirms the behavior.
+
+---
+
+# PHASE 5 — REMOVE THE DANGEROUS SILENT NON-ATOMIC FALLBACK
+
+Inspect the current `rpcError` handling and any fallback that calls `saveNoteToSupabase` followed by `deductCredit`.
+
+Do not leave a production path that claims atomic behavior while silently executing sequential, independently committed database requests.
+
+### Required behavior
+
+1. If the atomic RPC is unavailable, missing, misconfigured, or returns an unexpected result, the backend must not silently fall back to separate note and credit writes.
+2. Fail closed with a clear, safe, actionable server error.
+3. Do not return a successful generation/persistence response unless the required database transaction is confirmed successful.
+4. Do not mark the job Completed before durable persistence and accounting succeed.
+5. Do not deduct credits if the note transaction did not commit.
+6. Do not retain a note if the corresponding required charge or ledger write failed.
+7. Do not attempt an unsafe automatic compensating refund when the actual database transaction outcome is uncertain.
+8. Handle network timeouts carefully: a client timeout does not prove the database transaction failed. Use idempotency to resolve ambiguous outcomes before retrying.
+9. Distinguish provider failure before persistence from database persistence failure after successful AI generation.
+10. Preserve the generated content and job recovery behavior where possible without falsely claiming a save or charge succeeded.
+11. Keep any legacy fallback only if it can be proven safe and transactionally equivalent. Otherwise disable it for this workflow and explain the compatibility impact.
+
+Inspect every caller before changing shared helper behavior. Do not globally disable unrelated features or their established persistence mechanisms.
+
+If the atomic RPC is not yet deployed, the application should report a clear persistence-unavailable condition rather than pretending the atomic workflow succeeded. Do not execute a production migration automatically.
+
+---
+
+# PHASE 6 — PROVIDER FAILURE, REFUND AND JOB STATE AUDIT
+
+Inspect all provider failure and refund paths, including NVIDIA, Cerebras, Groq, Gemini, and any other configured provider. Do not modify provider selection or model IDs unless the actual bug requires it.
+
+Verify these invariants:
+
+- Input rejected by validation does not consume AI credits or make unnecessary paid provider calls.
+- Provider failure before a charge commits does not leave a charge or partial note.
+- A database transaction failure does not leave a partial note or partial charge.
+- Successful persistence cannot be charged twice on a retry.
+- A refund is not issued twice.
+- A refund does not increase the user's balance without the corresponding existing ledger/accounting convention.
+- Failed jobs are not shown as Completed.
+- Successful jobs are not shown as failed merely because the response timed out after a committed transaction.
+- Recovery logic can safely determine the persisted result using stable identifiers.
+- A provider error is not confused with a database error.
+- Existing user-facing error formats and successful response contracts remain compatible wherever possible.
+
+Do not change the application's existing credit costs or provider fallback order as unrelated cleanup.
+
+---
+
+# PHASE 7 — MIGRATION DESIGN AND DEPLOYMENT SAFETY
+
+Prepare a reviewed, additive migration for the required SQL corrections.
+
+Before writing it, inspect all relevant migrations and actual schema definitions.
+
+### Migration requirements
+
+- Never reset or recreate the database.
+- Never drop or truncate existing user data, notes, ledgers, jobs, or subscriptions.
+- Avoid destructive column changes.
+- Use idempotent DDL where appropriate.
+- Check for existing functions and signature conflicts before creating or replacing functions.
+- Preserve existing schema conventions and grants except for permissions proven unsafe.
+- Include the correct transaction boundaries and function definitions.
+- Clearly identify any operation that cannot run transactionally or needs manual review.
+- Include pre-deployment checks, the exact SQL to review, and post-deployment verification queries.
+- Explain the expected impact and rollback strategy.
+- Do not promise that rolling back a migration can reverse already committed customer transactions.
+- Do not apply the migration automatically to production.
+
+If the repository's migration conventions require a file, create a new correctly named migration or safely amend an unapplied migration according to the project's established workflow. Do not overwrite migration history or edit an already deployed migration without a proper forward-fix plan.
+
+### Deployment verification
+
+Provide queries to verify:
+
+1. The expected function exists in the intended schema.
+2. The exact input argument names/types and return type match the backend invocation.
+3. Function security settings and `search_path` are correct.
+4. Execute permissions are limited to intended roles.
+5. RLS remains enabled on relevant tables.
+6. The backend is configured to use the intended server-only Supabase credential.
+7. A test call against an isolated environment succeeds and unauthorized calls fail.
+8. The deployed environment is using the intended project without exposing secrets.
+
+Local migration existence is not proof of deployment. A successful HTTP response from an unrelated endpoint is not proof that the RPC is installed.
+
+---
+
+# PHASE 8 — AUTOMATED TESTS AND ISOLATED DATABASE VERIFICATION
+
+Use the project's existing test framework where possible. Add focused tests for the new behavior without deleting or weakening existing tests.
+
+Use a disposable local/isolated Supabase/PostgreSQL environment or a dedicated test project with synthetic users and synthetic data. Never perform failure injection, artificial credit manipulation, or destructive concurrency tests against production.
+
+Do not claim real database tests passed if only mocks or static analysis were used.
+
+## Required test matrix
+
+### Test A — Successful note generation and atomic save
+
+- Start with a synthetic user with sufficient credits.
+- Execute the workflow using a controlled generated payload or mocked AI response.
+- Verify exactly one note, exactly one correct credit deduction, and exactly one matching ledger charge.
+- Verify the job is Completed only after durable persistence succeeds.
+- Verify the API response matches the saved result.
+
+### Test B — Note insertion failure
+
+- Cause note insertion to fail in the isolated database.
+- Verify the credit balance remains unchanged.
+- Verify no charge ledger entry remains.
+- Verify the job is not falsely Completed.
+
+### Test C — Ledger insertion failure
+
+- Force the required ledger insertion to fail inside the isolated transaction.
+- Verify the note insert and credit deduction are both rolled back.
+- Verify the balance and ledger remain consistent.
+
+### Test D — Insufficient balance
+
+- Request a note when the synthetic user has insufficient credits.
+- Verify the transaction rejects the operation.
+- Verify no note is created, no charge is recorded, and the balance remains unchanged.
+
+### Test E — Idempotency and retries
+
+- Submit the same request twice with the same idempotency key.
+- Verify no duplicate note, charge, or ledger entry is created.
+- Verify the returned outcome is deterministic.
+- Repeat after simulating a client timeout or server restart where feasible.
+
+### Test F — Concurrent requests
+
+- Use a synthetic user with only enough credits for one request.
+- Submit two independent concurrent requests.
+- Verify at most one request can consume the available balance.
+- Verify no negative balance, double charge, or partial note occurs.
+
+### Test G — Cross-user authorization
+
+- Create synthetic Users A and B.
+- Authenticate as User A and attempt to create a note or charge against User B through the direct RPC and API.
+- Verify rejection and no changes to User B's balance, notes, or ledger.
+- Test unauthenticated calls and roles that should not have execution permission.
+- Clearly distinguish a real isolated exploit test from static SQL review.
+
+### Test H — RPC unavailable or signature mismatch
+
+- Simulate a missing function, bad signature, or RPC/schema-cache failure.
+- Verify the backend fails closed.
+- Verify the old sequential fallback is not executed.
+- Verify no note or credit side effects occur.
+- Verify the error is observable and actionable.
+
+### Test I — Provider failure
+
+- Simulate provider failure before persistence.
+- Verify correct job state, retry behavior, and credit accounting.
+- Verify no duplicate refund or charge occurs.
+
+### Test J — Ambiguous timeout after commit
+
+- Simulate the database committing while the client fails to receive the response.
+- Retry using the same idempotency key.
+- Verify the existing result is recovered rather than charged or inserted again.
+
+### Test K — Existing application compatibility
+
+- Run the existing test suite.
+- Test the relevant note-generation endpoint and all callers affected by the change.
+- Verify ordinary note generation, credits, job status, saved-note retrieval, and authentication still work.
+- Verify no unrelated module or API contract was changed unintentionally.
+
+### Test L — Persistence and accounting reconciliation
+
+- For each synthetic user, compare starting balance, ending balance, committed charges, and refunds using the project's real accounting rules.
+- Verify no orphan note, orphan charge, duplicate ledger entry, or unexplained balance change remains.
+
+### Evidence requirements
+
+For every test, report:
+
+- Test ID and objective.
+- Environment used.
+- Exact setup and action.
+- Expected result.
+- Actual result.
+- Relevant assertion output, sanitized error, or database query result.
+- Status: PASS, FAIL, BLOCKED, or NOT RUN.
+- Whether it was a real database integration test, mocked test, or static analysis.
+
+Do not fabricate logs, SQL output, test results, or successful assertions.
+
+If Docker, Supabase CLI, database access, credentials, or a required environment is unavailable, mark the affected test BLOCKED and explain the exact prerequisite. Continue with all tests that can safely be executed.
+
+---
+
+# PHASE 9 — REGRESSION, SECURITY AND BUILD AUDIT
+
+After implementation:
+
+1. Run the existing build and test commands discovered from the repository's package scripts.
+2. Run type checking and linting if configured.
+3. Run focused tests for the RPC contract, credit accounting, authorization, idempotency, and error handling.
+4. Inspect the final diff and confirm unrelated files were not modified.
+5. Check for leaked secrets or accidentally exposed environment values without printing any secrets.
+6. Verify no service-role key is imported into or bundled with frontend code.
+7. Verify no RLS policy was disabled or weakened.
+8. Verify the old sequential fallback cannot run after atomic RPC failure.
+9. Verify note generation cannot return false success when persistence fails.
+10. Verify existing endpoints and response contracts remain compatible.
+11. Review logs and errors for misleading success messages or swallowed database failures.
+12. Do not claim production security, load capacity, or live deployment readiness from a build alone.
+
+Do not run broad, destructive database tests or unapproved production load tests.
+
+---
+
+# PHASE 10 — FINAL FORENSIC REPORT
+
+Provide the final report in clear English, with these sections:
+
+## 1. Executive verdict
+
+Choose exactly one:
+
+- FIXED AND VERIFIED IN ISOLATED INTEGRATION TESTS
+- CODE FIXED, DATABASE DEPLOYMENT PENDING
+- PARTIALLY FIXED — BLOCKERS REMAIN
+- NOT VERIFIED
+
+Do not call the system production-ready if the database migration is not deployed and the necessary integration tests have not passed.
+
+## 2. Root causes
+
+For each reported issue, explain whether it was:
+
+- Confirmed by code inspection.
+- Confirmed by an isolated runtime test.
+- Not reproduced.
+- Blocked by missing access.
+- Still unresolved.
+
+## 3. Files changed
+
+List every changed file and why it was changed. Identify new migration files separately.
+
+## 4. Database migration status
+
+Clearly distinguish:
+
+- Migration file created locally.
+- Migration tested in isolation.
+- Migration applied to a development/test project.
+- Migration verified in production.
+
+Never conflate these states.
+
+## 5. Test results
+
+Provide the A–L test matrix with actual evidence and statuses.
+
+## 6. Security results
+
+Document the authorization design, role permissions, `search_path`, service-role configuration status, RLS status, cross-user test results, and remaining limitations.
+
+## 7. Credit-accounting results
+
+Document note/credit/ledger atomicity, rollback evidence, insufficient-balance handling, concurrent request results, idempotency, refund handling, and timeout recovery.
+
+## 8. Regression results
+
+Report build, type check, lint, existing tests, and targeted integration tests separately.
+
+## 9. Manual deployment steps
+
+Provide the exact reviewed SQL file/path and safe steps I must perform myself to deploy to the intended Supabase project. Include pre-deployment checks and post-deployment verification queries.
+
+Do not ask me to blindly paste SQL into production without explaining its effect and verification process.
+
+## 10. Remaining blockers
+
+List every unverified condition and its consequence. Never hide failures behind a green summary.
+
+## 11. Recovery instructions
+
+Explain how to revert the code patch safely and how to handle a migration rollback or forward fix without deleting customer data. Include any limitations.
+
+---
+
+# DEFINITION OF DONE
+
+The work is complete only when:
+
+- The SQL RPC signature and backend invocation match exactly.
+- The RPC has correct authorization and least-privilege execution permissions.
+- Real database atomicity is implemented and verified.
+- Failed database writes roll back the note, charge, and ledger together.
+- Concurrent requests cannot double-spend credits.
+- Retries cannot duplicate notes or charges.
+- Cross-user manipulation is prevented.
+- RPC failures cannot trigger a silent non-atomic fallback.
+- Provider errors, persistence errors, refunds, and job statuses are handled consistently.
+- Existing application behavior is preserved.
+- Automated tests and isolated integration tests provide actual evidence.
+- Migration deployment status is reported honestly.
+- The final report separates proven fixes from pending deployment and unverified claims.
+
+**Start by inspecting the actual repository and current state. Implement only evidence-supported, minimal, reversible code changes. Do not execute production migrations or production failure tests. Preserve EliteLearnX's existing working functionality and customer data at every stage.**
