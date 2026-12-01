@@ -1,36 +1,45 @@
 import type { Request, Response } from 'express';
-import { app, hydratePrimaryStoresBeforeListen } from '../server';
+import { app } from '../server';
+import { serverDb } from '../src/serverDb';
+import { instituteStore } from '../src/institute/instituteStore';
 
 if (process.env.VERCEL && !process.env.DISABLE_LOCAL_DISK_DB) {
   process.env.DISABLE_LOCAL_DISK_DB = 'true';
 }
 process.env.SKIP_SERVER_AUTO_START = 'true';
 
-let readyPromise: Promise<any> | null = null;
+let activeHydration: Promise<any> | null = null;
 let lastHydratedAt = 0;
 
-async function ensureHydrated(reqUrl?: string) {
+async function ensureHydrated() {
   const now = Date.now();
-  const isAuthPath = typeof reqUrl === 'string' && reqUrl.startsWith('/api/auth/');
-  const staleMs = isAuthPath ? 3_000 : 15_000;
+  const needsInitial = !serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase;
+  const isStale = now - lastHydratedAt > 30_000;
 
-  if (!readyPromise || now - lastHydratedAt > staleMs) {
-    const p = hydratePrimaryStoresBeforeListen()
-      .then(() => {
-        lastHydratedAt = Date.now();
-      })
-      .catch((err: any) => {
-        console.error('[Vercel API] Hydration warning:', err?.message || err);
-      });
-    readyPromise = p;
+  if (needsInitial || isStale) {
+    if (!activeHydration) {
+      activeHydration = Promise.allSettled([
+        serverDb.hydrateFromSupabaseOnStartup(),
+        instituteStore.hydrateFromSupabaseOnStartup()
+      ])
+        .then(() => {
+          lastHydratedAt = Date.now();
+        })
+        .catch((err: any) => {
+          console.error('[Vercel API] Hydration warning:', err?.message || err);
+        })
+        .finally(() => {
+          activeHydration = null;
+        });
+    }
+    await activeHydration;
   }
-  await readyPromise;
 }
 
 /**
  * Vercel Serverless Function entrypoint delegating `/api/*` requests to Express.
  */
 export default async function handler(req: Request, res: Response) {
-  await ensureHydrated(req.url);
+  await ensureHydrated();
   return app(req, res);
 }

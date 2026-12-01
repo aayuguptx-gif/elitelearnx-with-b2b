@@ -30353,13 +30353,6 @@ function registerAuthRoutes(app2, deps) {
           }
         }
       }
-      if (!isValidMemberPassword && !instUser.passwordHash && matchedInstMember.role === "institute_admin" && rawPass.length >= 6) {
-        isValidMemberPassword = true;
-        instUser.passwordHash = hashPassword(rawPass);
-        serverDb.setUsers(localUsers);
-        serverDb.flushCriticalSync(1).catch(() => {
-        });
-      }
       if (!isValidMemberPassword) {
         return res.status(401).json({ error: "Invalid Login ID or password." });
       }
@@ -30452,13 +30445,6 @@ function registerAuthRoutes(app2, deps) {
           } catch (e) {
           }
         }
-      }
-      if (!isDirValid && !directorUser.passwordHash && rawPass.length >= 6) {
-        isDirValid = true;
-        directorUser.passwordHash = hashPassword(rawPass);
-        serverDb.setUsers(localUsers);
-        serverDb.flushCriticalSync(1).catch(() => {
-        });
       }
       if (!isDirValid) {
         return res.status(401).json({ error: "Invalid email or password." });
@@ -34878,23 +34864,29 @@ if (process.env.VERCEL && !process.env.DISABLE_LOCAL_DISK_DB) {
   process.env.DISABLE_LOCAL_DISK_DB = "true";
 }
 process.env.SKIP_SERVER_AUTO_START = "true";
-var readyPromise = null;
+var activeHydration = null;
 var lastHydratedAt = 0;
-async function ensureHydrated(reqUrl) {
+async function ensureHydrated() {
   const now = Date.now();
-  const isAuthPath = typeof reqUrl === "string" && reqUrl.startsWith("/api/auth/");
-  const staleMs = isAuthPath ? 3e3 : 15e3;
-  if (!readyPromise || now - lastHydratedAt > staleMs) {
-    const p = hydratePrimaryStoresBeforeListen().then(() => {
-      lastHydratedAt = Date.now();
-    }).catch((err) => {
-      console.error("[Vercel API] Hydration warning:", err?.message || err);
-    });
-    readyPromise = p;
+  const needsInitial = !serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase;
+  const isStale = now - lastHydratedAt > 3e4;
+  if (needsInitial || isStale) {
+    if (!activeHydration) {
+      activeHydration = Promise.allSettled([
+        serverDb.hydrateFromSupabaseOnStartup(),
+        instituteStore.hydrateFromSupabaseOnStartup()
+      ]).then(() => {
+        lastHydratedAt = Date.now();
+      }).catch((err) => {
+        console.error("[Vercel API] Hydration warning:", err?.message || err);
+      }).finally(() => {
+        activeHydration = null;
+      });
+    }
+    await activeHydration;
   }
-  await readyPromise;
 }
 async function handler(req, res) {
-  await ensureHydrated(req.url);
+  await ensureHydrated();
   return app(req, res);
 }

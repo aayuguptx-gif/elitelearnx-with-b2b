@@ -690,14 +690,6 @@ app.post("/api/auth/login", async (req, res) => {
       }
     }
 
-    // Missing password hash auto-repair for institute admin / director
-    if (!isValidMemberPassword && !instUser.passwordHash && matchedInstMember.role === "institute_admin" && rawPass.length >= 6) {
-      isValidMemberPassword = true;
-      instUser.passwordHash = hashPassword(rawPass);
-      serverDb.setUsers(localUsers);
-      serverDb.flushCriticalSync(1).catch(() => {});
-    }
-
     if (!isValidMemberPassword) {
       return res.status(401).json({ error: "Invalid Login ID or password." });
     }
@@ -796,13 +788,6 @@ app.post("/api/auth/login", async (req, res) => {
           }
         } catch (e) {}
       }
-    }
-
-    if (!isDirValid && !directorUser.passwordHash && rawPass.length >= 6) {
-      isDirValid = true;
-      directorUser.passwordHash = hashPassword(rawPass);
-      serverDb.setUsers(localUsers);
-      serverDb.flushCriticalSync(1).catch(() => {});
     }
 
     if (!isDirValid) {
