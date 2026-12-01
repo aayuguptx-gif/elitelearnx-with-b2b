@@ -473,7 +473,7 @@ export interface AttendanceSession {
   instituteLat: number;
   instituteLng: number;
   allowedRadiusMeters: number; // e.g., 80 or 100 meters
-  qrRotationIntervalSeconds: number; // default: 15 seconds
+  qrRotationIntervalSeconds: number; // default: 60 seconds
   secretToken: string; // HMAC / rolling nonce seed
   createdAt: string;
   updatedAt: string;

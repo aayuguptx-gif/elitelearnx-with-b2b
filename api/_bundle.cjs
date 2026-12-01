@@ -6274,7 +6274,7 @@ var LIVENESS_CHALLENGES = [
     instruction: "Turn your head clearly to your RIGHT"
   }
 ];
-var CHALLENGE_TTL_MS = 35e3;
+var CHALLENGE_TTL_MS = 6e4;
 var MIN_IMAGE_BYTES = 1500;
 var MAX_IMAGE_BYTES = 3e6;
 var consumedChallenges = /* @__PURE__ */ new Map();
@@ -6313,7 +6313,7 @@ function verifyStrictLiveSessionCode(session, token, passcode, nowMs = Date.now(
   if (session.expiresAt && new Date(session.expiresAt).getTime() < nowMs) {
     return { valid: false, windowIndex: 0, error: "This attendance session has expired." };
   }
-  const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
+  const rotationSec = Math.max(15, Math.min(120, Number(session.qrRotationIntervalSeconds || 60)));
   const currentWindow = Math.floor(nowMs / (rotationSec * 1e3));
   if (token && String(token).trim().length > 0) {
     const expectedToken = computeRollingQrToken(session.id, session.secretToken, currentWindow);
@@ -12655,7 +12655,7 @@ ${combinedContent}
         instituteLat,
         instituteLng,
         allowedRadiusMeters = 80,
-        qrRotationIntervalSeconds = 15
+        qrRotationIntervalSeconds = 60
       } = req.body;
       if (!batchId) {
         return res.status(400).json({ success: false, error: "batchId is required." });
@@ -12678,7 +12678,7 @@ ${combinedContent}
         instituteLat: Number(instituteLat) || 28.6139,
         instituteLng: Number(instituteLng) || 77.209,
         allowedRadiusMeters: Number(allowedRadiusMeters) || 80,
-        qrRotationIntervalSeconds: Math.max(10, Math.min(60, Number(qrRotationIntervalSeconds) || 15)),
+        qrRotationIntervalSeconds: Math.max(15, Math.min(120, Number(qrRotationIntervalSeconds) || 60)),
         secretToken,
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
@@ -12711,16 +12711,13 @@ ${combinedContent}
         instituteStore.endAttendanceSession(sessionId);
         session.status = "ended";
       }
-      const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
+      const rotationSec = Math.max(15, Math.min(120, Number(session.qrRotationIntervalSeconds || 60)));
       const nowMs = Date.now();
       const windowIndex = Math.floor(nowMs / (rotationSec * 1e3));
       const remainingSeconds = rotationSec - Math.floor(nowMs / 1e3) % rotationSec;
       const rollingToken = computeRollingQrToken(session.id, session.secretToken, windowIndex);
       const rollingPasscode = computeRollingPasscode(session.id, session.secretToken, windowIndex);
-      const qrPayload = JSON.stringify({
-        s: session.id,
-        t: rollingToken
-      });
+      const qrPayload = `${session.id.slice(-6)}:${rollingToken}`;
       const attendees = instituteStore.getAttendanceRecordsForSession(sessionId);
       const totalBatchStudents = instituteStore.getMembers().filter((m) => m.instituteId === instituteId && m.role === "institute_student" && m.status !== "deleted" && Array.isArray(m.batchIds) && m.batchIds.includes(session.batchId)).length;
       return res.json({
@@ -12964,7 +12961,7 @@ ${combinedContent}
           instruction: challenge.instruction
         },
         expiresAt: signed.payload.expiresAt,
-        expiresInSeconds: 35,
+        expiresInSeconds: 60,
         distanceMeters
       });
     } catch (err) {

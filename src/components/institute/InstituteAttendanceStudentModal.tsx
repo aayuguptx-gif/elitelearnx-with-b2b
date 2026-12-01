@@ -63,7 +63,7 @@ export default function InstituteAttendanceStudentModal({
     expiresAt: number;
     method: string;
   } | null>(null);
-  const [challengeRemainingSec, setChallengeRemainingSec] = useState<number>(35);
+  const [challengeRemainingSec, setChallengeRemainingSec] = useState<number>(60);
   const [isRequestingChallenge, setIsRequestingChallenge] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [verificationResult, setVerificationResult] = useState<any | null>(null);
@@ -445,16 +445,28 @@ export default function InstituteAttendanceStudentModal({
 
         const rawValue = await detectQrFromCanvas(canvas);
         if (rawValue && !qrHandledRef.current) {
+          const trimmed = rawValue.trim();
           try {
-            const parsed = JSON.parse(rawValue);
+            const parsed = JSON.parse(trimmed);
             const sid = parsed.s || parsed.sid;
             const tok = parsed.t || parsed.tok;
             if (sid && tok) {
               handleQrCodeDetected({ sid, tok });
             }
           } catch {
-            if (rawValue.length > 5) {
-              handleQrCodeDetected({ sid: activeSession?.id, tok: rawValue });
+            // Support compact "<sidSuffix>:<rollingToken>" format and bare rolling token
+            if (trimmed.includes(':')) {
+              const colonIdx = trimmed.indexOf(':');
+              const sidSuffix = trimmed.slice(0, colonIdx).trim();
+              const tok = trimmed.slice(colonIdx + 1).trim();
+              if (tok.length >= 6) {
+                const resolvedSid = activeSession?.id && (!sidSuffix || activeSession.id.endsWith(sidSuffix))
+                  ? activeSession.id
+                  : (activeSession?.id || sidSuffix);
+                handleQrCodeDetected({ sid: resolvedSid, tok });
+              }
+            } else if (trimmed.length > 5) {
+              handleQrCodeDetected({ sid: activeSession?.id, tok: trimmed });
             }
           }
         }
@@ -512,7 +524,7 @@ export default function InstituteAttendanceStudentModal({
         expiresAt: data.expiresAt || Date.now() + 35_000,
         method
       });
-      setChallengeRemainingSec(data.expiresInSeconds || 35);
+      setChallengeRemainingSec(data.expiresInSeconds || 60);
       setNeutralFacePhoto(null);
       neutralSamplePixelsRef.current = null;
       setLivenessSubStep('neutral');
@@ -757,7 +769,7 @@ export default function InstituteAttendanceStudentModal({
         setChallengeData(null);
         setNeutralFacePhoto(null);
         neutralSamplePixelsRef.current = null;
-        setErrorBanner('Liveness challenge expired (35s). Please scan the current live QR/code again.');
+        setErrorBanner('Liveness challenge expired (60s). Please scan the current live QR/code again.');
         setActiveStep('scan_qr');
         initCameras(qrFacingMode, useMobileCodeMode);
       }

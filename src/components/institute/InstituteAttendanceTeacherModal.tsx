@@ -46,8 +46,8 @@ export default function InstituteAttendanceTeacherModal({
   const [session, setSession] = useState<any | null>(null);
   const [qrPayload, setQrPayload] = useState<string>('');
   const [passcode, setPasscode] = useState<string>('');
-  const [remainingSec, setRemainingSec] = useState<number>(15);
-  const [rotationSec, setRotationSec] = useState<number>(15);
+  const [remainingSec, setRemainingSec] = useState<number>(60);
+  const [rotationSec, setRotationSec] = useState<number>(60);
   const [attendees, setAttendees] = useState<any[]>([]);
   const [attendeesCount, setAttendeesCount] = useState<number>(0);
   const [totalBatchStudents, setTotalBatchStudents] = useState<number>(0);
@@ -123,7 +123,7 @@ export default function InstituteAttendanceTeacherModal({
           instituteLat,
           instituteLng,
           allowedRadiusMeters: allowedRadius,
-          qrRotationIntervalSeconds: 15
+          qrRotationIntervalSeconds: 60
         })
       });
       const data = await res.json();
@@ -269,7 +269,7 @@ export default function InstituteAttendanceTeacherModal({
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                15-second dynamic rolling QR code + Geofence GPS + Dual camera face verification
+                `${rotationSec}-second dynamic rolling QR code + Geofence GPS + Dual camera face verification`
               </p>
             </div>
           </div>
@@ -398,7 +398,7 @@ export default function InstituteAttendanceTeacherModal({
                 <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 flex items-start gap-2.5">
                   <Clock className="w-4 h-4 text-amber-500 mt-0.5 flex-shrink-0" />
                   <div>
-                    <div className="text-xs font-bold text-slate-800 dark:text-slate-200">15s Rolling QR</div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-200">{rotationSec}s Rolling QR</div>
                     <div className="text-[11px] text-slate-500">Auto-expires to prevent WhatsApp sharing</div>
                   </div>
                 </div>
@@ -515,7 +515,7 @@ export default function InstituteAttendanceTeacherModal({
                   {/* Anti-Proxy Watermark Pill */}
                   <div className="mt-4 flex items-center gap-2 px-3 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                     <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Dynamic TOTP Nonce Token: Valid for current 15s window</span>
+                    <span>Dynamic TOTP Nonce Token: Valid for current {rotationSec}s window</span>
                   </div>
                 </div>
 

@@ -74,7 +74,7 @@ export interface FaceMatchResult {
   reason?: string;
 }
 
-const CHALLENGE_TTL_MS = 35_000;
+const CHALLENGE_TTL_MS = 60_000;
 const MIN_IMAGE_BYTES = 1500;
 const MAX_IMAGE_BYTES = 3_000_000;
 const consumedChallenges = new Map<string, number>();
@@ -144,7 +144,7 @@ export function verifyStrictLiveSessionCode(
     return { valid: false, windowIndex: 0, error: 'This attendance session has expired.' };
   }
 
-  const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
+  const rotationSec = Math.max(15, Math.min(120, Number(session.qrRotationIntervalSeconds || 60)));
   const currentWindow = Math.floor(nowMs / (rotationSec * 1000));
 
   if (token && String(token).trim().length > 0) {

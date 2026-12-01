@@ -7686,7 +7686,7 @@ ${combinedContent}
         instituteLat,
         instituteLng,
         allowedRadiusMeters = 80,
-        qrRotationIntervalSeconds = 15
+        qrRotationIntervalSeconds = 60
       } = req.body;
 
       if (!batchId) {
@@ -7712,7 +7712,7 @@ ${combinedContent}
         instituteLat: Number(instituteLat) || 28.6139,
         instituteLng: Number(instituteLng) || 77.2090,
         allowedRadiusMeters: Number(allowedRadiusMeters) || 80,
-        qrRotationIntervalSeconds: Math.max(10, Math.min(60, Number(qrRotationIntervalSeconds) || 15)),
+        qrRotationIntervalSeconds: Math.max(15, Math.min(120, Number(qrRotationIntervalSeconds) || 60)),
         secretToken,
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
@@ -7752,7 +7752,7 @@ ${combinedContent}
         session.status = 'ended';
       }
 
-      const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
+      const rotationSec = Math.max(15, Math.min(120, Number(session.qrRotationIntervalSeconds || 60)));
       const nowMs = Date.now();
       const windowIndex = Math.floor(nowMs / (rotationSec * 1000));
       const remainingSeconds = rotationSec - (Math.floor(nowMs / 1000) % rotationSec);
@@ -7761,11 +7761,8 @@ ${combinedContent}
       const rollingToken = computeRollingQrToken(session.id, session.secretToken, windowIndex);
       const rollingPasscode = computeRollingPasscode(session.id, session.secretToken, windowIndex);
 
-      // Compact QR payload (~52 bytes -> crisp Version 3 QR code)
-      const qrPayload = JSON.stringify({
-        s: session.id,
-        t: rollingToken
-      });
+      // Ultra-compact QR payload (23 bytes -> crisp Version 2 25x25 QR code with larger modules)
+      const qrPayload = `${session.id.slice(-6)}:${rollingToken}`;
 
       const attendees = instituteStore.getAttendanceRecordsForSession(sessionId);
       const totalBatchStudents = instituteStore
@@ -8070,7 +8067,7 @@ ${combinedContent}
           instruction: challenge.instruction
         },
         expiresAt: signed.payload.expiresAt,
-        expiresInSeconds: 35,
+        expiresInSeconds: 60,
         distanceMeters
       });
     } catch (err: any) {

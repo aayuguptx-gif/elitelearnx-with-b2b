@@ -163,10 +163,10 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
             <Clock className="w-5 h-5" />
           </div>
           <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-            15s Dynamic Rolling QR
+            60s Dynamic Rolling QR
           </h4>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            QR refreshes automatically using cryptographically signed TOTP nonces. Screen photo captures sent over chat expire in 15 seconds.
+            QR refreshes automatically using cryptographically signed TOTP nonces. Screen photo captures sent over chat expire in 60 seconds.
           </p>
         </div>
 

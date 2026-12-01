@@ -299,64 +299,101 @@ interface FinderCandidate {
   count: number;
 }
 
-function buildBinaryLuminance(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {
+function extractLuminance(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {
   const lum = new Uint8Array(width * height);
   for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
     lum[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >>> 8;
   }
+  return lum;
+}
 
-  // Block adaptive threshold (8x8 blocks smoothed with 3x3 neighbor block average)
-  const blockSize = 8;
-  const bw = Math.max(1, Math.ceil(width / blockSize));
-  const bh = Math.max(1, Math.ceil(height / blockSize));
-  const blockMeans = new Uint8Array(bw * bh);
+function computeOtsuThreshold(lum: Uint8Array): number {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < lum.length; i++) {
+    hist[lum[i]]++;
+  }
+  const total = lum.length;
+  let sumAll = 0;
+  for (let t = 0; t < 256; t++) sumAll += t * hist[t];
 
-  for (let by = 0; by < bh; by++) {
-    const y0 = by * blockSize;
-    const y1 = Math.min(height, y0 + blockSize);
-    for (let bx = 0; bx < bw; bx++) {
-      const x0 = bx * blockSize;
-      const x1 = Math.min(width, x0 + blockSize);
-      let sum = 0;
-      let cnt = 0;
-      let minV = 255;
-      let maxV = 0;
-      for (let y = y0; y < y1; y++) {
-        const rowOff = y * width;
-        for (let x = x0; x < x1; x++) {
-          const v = lum[rowOff + x];
-          sum += v;
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-          cnt++;
-        }
-      }
-      // If low-contrast uniform block, use bias so white paper stays white
-      const mean = cnt > 0 ? sum / cnt : 128;
-      blockMeans[by * bw + bx] = maxV - minV < 24 ? (mean < 128 ? 200 : 40) : Math.round(mean);
+  let sumB = 0;
+  let wB = 0;
+  let maxBetween = -1;
+  let threshold = 128;
+
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sumAll - sumB) / wF;
+    const diff = mB - mF;
+    const between = wB * wF * diff * diff;
+    if (between > maxBetween) {
+      maxBetween = between;
+      threshold = t;
     }
   }
+  return threshold;
+}
 
-  const bin = new Uint8Array(width * height);
+function binarizeOtsu(lum: Uint8Array, offset: number): Uint8Array {
+  const thresh = Math.max(20, Math.min(235, computeOtsuThreshold(lum) + offset));
+  const bin = new Uint8Array(lum.length);
+  for (let i = 0; i < lum.length; i++) {
+    bin[i] = lum[i] < thresh ? 1 : 0;
+  }
+  return bin;
+}
+
+function buildIntegralImage(lum: Uint8Array, width: number, height: number): Uint32Array {
+  const stride = width + 1;
+  const integral = new Uint32Array(stride * (height + 1));
   for (let y = 0; y < height; y++) {
-    const by = Math.min(bh - 1, Math.floor(y / blockSize));
-    const yOff = y * width;
+    let rowSum = 0;
+    const lumOff = y * width;
+    const prevOff = y * stride;
+    const curOff = (y + 1) * stride;
     for (let x = 0; x < width; x++) {
-      const bx = Math.min(bw - 1, Math.floor(x / blockSize));
-      let tSum = 0;
-      let tCnt = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const nby = by + dy;
-        if (nby < 0 || nby >= bh) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const nbx = bx + dx;
-          if (nbx < 0 || nbx >= bw) continue;
-          tSum += blockMeans[nby * bw + nbx];
-          tCnt++;
-        }
-      }
-      const thresh = tSum / (tCnt || 1);
-      bin[yOff + x] = lum[yOff + x] < thresh ? 1 : 0;
+      rowSum += lum[lumOff + x];
+      integral[curOff + x + 1] = integral[prevOff + x + 1] + rowSum;
+    }
+  }
+  return integral;
+}
+
+function binarizeIntegralAdaptive(
+  lum: Uint8Array,
+  integral: Uint32Array,
+  width: number,
+  height: number,
+  windowSize: number,
+  delta: number
+): Uint8Array {
+  const bin = new Uint8Array(width * height);
+  const half = Math.max(12, Math.floor(windowSize / 2));
+  const stride = width + 1;
+
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - half);
+    const y1 = Math.min(height, y + half + 1);
+    const r0 = y0 * stride;
+    const r1 = y1 * stride;
+    const rowOff = y * width;
+
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - half);
+      const x1 = Math.min(width, x + half + 1);
+      const count = (y1 - y0) * (x1 - x0);
+      const sum =
+        integral[r1 + x1] -
+        integral[r0 + x1] -
+        integral[r1 + x0] +
+        integral[r0 + x0];
+      const localMean = sum / (count || 1);
+      bin[rowOff + x] = lum[rowOff + x] < localMean - delta ? 1 : 0;
     }
   }
   return bin;
@@ -366,7 +403,7 @@ function checkRatio11311(counts: number[]): boolean {
   const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
   if (total < 7) return false;
   const mod = total / 7;
-  const maxVar = mod * 0.55;
+  const maxVar = mod * 0.65;
   return (
     Math.abs(counts[0] - mod) < maxVar &&
     Math.abs(counts[1] - mod) < maxVar &&
@@ -421,14 +458,14 @@ function crossCheckVertical(
   if (counts[4] > maxCount) return null;
 
   const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
-  if (5 * Math.abs(total - origTotal) >= 2 * origTotal) return null;
+  if (5 * Math.abs(total - origTotal) >= 2.5 * origTotal) return null;
   if (!checkRatio11311(counts)) return null;
   return y - counts[4] - counts[3] - counts[2] / 2;
 }
 
 function findFinderPatterns(bin: Uint8Array, width: number, height: number): FinderCandidate[] {
   const candidates: FinderCandidate[] = [];
-  const skipRows = Math.max(1, Math.floor(height / 180));
+  const skipRows = Math.max(1, Math.floor(height / 240));
 
   for (let y = 0; y < height; y += skipRows) {
     const counts = [0, 0, 0, 0, 0];
@@ -451,7 +488,7 @@ function findFinderPatterns(bin: Uint8Array, width: number, height: number): Fin
           if (checkRatio11311(counts)) {
             const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
             const cx = Math.round(x - counts[4] - counts[3] - counts[2] / 2);
-            const cy = crossCheckVertical(bin, width, height, y, cx, counts[2], total);
+            const cy = crossCheckVertical(bin, width, height, y, cx, Math.ceil(counts[2] * 1.25), total);
             if (cy !== null) {
               const modSize = total / 7;
               let merged = false;
@@ -459,7 +496,7 @@ function findFinderPatterns(bin: Uint8Array, width: number, height: number): Fin
                 if (
                   Math.abs(c.x - cx) <= modSize * 1.8 &&
                   Math.abs(c.y - cy) <= modSize * 1.8 &&
-                  Math.abs(c.moduleSize - modSize) <= Math.max(1.5, modSize * 0.4)
+                  Math.abs(c.moduleSize - modSize) <= Math.max(1.5, modSize * 0.45)
                 ) {
                   c.x = (c.x * c.count + cx) / (c.count + 1);
                   c.y = (c.y * c.count + cy) / (c.count + 1);
@@ -489,7 +526,7 @@ function findFinderPatterns(bin: Uint8Array, width: number, height: number): Fin
     if (state === 4 && checkRatio11311(counts)) {
       const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
       const cx = Math.round(width - counts[4] - counts[3] - counts[2] / 2);
-      const cy = crossCheckVertical(bin, width, height, y, cx, counts[2], total);
+      const cy = crossCheckVertical(bin, width, height, y, cx, Math.ceil(counts[2] * 1.25), total);
       if (cy !== null) {
         const modSize = total / 7;
         candidates.push({ x: cx, y: cy, moduleSize: modSize, count: 1 });
@@ -674,56 +711,219 @@ function decodeMatrixBits(matrix: boolean[][]): string | null {
   return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(outBytes));
 }
 
-function sampleMatrixFromFinders(
+function checkAlignInner111(counts: number[], modSize: number): boolean {
+  if (counts[0] < modSize * 0.35 || counts[4] < modSize * 0.35) return false;
+  const innerAvg = (counts[1] + counts[2] + counts[3]) / 3;
+  if (innerAvg < 0.7 || Math.abs(innerAvg - modSize) > modSize * 0.65) return false;
+  const maxVar = innerAvg * 0.65;
+  return (
+    Math.abs(counts[1] - innerAvg) < maxVar &&
+    Math.abs(counts[2] - innerAvg) < maxVar &&
+    Math.abs(counts[3] - innerAvg) < maxVar
+  );
+}
+
+function crossCheckAlignVertical(
+  bin: Uint8Array,
+  width: number,
+  height: number,
+  startY: number,
+  centerX: number,
+  modSize: number
+): number | null {
+  const maxInner = Math.max(2, Math.ceil(modSize * 2.2));
+  const minOuter = Math.max(1, Math.floor(modSize * 0.35));
+  const counts = [0, 0, 0, 0, 0];
+  let y = startY;
+  while (y >= 0 && bin[y * width + centerX] === 1 && counts[2] <= maxInner) {
+    counts[2]++;
+    y--;
+  }
+  if (y < 0 || counts[2] > maxInner) return null;
+  while (y >= 0 && bin[y * width + centerX] === 0 && counts[1] <= maxInner) {
+    counts[1]++;
+    y--;
+  }
+  if (y < 0 || counts[1] > maxInner) return null;
+  while (y >= 0 && bin[y * width + centerX] === 1 && counts[0] < minOuter * 4) {
+    counts[0]++;
+    y--;
+  }
+  if (counts[0] < minOuter) return null;
+
+  y = startY + 1;
+  while (y < height && bin[y * width + centerX] === 1 && counts[2] <= maxInner) {
+    counts[2]++;
+    y++;
+  }
+  if (y >= height || counts[2] > maxInner) return null;
+  while (y < height && bin[y * width + centerX] === 0 && counts[3] <= maxInner) {
+    counts[3]++;
+    y++;
+  }
+  if (y >= height || counts[3] > maxInner) return null;
+  while (y < height && bin[y * width + centerX] === 1 && counts[4] < minOuter * 4) {
+    counts[4]++;
+    y++;
+  }
+  if (counts[4] < minOuter) return null;
+
+  if (!checkAlignInner111(counts, modSize)) return null;
+  return y - counts[4] - counts[3] - counts[2] / 2;
+}
+
+function findAlignmentPattern(
+  bin: Uint8Array,
+  width: number,
+  height: number,
+  estX: number,
+  estY: number,
+  modSize: number
+): { x: number; y: number } | null {
+  const radius = Math.max(12, Math.round(modSize * 5));
+  const minX = Math.max(0, Math.round(estX - radius));
+  const maxX = Math.min(width - 1, Math.round(estX + radius));
+  const minY = Math.max(0, Math.round(estY - radius));
+  const maxY = Math.min(height - 1, Math.round(estY + radius));
+  const minOuter = Math.max(1, Math.ceil(modSize * 0.45));
+
+  let bestX = 0;
+  let bestY = 0;
+  let bestDist = Infinity;
+
+  for (let y = minY; y <= maxY; y++) {
+    const counts = [0, 0, 0, 0, 0];
+    let state = 0;
+    let checkedThisRun = false;
+    const rowOff = y * width;
+
+    for (let x = minX; x <= maxX; x++) {
+      const dark = bin[rowOff + x] === 1;
+      if (dark) {
+        if (state === 1 || state === 3) {
+          state++;
+          checkedThisRun = false;
+        }
+        counts[state]++;
+        if (state === 4 && !checkedThisRun && counts[4] >= minOuter) {
+          checkedThisRun = true;
+          if (checkAlignInner111(counts, modSize)) {
+            const cx = Math.round(x + 1 - counts[4] - counts[3] - counts[2] / 2);
+            const cy = crossCheckAlignVertical(bin, width, height, y, cx, modSize);
+            if (cy !== null) {
+              const dist = Math.hypot(cx - estX, cy - estY);
+              if (dist < bestDist) {
+                bestDist = dist;
+                bestX = cx;
+                bestY = cy;
+              }
+            }
+          }
+        }
+      } else {
+        if (state === 0 || state === 2) {
+          state++;
+          counts[state]++;
+        } else if (state === 1 || state === 3) {
+          counts[state]++;
+        } else {
+          if (!checkedThisRun && checkAlignInner111(counts, modSize)) {
+            const cx = Math.round(x - counts[4] - counts[3] - counts[2] / 2);
+            const cy = crossCheckAlignVertical(bin, width, height, y, cx, modSize);
+            if (cy !== null) {
+              const dist = Math.hypot(cx - estX, cy - estY);
+              if (dist < bestDist) {
+                bestDist = dist;
+                bestX = cx;
+                bestY = cy;
+              }
+            }
+          }
+          counts[0] = counts[2];
+          counts[1] = counts[3];
+          counts[2] = counts[4];
+          counts[3] = 1;
+          counts[4] = 0;
+          state = 3;
+          checkedThisRun = false;
+        }
+      }
+    }
+  }
+
+  return bestDist < Infinity ? { x: bestX, y: bestY } : null;
+}
+
+function sampleMatrixForSize(
   bin: Uint8Array,
   width: number,
   height: number,
   tl: FinderCandidate,
   tr: FinderCandidate,
-  bl: FinderCandidate
-): boolean[][] | null {
-  const avgMod = (tl.moduleSize + tr.moduleSize + bl.moduleSize) / 3;
-  if (avgMod < 1) return null;
+  bl: FinderCandidate,
+  size: number,
+  avgMod: number,
+  alignPt: { x: number; y: number } | null
+): boolean[][] {
+  const span = size - 7;
+  const x0 = tl.x;
+  const y0 = tl.y;
+  const x1 = tr.x;
+  const y1 = tr.y;
+  const x2 = bl.x;
+  const y2 = bl.y;
 
-  const distTop = Math.hypot(tr.x - tl.x, tr.y - tl.y);
-  const distLeft = Math.hypot(bl.x - tl.x, bl.y - tl.y);
-  const estDim = Math.round(((distTop + distLeft) / 2) / avgMod) + 7;
-
-  // Snap to nearest valid Version 1-8 size
-  const validSizes = [21, 25, 29, 33, 37, 41, 45, 49];
-  let size = validSizes[0];
-  let bestDiff = 999;
-  for (const s of validSizes) {
-    const d = Math.abs(s - estDim);
-    if (d < bestDiff) {
-      bestDiff = d;
-      size = s;
+  // Solve 4-point projective homography in normalized finder-span coordinates u, v
+  // (0,0)->tl, (1,0)->tr, (0,1)->bl, (a,a)->alignPt
+  let g = 0;
+  let h = 0;
+  if (alignPt && size >= 25) {
+    const a = (size - 10) / span;
+    const x3 = alignPt.x;
+    const y3 = alignPt.y;
+    const det = (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3);
+    if (Math.abs(det) > 1e-4) {
+      const rhsX = (x3 - x0) / a - (x1 + x2 - 2 * x0);
+      const rhsY = (y3 - y0) / a - (y1 + y2 - 2 * y0);
+      const candG = (rhsX * (y2 - y3) - (x2 - x3) * rhsY) / det;
+      const candH = ((x1 - x3) * rhsY - rhsX * (y1 - y3)) / det;
+      if (1 + candG + candH > 0.25 && 1 + a * (candG + candH) > 0.25) {
+        g = candG;
+        h = candH;
+      }
     }
   }
-  if (bestDiff > 3) return null;
 
-  const span = size - 7;
-  const ux = (tr.x - tl.x) / span;
-  const uy = (tr.y - tl.y) / span;
-  const vx = (bl.x - tl.x) / span;
-  const vy = (bl.y - tl.y) / span;
+  const h0 = x1 - x0 + g * x1;
+  const h1 = x2 - x0 + h * x2;
+  const h2 = x0;
+  const h3 = y1 - y0 + g * y1;
+  const h4 = y2 - y0 + h * y2;
+  const h5 = y0;
 
   const matrix: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
   for (let r = 0; r < size; r++) {
+    // Module (r,c) center in continuous grid is (c + 0.5, r + 0.5); TL center is (3.5, 3.5) -> diff is (c - 3, r - 3)
+    const v = (r - 3) / span;
     for (let c = 0; c < size; c++) {
-      const px = tl.x + (c - 3.5) * ux + (r - 3.5) * vx;
-      const py = tl.y + (c - 3.5) * uy + (r - 3.5) * vy;
+      const u = (c - 3) / span;
+      const denom = g * u + h * v + 1;
+      if (denom <= 0.1) {
+        matrix[r][c] = false;
+        continue;
+      }
+      const px = (h0 * u + h1 * v + h2) / denom;
+      const py = (h3 * u + h4 * v + h5) / denom;
       const ix = Math.round(px);
       const iy = Math.round(py);
       if (ix < 0 || ix >= width || iy < 0 || iy >= height) {
         matrix[r][c] = false;
         continue;
       }
-      // Single-point + slight sub-module vote when modules are >= 3px
       if (avgMod >= 3) {
         let darkCount = 0;
         let samples = 0;
-        const off = Math.max(1, Math.round(avgMod * 0.22));
+        const off = Math.max(1, Math.round(avgMod * 0.2));
         for (const [dx, dy] of [[0, 0], [-off, 0], [off, 0], [0, -off], [0, off]]) {
           const sx = ix + dx;
           const sy = iy + dy;
@@ -741,14 +941,56 @@ function sampleMatrixFromFinders(
   return matrix;
 }
 
-export function decodeQrFromImageData(rgba: Uint8ClampedArray, width: number, height: number): string | null {
-  if (!rgba || width < 21 || height < 21) return null;
-  const bin = buildBinaryLuminance(rgba, width, height);
+function decodeFinderTriple(
+  bin: Uint8Array,
+  width: number,
+  height: number,
+  tl: FinderCandidate,
+  tr: FinderCandidate,
+  bl: FinderCandidate
+): string | null {
+  const avgMod = (tl.moduleSize + tr.moduleSize + bl.moduleSize) / 3;
+  if (avgMod < 1) return null;
+
+  const distTop = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+  const distLeft = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+  const estDim = ((distTop + distLeft) / 2) / avgMod + 7;
+
+  const validSizes = [21, 25, 29, 33, 37, 41, 45, 49];
+  const candidateSizes = validSizes
+    .map(s => ({ s, diff: Math.abs(s - estDim) }))
+    .filter(item => item.diff <= 4.5)
+    .sort((a, b) => a.diff - b.diff)
+    .slice(0, 2);
+
+  for (const { s: size } of candidateSizes) {
+    let alignPt: { x: number; y: number } | null = null;
+    if (size >= 25) {
+      const t = (size - 10) / (size - 7);
+      const estAlignX = tl.x + t * ((tr.x - tl.x) + (bl.x - tl.x));
+      const estAlignY = tl.y + t * ((tr.y - tl.y) + (bl.y - tl.y));
+      alignPt = findAlignmentPattern(bin, width, height, estAlignX, estAlignY, avgMod);
+    }
+
+    if (alignPt) {
+      const homoMatrix = sampleMatrixForSize(bin, width, height, tl, tr, bl, size, avgMod, alignPt);
+      const decodedHomo = decodeMatrixBits(homoMatrix);
+      if (decodedHomo) return decodedHomo;
+    }
+
+    const affineMatrix = sampleMatrixForSize(bin, width, height, tl, tr, bl, size, avgMod, null);
+    const decodedAffine = decodeMatrixBits(affineMatrix);
+    if (decodedAffine) return decodedAffine;
+  }
+
+  return null;
+}
+
+function tryDecodeBinaryFrame(bin: Uint8Array, width: number, height: number): string | null {
   const finders = findFinderPatterns(bin, width, height);
   if (finders.length < 3) return null;
 
-  // Test top finder triples
-  const limit = Math.min(6, finders.length);
+  const limit = Math.min(8, finders.length);
   for (let i = 0; i < limit; i++) {
     for (let j = i + 1; j < limit; j++) {
       for (let k = j + 1; k < limit; k++) {
@@ -775,20 +1017,43 @@ export function decodeQrFromImageData(rgba: Uint8ClampedArray, width: number, he
         const leg2 = Math.hypot(pB.x - tl.x, pB.y - tl.y);
         if (leg1 < 14 || leg2 < 14) continue;
         const ratio = Math.max(leg1, leg2) / Math.min(leg1, leg2);
-        if (ratio > 1.35) continue;
+        if (ratio > 1.45) continue;
 
         // Cross product determines which is topRight vs bottomLeft in screen coords (Y down)
         const cross = (pA.x - tl.x) * (pB.y - tl.y) - (pA.y - tl.y) * (pB.x - tl.x);
         const tr = cross > 0 ? pA : pB;
         const bl = cross > 0 ? pB : pA;
 
-        const matrix = sampleMatrixFromFinders(bin, width, height, tl, tr, bl);
-        if (!matrix) continue;
-        const decoded = decodeMatrixBits(matrix);
+        const decoded = decodeFinderTriple(bin, width, height, tl, tr, bl);
         if (decoded) return decoded;
       }
     }
   }
+  return null;
+}
+
+export function decodeQrFromImageData(rgba: Uint8ClampedArray, width: number, height: number): string | null {
+  if (!rgba || width < 21 || height < 21) return null;
+  const lum = extractLuminance(rgba, width, height);
+
+  // Pass 1: Global Otsu thresholding (fastest & sharpest when screen/frame is reasonably exposed)
+  const otsu0 = tryDecodeBinaryFrame(binarizeOtsu(lum, 0), width, height);
+  if (otsu0) return otsu0;
+
+  // Pass 2: Large-window 2D Integral Adaptive Threshold (handles laptop screen glare & shadows without breaking solid finder centers)
+  const integral = buildIntegralImage(lum, width, height);
+  const winSize = Math.max(31, Math.floor(Math.min(width, height) / 6));
+  const adaptive = tryDecodeBinaryFrame(binarizeIntegralAdaptive(lum, integral, width, height, winSize, 8), width, height);
+  if (adaptive) return adaptive;
+
+  // Pass 3: Dark-shifted Otsu threshold
+  const otsuDark = tryDecodeBinaryFrame(binarizeOtsu(lum, -22), width, height);
+  if (otsuDark) return otsuDark;
+
+  // Pass 4: Bright/glare-shifted Otsu threshold
+  const otsuBright = tryDecodeBinaryFrame(binarizeOtsu(lum, 22), width, height);
+  if (otsuBright) return otsuBright;
+
   return null;
 }
 
@@ -819,36 +1084,33 @@ export async function detectQrFromCanvas(canvas: HTMLCanvasElement): Promise<str
     if (!scanScratchCanvas) {
       scanScratchCanvas = document.createElement('canvas');
     }
-    const maxDim = 560;
+    const sCtx = scanScratchCanvas.getContext('2d', { willReadFrequently: true });
+    if (!sCtx) return null;
+
+    // Prioritize centered 75% square viewfinder crop first (isolates screen QR & doubles effective module resolution)
+    if (Math.min(srcW, srcH) > 220) {
+      const cropSide = Math.round(Math.min(srcW, srcH) * 0.75);
+      const sx = Math.round((srcW - cropSide) / 2);
+      const sy = Math.round((srcH - cropSide) / 2);
+      const cropOut = Math.min(640, cropSide);
+      scanScratchCanvas.width = cropOut;
+      scanScratchCanvas.height = cropOut;
+      sCtx.drawImage(canvas, sx, sy, cropSide, cropSide, 0, 0, cropOut, cropOut);
+      const cropData = sCtx.getImageData(0, 0, cropOut, cropOut);
+      const cropResult = decodeQrFromImageData(cropData.data, cropOut, cropOut);
+      if (cropResult) return cropResult;
+    }
+
+    // Fallback: Full frame scaled to max 640px
+    const maxDim = 640;
     const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
     const w = Math.max(21, Math.round(srcW * scale));
     const h = Math.max(21, Math.round(srcH * scale));
     scanScratchCanvas.width = w;
     scanScratchCanvas.height = h;
-    const sCtx = scanScratchCanvas.getContext('2d', { willReadFrequently: true });
-    if (!sCtx) return null;
-
     sCtx.drawImage(canvas, 0, 0, w, h);
     const fullData = sCtx.getImageData(0, 0, w, h);
-    const fullResult = decodeQrFromImageData(fullData.data, w, h);
-    if (fullResult) return fullResult;
-
-    // Retry center 68% crop for distant/small QR codes on screen
-    if (Math.min(srcW, srcH) > 300) {
-      const cropW = Math.round(srcW * 0.68);
-      const cropH = Math.round(srcH * 0.68);
-      const sx = Math.round((srcW - cropW) / 2);
-      const sy = Math.round((srcH - cropH) / 2);
-      const outDim = Math.min(480, Math.max(cropW, cropH));
-      const cScale = outDim / Math.max(cropW, cropH);
-      const cw = Math.max(21, Math.round(cropW * cScale));
-      const ch = Math.max(21, Math.round(cropH * cScale));
-      scanScratchCanvas.width = cw;
-      scanScratchCanvas.height = ch;
-      sCtx.drawImage(canvas, sx, sy, cropW, cropH, 0, 0, cw, ch);
-      const cropData = sCtx.getImageData(0, 0, cw, ch);
-      return decodeQrFromImageData(cropData.data, cw, ch);
-    }
+    return decodeQrFromImageData(fullData.data, w, h);
   } catch {
     // Ignore decode errors and keep scanning
   }
