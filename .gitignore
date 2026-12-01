@@ -1,0 +1,12 @@
+node_modules/
+build/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+firebase-applet-config.json
+data/
+dist/
+.rollback_checkpoint_*/
+.aistudio/

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en" style="background-color: #FCF8F5; color: #171613;">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
+    <title>EliteLearnX AI Notes | Turn YouTube Videos Into Study Material</title>
+    <!-- Brand Favicon: High-DPI Vector SVG Brand Sparkle -->
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%237C4DEF'/%3E%3Cstop offset='100%25' stop-color='%236337D6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M16 6l2.4 6.6L25 15l-6.6 2.4L16 24l-2.4-6.6L7 15l6.6-2.4L16 6z' fill='%23ffffff'/%3E%3Ccircle cx='23' cy='9' r='1.5' fill='%23F4EBFF'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css" crossorigin="anonymous">
+    <meta name="theme-color" content="#7C4DEF" />
+    <meta name="description" content="Turn any YouTube video, PDF, or audio lecture into premium study notes, quizzes, flashcards, mind maps, and ultra-realistic handwritten notes automatically." />
+    <!-- OpenGraph & Social Sharing Meta -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="EliteLearnX | AI-First Academic Learning Ecosystem" />
+    <meta property="og:description" content="Turn any lecture, video or document into comprehensive study notes, interactive mind maps, and exam-grade assessments in seconds." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="EliteLearnX | AI Notes & Institutional Learning Platform" />
+    <meta name="twitter:description" content="AI-first study material generator and B2B classroom coaching platform." />
+    <script>
+      (function() {
+        // Prevent animation transitions during initial HTML paint
+        document.documentElement.classList.add('no-transitions');
+        try {
+          var saved = localStorage.getItem('elitelearnx_theme');
+          if (saved === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.documentElement.setAttribute('data-theme', 'dark');
+            document.documentElement.style.backgroundColor = '#181818';
+            document.documentElement.style.color = '#FFFFFF';
+          } else {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.setAttribute('data-theme', 'light');
+            document.documentElement.style.backgroundColor = '#F7F2E9';
+            document.documentElement.style.color = '#171613';
+          }
+        } catch (e) {}
+
+        // Enable smooth transitions once initial DOM is parsed
+        window.addEventListener('DOMContentLoaded', function() {
+          requestAnimationFrame(function() {
+            setTimeout(function() {
+              document.documentElement.classList.remove('no-transitions');
+            }, 50);
+          });
+        });
+      })();
+    </script>
+    <style>
+      html, body {
+        background-color: #FCF8F5;
+        color: #171613;
+        margin: 0;
+        padding: 0;
+        min-height: 100vh;
+        width: 100%;
+        max-width: 100%;
+        overflow-x: hidden;
+        -webkit-overflow-scrolling: touch;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      }
+      html.dark, html.dark body, html.dark .initial-preloader {
+        background-color: #181818 !important;
+        color: #FFFFFF !important;
+      }
+      html.dark .initial-preloader div {
+        color: #FFFFFF !important;
+      }
+      .initial-preloader {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background-color: #FCF8F5;
+      }
+      .initial-spinner {
+        width: 32px;
+        height: 32px;
+        border: 3px solid rgba(124, 77, 239, 0.2);
+        border-top-color: #7C4DEF;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="initial-preloader">
+        <div class="initial-spinner"></div>
+        <div style="margin-top: 16px; font-size: 13px; font-weight: 600; color: #625F58; letter-spacing: 0.02em;">
+          Elite<span style="color: #7C4DEF;">LearnX</span>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

@@ -1,0 +1,880 @@
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Inter:wght@400;500&family=Space+Mono:wght@400;700&display=swap');
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", sans-serif;
+  --font-serif: "Cormorant Garamond", serif;
+  --font-mono: "Space Mono", monospace;
+}
+
+/* =========================================================================
+   Centralized Theme Token Definitions
+   ========================================================================= */
+
+/* Light Mode (#F7F2E9 Page BG, #222222 Primary Text) */
+:root, html:not(.dark) {
+  --bg-page: #F7F2E9;
+  --bg-surface: #FFFDF9;
+  --bg-surface-secondary: #F0EFEC;
+  --bg-input: #FFFCF7;
+  --bg-input-disabled: #F0EFEC;
+  --border-color: #E5DACE;
+  --border-subtle: #EFE7DE;
+  --text-primary: #222222;
+  --text-secondary: #625F58;
+  --text-muted: #766C78;
+  --text-placeholder: #766C78;
+  --brand-violet: #7C4DEF;
+  --deep-violet: #6337D6;
+  --soft-lavender: #E9DFFF;
+  --soft-lavender-text: #7C4DEF;
+  --success-bg: #DCEDE2;
+  --success-text: #14532D;
+  --error-bg: #FBE8E6;
+  --error-text: #B42318;
+  --warning-bg: #FEF3C7;
+  --warning-text: #92400E;
+  --accent-surface: #F9E1D7;
+  --bg-upgrade-card: #F2E8E8;
+  --border-upgrade-card: #E8DEDE;
+  --shadow-color: rgba(23, 22, 19, 0.06);
+}
+
+/* =========================================================================
+   Universal Image Anti-Theft & Right-Click Lock
+   Disables image dragging, right-click, ghost drags, and downloading
+   ========================================================================= */
+img, picture, [data-protected-image] {
+  -webkit-user-drag: none !important;
+  -khtml-user-drag: none !important;
+  -moz-user-drag: none !important;
+  -o-user-drag: none !important;
+  user-drag: none !important;
+  -webkit-user-select: none !important;
+  -moz-user-select: none !important;
+  -ms-user-select: none !important;
+  user-select: none !important;
+  -webkit-touch-callout: none !important;
+}
+
+/* Dark Mode (#222222 Main BG, #2A2A2A Surface, #F7F2E9 All Text STRICT) */
+html.dark, [data-theme="dark"] {
+  --bg-page: #222222;
+  --bg-surface: #2A2A2A;
+  --bg-surface-secondary: #222222;
+  --bg-input: #2A2A2A;
+  --bg-input-disabled: #1A1A1A;
+  --border-color: #383838;
+  --border-subtle: #303030;
+  --text-primary: #F7F2E9;
+  --text-secondary: #EBE5DA;
+  --text-muted: #D8D2C5;
+  --text-placeholder: #B8B2A5;
+  --brand-violet: #7C4DEF;
+  --deep-violet: #6337D6;
+  --soft-lavender: rgba(124, 77, 239, 0.3);
+  --soft-lavender-text: #F7F2E9;
+  --success-bg: #1B3B2B;
+  --success-text: #F7F2E9;
+  --error-bg: #421D1B;
+  --error-text: #F7F2E9;
+  --warning-bg: #452F15;
+  --warning-text: #F7F2E9;
+  --accent-surface: #38241D;
+  --bg-upgrade-card: #222222;
+  --border-upgrade-card: #383838;
+  --shadow-color: rgba(0, 0, 0, 0.7);
+}
+
+/* =========================================================================
+   Smooth Premium Theme Transitions (300ms)
+   ========================================================================= */
+
+/* Prevent flash of transition during initial page load or during cinematic transition */
+html.no-transitions,
+html.no-transitions *,
+html.no-transitions *::before,
+html.no-transitions *::after,
+html[data-theme-animating="true"] *,
+html[data-theme-animating="true"] *::before,
+html[data-theme-animating="true"] *::after {
+  transition: none !important;
+}
+
+/* Native View Transitions API configuration for EliteLearnX Cinematic Engine */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 2;
+}
+
+/* Explicitly exempt heavy visual elements, media, canvas, and charts */
+img,
+video,
+canvas,
+iframe,
+embed,
+object,
+svg.recharts-surface,
+.recharts-wrapper {
+  transition: none !important;
+}
+
+/* Core Viewports */
+html, body, #root {
+  background-color: var(--bg-page) !important;
+  color: var(--text-primary) !important;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  transition: 
+    background-color 300ms cubic-bezier(0.4, 0, 0.2, 1), 
+    color 300ms cubic-bezier(0.4, 0, 0.2, 1),
+    border-color 300ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Structural Layout: Headers, Sidebars, Navbars, Footers, Main & Overlays */
+header,
+aside,
+nav,
+main,
+footer,
+article,
+section,
+dialog,
+[role="dialog"],
+[role="menu"],
+[role="tooltip"],
+[role="tablist"] {
+  transition: 
+    background-color 300ms cubic-bezier(0.4, 0, 0.2, 1),
+    border-color 300ms cubic-bezier(0.4, 0, 0.2, 1),
+    color 300ms cubic-bezier(0.4, 0, 0.2, 1),
+    box-shadow 300ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Cards, Panels, Surfaces, Dividers & Typography */
+div,
+p,
+span,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+label,
+li,
+ul,
+ol,
+table,
+thead,
+tbody,
+tr,
+th,
+td,
+blockquote,
+pre,
+code,
+hr {
+  transition-property: background-color, border-color, color, box-shadow;
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Interactive Elements: Buttons & Form Controls */
+button,
+input,
+textarea,
+select {
+  transition-property: background-color, border-color, color, box-shadow, opacity;
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Icons (excluding spinners) */
+svg:not(.no-theme-transition):not(.animate-spin) {
+  transition-property: color, fill, stroke, opacity;
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Prohibit Glassmorphism & backdrop-blur */
+* {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* =========================================================================
+   Authoritative Global Form Controls & Input Styling
+   ========================================================================= */
+
+input {
+  background-color: var(--bg-input) !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-color) !important;
+}
+
+textarea, select {
+  background-color: var(--bg-input) !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-color) !important;
+}
+
+/* Dark Mode explicit overrides for Textarea & Select */
+html.dark textarea, [data-theme="dark"] textarea {
+  background-color: #222222 !important;
+  color: #FFFFFF !important;
+  border-color: #333333 !important;
+}
+
+html.dark select, [data-theme="dark"] select {
+  background-color: #181818 !important;
+  color: #FFFFFF !important;
+  border-color: #333333 !important;
+}
+
+html.dark option, [data-theme="dark"] option {
+  background-color: #222222 !important;
+  color: #FFFFFF !important;
+}
+
+input::placeholder, textarea::placeholder,
+input::-webkit-input-placeholder, textarea::-webkit-input-placeholder,
+input::-moz-placeholder, textarea::-moz-placeholder,
+input:-ms-input-placeholder, textarea:-ms-input-placeholder,
+.placeholder-\[\#766C78\], .placeholder-\[\#8A867D\], .placeholder-\[\#A69D8D\],
+.placeholder-zinc-400, .placeholder-zinc-500, .placeholder-zinc-600,
+.placeholder-gray-400, .placeholder-gray-500, .placeholder-gray-600 {
+  color: var(--text-placeholder) !important;
+  opacity: 1 !important;
+}
+
+/* Chrome, Safari, Edge, Opera Autofill overrides */
+input:-webkit-autofill,
+input:-webkit-autofill:hover, 
+input:-webkit-autofill:focus,
+textarea:-webkit-autofill,
+textarea:-webkit-autofill:hover,
+textarea:-webkit-autofill:focus,
+select:-webkit-autofill,
+select:-webkit-autofill:hover,
+select:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--text-primary) !important;
+  -webkit-box-shadow: 0 0 0px 1000px var(--bg-input) inset !important;
+  transition: background-color 5000s ease-in-out 0s !important;
+}
+
+/* Focus states */
+input:focus, textarea:focus, select:focus {
+  background-color: var(--bg-input) !important;
+  color: var(--text-primary) !important;
+  border-color: var(--brand-violet) !important;
+  outline: none !important;
+}
+
+/* Disabled states */
+input:disabled, textarea:disabled, select:disabled {
+  background-color: var(--bg-input-disabled) !important;
+  color: var(--text-muted) !important;
+  opacity: 0.75 !important;
+  cursor: not-allowed;
+}
+
+/* =========================================================================
+   Authoritative Semantic Token Utility Overrides
+   ========================================================================= */
+
+/* 1. Page Backgrounds -> var(--bg-page) */
+.bg-\[\#F7F2E9\], .bg-\[\#FCF8F5\], .bg-\[\#F9F8F6\], .bg-\[\#FAF8F5\], .bg-\[\#090A0F\], 
+.bg-\[\#171613\], .bg-\[\#060606\], .bg-\[\#2B2A2A\], .bg-\[\#292828\], .bg-\[\#11112E\], 
+.bg-\[\#010121\], .bg-\[\#080300\], .bg-\[\#181818\],
+.bg-\[\#fcf5f8\], .bg-\[\#fcf8f5\], .bg-zinc-950, .bg-slate-950 { 
+  background-color: var(--bg-page) !important; 
+}
+
+/* 2. Elevated Surfaces, Containers & Cards -> var(--bg-surface) (#181818 in Dark Mode) */
+.bg-\[\#FFFFFF\], .bg-white, .bg-white\/95, .bg-white\/90, .bg-white\/85, .bg-white\/80, .bg-\[\#111420\], .bg-\[\#121622\], .bg-\[\#182133\], .bg-\[\#161d2b\], .bg-zinc-900, .bg-slate-900 {
+  background-color: var(--bg-surface) !important;
+  border-color: var(--border-color) !important;
+}
+
+/* 3. Subtle Secondary Surfaces, Neutral Hover, Toolbars -> var(--bg-surface-secondary) (#222222 in Dark Mode) */
+.bg-\[\#F0EFEC\], .bg-\[\#EFECE6\], .bg-\[\#F0E8DD\], .bg-\[\#E6E1DC\], .bg-\[\#FCF8F5\], .bg-\[\#fcfbf9\], .bg-\[\#F3EFE9\], .bg-\[\#F4EFEA\], .bg-\[\#F6F3EE\], .bg-\[\#F6F3EE\]\/60, .bg-\[\#FAF8F5\]\/80, .bg-\[\#EAE4DC\], .bg-\[\#211F1B\], .bg-\[\#26241F\], .bg-zinc-800, .bg-zinc-850 {
+  background-color: var(--bg-surface-secondary) !important;
+  border-color: var(--border-color) !important;
+}
+
+.hover\:bg-\[\#F0EFEC\]:hover, .hover\:bg-\[\#E5DACE\]:hover, .hover\:bg-zinc-800:hover, .hover\:bg-zinc-700:hover, .hover\:bg-\[\#211F1B\]:hover,
+.active\:bg-\[\#F0EFEC\]:active, .active\:bg-\[\#E5DACE\]:active {
+  background-color: var(--bg-surface-secondary) !important;
+}
+
+/* Light Mode Only: Authoritatively ensure unintended dark charcoal/black hover & active states resolve to #F0EFEC */
+html:not(.dark) .hover\:bg-\[\#262625\]:hover,
+html:not(.dark) .active\:bg-\[\#262625\]:active,
+html:not(.dark) .hover\:bg-\[\#262421\]:hover,
+html:not(.dark) .active\:bg-\[\#262421\]:active,
+html:not(.dark) .hover\:bg-\[\#292723\]:hover,
+html:not(.dark) .active\:bg-\[\#292723\]:active,
+html:not(.dark) .hover\:bg-\[\#302D26\]:hover,
+html:not(.dark) .active\:bg-\[\#302D26\]:active,
+html:not(.dark) .hover\:bg-\[\#26241F\]:hover,
+html:not(.dark) .active\:bg-\[\#26241F\]:active,
+html:not(.dark) .hover\:bg-\[\#211F1B\]:hover,
+html:not(.dark) .active\:bg-\[\#211F1B\]:active,
+html:not(.dark) .hover\:bg-\[\#2A2A2A\]:hover,
+html:not(.dark) .active\:bg-\[\#2A2A2A\]:active,
+html:not(.dark) .hover\:bg-\[\#222222\]:hover,
+html:not(.dark) .active\:bg-\[\#222222\]:active,
+html:not(.dark) .hover\:bg-\[\#181818\]:hover,
+html:not(.dark) .active\:bg-\[\#181818\]:active,
+html:not(.dark) .hover\:bg-\[\#DAD8D8\]:hover,
+html:not(.dark) .active\:bg-\[\#DAD8D8\]:active,
+html:not(.dark) .hover\:bg-\[\#EFECE6\]:hover,
+html:not(.dark) .active\:bg-\[\#EFECE6\]:active,
+html:not(.dark) .hover\:bg-zinc-900:hover,
+html:not(.dark) .active\:bg-zinc-900:active,
+html:not(.dark) .hover\:bg-zinc-800:hover,
+html:not(.dark) .active\:bg-zinc-800:active,
+html:not(.dark) .hover\:bg-zinc-700:hover,
+html:not(.dark) .active\:bg-zinc-700:active,
+html:not(.dark) .hover\:bg-zinc-900\/40:hover,
+html:not(.dark) .hover\:bg-zinc-900\/60:hover,
+html:not(.dark) .hover\:bg-zinc-900\/70:hover,
+html:not(.dark) .hover\:bg-zinc-900\/80:hover,
+html:not(.dark) .hover\:bg-zinc-800\/40:hover {
+  background-color: #F0EFEC !important;
+  color: #171613 !important;
+}
+
+/* 4. Inputs -> var(--bg-input) */
+.bg-\[\#FFFCF7\], .bg-\[\#201F1F\], .bg-\[\#16163B\], .bg-\[\#08082B\], .bg-\[\#181818\] {
+  background-color: var(--bg-input) !important;
+}
+
+/* 5. Borders and Dividers -> var(--border-color) */
+.border-\[\#E5DACE\], .border-\[\#E5E3DE\], .border-\[\#E2DDD3\], .border-\[\#DFD6C9\], .border-\[\#E8DFD5\], .border-\[\#E4DCCE\], .border-\[\#F0EAE1\], .border-\[\#E0D5C7\], .border-\[\#3B372F\], .border-zinc-800, .border-zinc-700 {
+  border-color: var(--border-color) !important;
+}
+
+/* Dark Mode Overrides for Warnings and Highlights */
+html.dark .bg-\[\#FFFBEB\], [data-theme="dark"] .bg-\[\#FFFBEB\] {
+  background-color: var(--warning-bg) !important;
+  border-color: rgba(245, 158, 11, 0.3) !important;
+}
+
+html.dark .text-amber-950, [data-theme="dark"] .text-amber-950 {
+  color: #FEF3C7 !important;
+}
+
+html.dark .text-amber-800, [data-theme="dark"] .text-amber-800 {
+  color: #FDE68A !important;
+}
+
+/* Dark Mode Overrides for Light Gradient Cards in Institute Portal */
+html.dark .bg-gradient-to-br.from-white,
+[data-theme="dark"] .bg-gradient-to-br.from-white,
+html.dark .bg-gradient-to-br.from-\[\#FAF8F5\],
+[data-theme="dark"] .bg-gradient-to-br.from-\[\#FAF8F5\],
+html.dark .bg-gradient-to-br.from-\[\#FCFAF7\],
+[data-theme="dark"] .bg-gradient-to-br.from-\[\#FCFAF7\] {
+  background-image: linear-gradient(135deg, #1E1E1E 0%, #171717 50%, #121212 100%) !important;
+  border-color: var(--border-color) !important;
+}
+
+/* 6. Primary Actions: EliteLearnX Signature Violet (#7C4DEF) */
+.bg-\[\#7C4DEF\] {
+  background-color: var(--brand-violet) !important;
+  color: #FFFFFF !important;
+}
+
+.bg-\[\#7C4DEF\]:hover, .hover\:bg-\[\#6337D6\]:hover {
+  background-color: var(--deep-violet) !important;
+  color: #FFFFFF !important;
+}
+
+/* 7. Soft Violet Selection & Accent Surfaces */
+.bg-\[\#E9DFFF\], .bg-\[\#7C4DEF\]\/15, .bg-\[\#7C4DEF\]\/10 {
+  background-color: var(--soft-lavender) !important;
+  color: var(--soft-lavender-text) !important;
+}
+
+/* 8. Success / Error Surfaces */
+.bg-\[\#DCEDE2\] {
+  background-color: var(--success-bg) !important;
+  color: var(--success-text) !important;
+}
+
+.bg-\[\#FBE8E6\] {
+  background-color: var(--error-bg) !important;
+  color: var(--error-text) !important;
+}
+
+.bg-\[\#F9E1D7\] {
+  background-color: var(--accent-surface) !important;
+}
+
+/* 9. Typography Hierarchy */
+/* Primary text -> var(--text-primary) */
+.text-\[\#171613\], .text-\[\#1C1917\], .text-\[\#F4F0E8\], .text-\[\#FFFCFC\], .text-zinc-100 {
+  color: var(--text-primary) !important;
+}
+
+/* Secondary text -> var(--text-secondary) */
+.text-\[\#625F58\], .text-\[\#6B635B\], .text-\[\#B7AE9E\], .text-zinc-400 {
+  color: var(--text-secondary) !important;
+}
+
+/* Muted & Placeholder text -> var(--text-muted) */
+.text-\[\#766C78\], .text-\[\#8A867D\], .text-\[\#A69D8D\], .text-zinc-500 {
+  color: var(--text-muted) !important;
+}
+
+/* Violet accent text */
+.text-\[\#7C4DEF\], .text-\[\#C3B1FF\] {
+  color: var(--brand-violet) !important;
+}
+
+/* Dark Mode Default Text Color Guarantee (#F7F2E9) */
+html.dark, [data-theme="dark"] {
+  color: #F7F2E9;
+}
+
+html.dark input::placeholder, html.dark textarea::placeholder,
+[data-theme="dark"] input::placeholder, [data-theme="dark"] textarea::placeholder {
+  color: #B8B2A5 !important;
+  opacity: 0.95 !important;
+}
+
+@layer utilities {
+  .animate-fade-in {
+    animation: fadeIn 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+  .pb-safe {
+    padding-bottom: max(1rem, env(safe-area-inset-bottom, 1rem));
+  }
+  .pt-safe {
+    padding-top: max(1rem, env(safe-area-inset-top, 1rem));
+  }
+  .touch-target {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Fast, elegant theme toggle icon animation */
+@keyframes themeIconSwitch {
+  0% {
+    transform: rotate(-45deg) scale(0.72);
+    opacity: 0;
+  }
+  100% {
+    transform: rotate(0deg) scale(1);
+    opacity: 1;
+  }
+}
+
+.theme-toggle-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: themeIconSwitch 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: center;
+}
+
+/* =========================================================================
+   EliteLearnX — Learning Path Journey Animation Tokens & Keyframes
+   ========================================================================= */
+
+@keyframes nodeSpringBounce {
+  0% {
+    transform: scale(0.92);
+  }
+  35% {
+    transform: scale(1.09);
+  }
+  60% {
+    transform: scale(0.97);
+  }
+  80% {
+    transform: scale(1.03);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes violetNodePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(124, 77, 239, 0.65);
+  }
+  50% {
+    box-shadow: 0 0 0 16px rgba(124, 77, 239, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(124, 77, 239, 0);
+  }
+}
+
+@keyframes energyGlowPulse {
+  0%, 100% {
+    filter: drop-shadow(0 0 4px #7C4DEF) drop-shadow(0 0 10px rgba(124, 77, 239, 0.7));
+  }
+  50% {
+    filter: drop-shadow(0 0 8px #9D75FF) drop-shadow(0 0 16px rgba(124, 77, 239, 0.95));
+  }
+}
+
+@keyframes journeyParticleDrift {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--p-tx, 0), var(--p-ty, 0)) scale(0.3);
+  }
+}
+
+.animate-node-spring {
+  animation: nodeSpringBounce 650ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.animate-node-pulse {
+  animation: violetNodePulse 1.8s ease-out infinite;
+}
+
+.animate-energy-glow {
+  animation: energyGlowPulse 1.2s ease-in-out infinite;
+}
+
+/* =========================================================================
+   XP Crystal Smash 💎 Motion Keyframes
+   ========================================================================= */
+
+@keyframes crystalAppear {
+  0% {
+    opacity: 0;
+    transform: scale(0.35) rotate(-6deg);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.06) rotate(1deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes crystalTremor {
+  0%, 100% {
+    transform: scale(0.98) translate(0, 0) rotate(0deg);
+  }
+  20% {
+    transform: scale(0.97) translate(-1.5px, 1px) rotate(-0.5deg);
+  }
+  40% {
+    transform: scale(0.98) translate(1.5px, -1px) rotate(0.5deg);
+  }
+  60% {
+    transform: scale(0.97) translate(-1px, -1px) rotate(-0.3deg);
+  }
+  80% {
+    transform: scale(0.98) translate(1px, 1px) rotate(0.3deg);
+  }
+}
+
+@keyframes crackBurst {
+  0% {
+    opacity: 0;
+    stroke-dashoffset: 80;
+  }
+  50% {
+    opacity: 1;
+    stroke-dashoffset: 0;
+    filter: drop-shadow(0 0 10px #FFFFFF);
+  }
+  100% {
+    opacity: 1;
+    stroke-dashoffset: 0;
+    filter: drop-shadow(0 0 16px #E9DFFF);
+  }
+}
+
+@keyframes ringExpand {
+  0% {
+    transform: scale(0.2);
+    opacity: 1;
+    box-shadow: 0 0 20px #7C4DEF;
+  }
+  70% {
+    opacity: 0.8;
+  }
+  100% {
+    transform: scale(3.5);
+    opacity: 0;
+    box-shadow: 0 0 50px rgba(124, 77, 239, 0);
+  }
+}
+
+@keyframes rewardCardPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.6) translateY(20px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.05) translateY(-4px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.xp-counter-impact {
+  animation: counterImpactPulse 500ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.animate-crystal-appear {
+  animation: crystalAppear 0.26s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-crystal-tremor {
+  animation: crystalTremor 0.36s ease-in-out infinite;
+}
+
+.animate-crack-burst {
+  animation: crackBurst 0.34s ease-out forwards;
+}
+
+.animate-ring-expand {
+  animation: ringExpand 0.6s ease-out forwards;
+}
+
+.animate-reward-card-pop {
+  animation: rewardCardPop 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes counterImpactPulse {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.22);
+    box-shadow: 0 0 20px #7C4DEF, 0 0 35px rgba(124, 77, 239, 0.6);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: none;
+  }
+}
+
+/* Accessibility: Respect user preference for reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .theme-toggle-icon {
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   SCOPED INSTITUTE WHITE-LABEL DYNAMIC BRANDING OVERRIDES
+   Strictly isolated to .institute-mode-scope (zero leakage into B2C)
+   ========================================================================== */
+.institute-mode-scope {
+  --brand-violet: var(--brand-primary, #7C4DEF);
+  --deep-violet: var(--brand-secondary, #6337D6);
+  --soft-lavender: var(--brand-primary-15, rgba(124, 77, 239, 0.15));
+  --soft-lavender-text: var(--brand-primary, #7C4DEF);
+}
+
+.institute-mode-scope .border-\[\#7C4DEF\],
+.institute-mode-scope [class*="border-[#7C4DEF]"] {
+  border-color: var(--brand-primary, #7C4DEF) !important;
+}
+
+.institute-mode-scope .hover\:bg-\[\#6839DC\]:hover,
+.institute-mode-scope [class*="hover:bg-[#6839DC]"]:hover {
+  background-color: var(--brand-secondary, #6337D6) !important;
+  color: #FFFFFF !important;
+}
+
+.institute-mode-scope .hover\:border-\[\#7C4DEF\]:hover,
+.institute-mode-scope [class*="hover:border-[#7C4DEF]"]:hover {
+  border-color: var(--brand-primary, #7C4DEF) !important;
+}
+
+.institute-mode-scope .bg-\[\#F4EFFE\],
+.institute-mode-scope .bg-\[\#F8F5FF\],
+.institute-mode-scope .bg-\[\#EFEAFF\],
+.institute-mode-scope .bg-\[\#EDE9FE\],
+.institute-mode-scope [class*="bg-[#F4EFFE]"],
+.institute-mode-scope [class*="bg-[#F8F5FF]"],
+.institute-mode-scope [class*="bg-[#EFEAFF]"],
+.institute-mode-scope [class*="bg-[#EDE9FE]"] {
+  background-color: var(--brand-primary-15, rgba(124, 77, 239, 0.15)) !important;
+  color: var(--brand-primary, #7C4DEF) !important;
+}
+
+.institute-mode-scope .ring-\[\#7C4DEF\],
+.institute-mode-scope [class*="ring-[#7C4DEF]"] {
+  --tw-ring-color: var(--brand-primary, #7C4DEF) !important;
+}
+
+/* =========================================================================
+   Mobile View Math, Code & Content Isolation (Prevents Horizontal Blowout)
+   ========================================================================= */
+
+.katex-display {
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  max-width: 100% !important;
+  padding: 8px 0 !important;
+  -webkit-overflow-scrolling: touch !important;
+}
+
+.katex {
+  max-width: 100% !important;
+}
+
+@media (max-width: 768px) {
+  .katex-display {
+    font-size: 0.88em !important;
+    padding: 6px 0 !important;
+  }
+  .katex {
+    font-size: 0.92em !important;
+  }
+}
+
+article, .prose, .markdown-body {
+  overflow-wrap: break-word !important;
+  word-wrap: break-word !important;
+  max-width: 100% !important;
+}
+
+/* =========================================================================
+   Native Mobile App Shell & Interaction Polish (Mobile View Only)
+   ========================================================================= */
+
+@media (max-width: 768px) {
+  /* Prevent blue tap highlights on touch */
+  * {
+    -webkit-tap-highlight-color: transparent !important;
+  }
+
+  /* Safe Area Support for iPhones / modern mobile browsers */
+  .pb-safe {
+    padding-bottom: max(env(safe-area-inset-bottom, 0px), 14px) !important;
+  }
+  .pt-safe {
+    padding-top: max(env(safe-area-inset-top, 0px), 12px) !important;
+  }
+
+  /* Native Mobile Typography & Rhythm in Markdown Notes */
+  article h1, .prose h1 {
+    font-size: 1.35rem !important;
+    line-height: 1.35 !important;
+    margin-top: 1.25rem !important;
+    margin-bottom: 0.75rem !important;
+  }
+
+  article h2, .prose h2 {
+    font-size: 1.2rem !important;
+    line-height: 1.35 !important;
+    margin-top: 1.2rem !important;
+    margin-bottom: 0.5rem !important;
+  }
+
+  article h3, .prose h3 {
+    font-size: 1.05rem !important;
+    line-height: 1.4 !important;
+    margin-top: 1rem !important;
+    margin-bottom: 0.4rem !important;
+  }
+
+  article p, .prose p {
+    font-size: 0.935rem !important;
+    line-height: 1.65 !important;
+    margin-bottom: 0.85rem !important;
+  }
+
+  article ul, article ol, .prose ul, .prose ol {
+    padding-left: 1.15rem !important;
+    margin-top: 0.6rem !important;
+    margin-bottom: 0.85rem !important;
+    font-size: 0.92rem !important;
+    line-height: 1.6 !important;
+  }
+
+  article li, .prose li {
+    margin-bottom: 0.4rem !important;
+  }
+
+  article blockquote, .prose blockquote {
+    padding: 0.75rem 1rem !important;
+    border-radius: 0.875rem !important;
+    margin: 0.85rem 0 !important;
+    font-size: 0.88rem !important;
+  }
+
+  /* Mobile Tables - Card Style Swipe */
+  article table, .prose table {
+    font-size: 0.82rem !important;
+    display: block !important;
+    width: 100% !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+  }
+
+  article th, article td, .prose th, .prose td {
+    padding: 0.5rem 0.65rem !important;
+    white-space: nowrap !important;
+  }
+
+  /* Smooth momentum scrolling */
+  .no-scrollbar::-webkit-scrollbar {
+    display: none !important;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none !important;
+    scrollbar-width: none !important;
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "EliteLearnX AI Notes",
+  "description": "Turn any YouTube video into premium study notes and ultra-realistic handwritten notes automatically.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
