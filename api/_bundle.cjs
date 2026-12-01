@@ -1066,7 +1066,11 @@ var ServerStore = class {
       learningPathCourses: this.data.learningPathCourses || []
     };
     try {
-      await this.upsertConfigSlice(client, "server_core_state", coreSlice, force);
+      if (!(process.env.VERCEL === "1" && (!Array.isArray(coreSlice.users) || coreSlice.users.length === 0))) {
+        await this.upsertConfigSlice(client, "server_core_state", coreSlice, force);
+      } else {
+        console.warn("[ServerStore Sync] Skipping server_core_state upsert on Vercel because local users array is empty.");
+      }
       await this.upsertConfigSlice(client, "server_sessions", this.buildCleanedSessions(), force);
       await this.upsertConfigSlice(client, "server_study_meta", studySlice, force);
       await this.upsertConfigSlice(client, "server_courses_jobs", coursesJobsSlice, force);
@@ -1107,10 +1111,18 @@ var ServerStore = class {
     if (!client) return;
     try {
       const { data: rows, error } = await client.from("system_configs").select("key, value, updated_at").like("key", "server_%");
-      if (error || !Array.isArray(rows) || rows.length === 0) {
-        console.log("[ServerStore Hydrate] Supabase snapshot empty; seeding current state to Supabase as Primary Source of Truth...");
-        await this.flushSupabaseSync(true);
-        this.hydratedFromSupabase = true;
+      if (error) {
+        console.warn("[ServerStore Hydrate] Supabase query error during hydration; skipping overwrite:", error.message || error);
+        return;
+      }
+      if (!Array.isArray(rows) || rows.length === 0) {
+        if (process.env.VERCEL !== "1" && process.env.DISABLE_LOCAL_DISK_DB !== "true" && (this.data.users || []).length > 0) {
+          console.log("[ServerStore Hydrate] Supabase snapshot empty; seeding current state to Supabase as Primary Source of Truth...");
+          await this.flushSupabaseSync(true);
+          this.hydratedFromSupabase = true;
+        } else {
+          console.warn("[ServerStore Hydrate] Supabase snapshot empty and local seeding skipped in serverless/empty mode.");
+        }
         return;
       }
       const map = /* @__PURE__ */ new Map();
@@ -1120,9 +1132,13 @@ var ServerStore = class {
         this.lastSyncedHashes[r.key] = this.hashPayload(JSON.stringify(val));
       }
       if (!map.has("server_core_state")) {
-        console.log("[ServerStore Hydrate] Seeding server_core_state to Supabase...");
-        await this.flushSupabaseSync(true);
-        this.hydratedFromSupabase = true;
+        if (process.env.VERCEL !== "1" && process.env.DISABLE_LOCAL_DISK_DB !== "true" && (this.data.users || []).length > 0) {
+          console.log("[ServerStore Hydrate] Seeding server_core_state to Supabase...");
+          await this.flushSupabaseSync(true);
+          this.hydratedFromSupabase = true;
+        } else {
+          console.warn("[ServerStore Hydrate] Missing server_core_state in Supabase and local seeding skipped in serverless/empty mode.");
+        }
         return;
       }
       this.isHydrating = true;
@@ -30450,6 +30466,7 @@ function registerAuthRoutes(app2, deps) {
           matchedInstMember.userId = instUser.id;
           instituteStore.setMembers(instituteStore.getMembers());
         }
+        await serverDb.refreshSessionsFromSupabase();
         const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
         const activeSession = serverDb.getActiveSession(instUser.id, incomingToken);
         if (activeSession) {

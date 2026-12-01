@@ -700,6 +700,7 @@ app.post("/api/auth/login", async (req, res) => {
         instituteStore.setMembers(instituteStore.getMembers());
       }
 
+      await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(instUser.id, incomingToken);
       if (activeSession) {
