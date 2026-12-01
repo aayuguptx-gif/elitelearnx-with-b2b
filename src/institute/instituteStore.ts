@@ -461,6 +461,9 @@ export class InstituteDataStore {
   }
 
   private ensureDir() {
+    if (process.env.DISABLE_LOCAL_DISK_DB === 'true' || process.env.VERCEL === '1') {
+      return;
+    }
     const dir = path.dirname(INSTITUTE_DB_PATH);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -469,6 +472,9 @@ export class InstituteDataStore {
 
   public load() {
     try {
+      if (process.env.DISABLE_LOCAL_DISK_DB === 'true' || process.env.VERCEL === '1') {
+        return;
+      }
       this.ensureDir();
       if (fs.existsSync(INSTITUTE_DB_PATH)) {
         const stat = fs.statSync(INSTITUTE_DB_PATH);

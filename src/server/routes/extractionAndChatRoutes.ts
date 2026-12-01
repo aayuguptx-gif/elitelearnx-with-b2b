@@ -2,8 +2,12 @@ import type { Express } from "express";
 import fs from "fs";
 import zlib from "zlib";
 import { Worker } from "worker_threads";
-import { PDFParse } from "pdf-parse";
 import { parseOffice } from "officeparser";
+
+async function getPDFParse() {
+  const mod = await import("pdf-parse");
+  return mod.PDFParse;
+}
 import { sanitizeExtractedText, sanitizeUnicodeText } from "../../utils/textSanitizer";
 import { validatePublicHttpUrl } from "../../utils/urlSecurity";
 import { aiCircuitBreaker, type AiPriority, type ProviderName } from "../../utils/aiQueue";
@@ -123,6 +127,7 @@ async function extractTextFromPagesArchive(buffer: Buffer): Promise<string> {
       previewPdfEntry.compressionMethod
     );
     if (pdfBuf && pdfBuf.subarray(0, 1024).toString("utf-8").includes("%PDF-")) {
+      const PDFParse = await getPDFParse();
       const parser = new PDFParse({ data: pdfBuf });
       try {
         const result = await parser.getText();
@@ -244,6 +249,7 @@ app.post("/api/ai-teacher/upload-pdf", async (req, res) => {
       console.log("PDF_LIBRARY_LOADED");
       console.log("PDF_TEXT_EXTRACTION_STARTED");
       
+      const PDFParse = await getPDFParse();
       const parser = new PDFParse({ data: buffer });
       const result = await parser.getText();
       await parser.destroy();
@@ -392,6 +398,7 @@ app.post("/api/notes/extract-file", async (req, res) => {
     if (!extractedText && ext === "pdf") {
       console.log("[EXTRACT_FILE] Processing PDF via pdf-parse...");
       try {
+        const PDFParse = await getPDFParse();
         const parser = new PDFParse({ data: buffer });
         const result = await parser.getText();
         await parser.destroy();

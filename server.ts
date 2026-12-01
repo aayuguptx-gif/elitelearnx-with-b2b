@@ -64,7 +64,6 @@ const USE_SUPABASE = process.env.USE_SUPABASE !== "false";
 import crypto from "crypto";
 import { toUuid } from "./src/utils/uuid";
 export { toUuid };
-import { PDFParse } from "pdf-parse";
 import { registerInstituteRoutes } from "./src/institute/instituteRouter";
 import { registerFolderRoutes, ensureFoldersTables } from "./src/server/routes/folderRoutes";
 import { registerMasterQuizRoutes } from "./src/server/routes/masterQuizRoutes";

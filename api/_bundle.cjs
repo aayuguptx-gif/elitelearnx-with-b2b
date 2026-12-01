@@ -3944,6 +3944,9 @@ var InstituteDataStore = class {
     }
   }
   ensureDir() {
+    if (process.env.DISABLE_LOCAL_DISK_DB === "true" || process.env.VERCEL === "1") {
+      return;
+    }
     const dir = import_path3.default.dirname(INSTITUTE_DB_PATH);
     if (!import_fs3.default.existsSync(dir)) {
       import_fs3.default.mkdirSync(dir, { recursive: true });
@@ -3951,6 +3954,9 @@ var InstituteDataStore = class {
   }
   load() {
     try {
+      if (process.env.DISABLE_LOCAL_DISK_DB === "true" || process.env.VERCEL === "1") {
+        return;
+      }
       this.ensureDir();
       if (import_fs3.default.existsSync(INSTITUTE_DB_PATH)) {
         const stat = import_fs3.default.statSync(INSTITUTE_DB_PATH);
@@ -19412,7 +19418,6 @@ function createLearningHelpers(deps) {
 var import_fs5 = __toESM(require("fs"), 1);
 var import_zlib = __toESM(require("zlib"), 1);
 var import_worker_threads = require("worker_threads");
-var import_pdf_parse = require("pdf-parse");
 var import_officeparser = require("officeparser");
 
 // src/utils/urlSecurity.ts
@@ -20620,6 +20625,10 @@ var activePromises = /* @__PURE__ */ new Map();
 var activeFlashcardGenerations = /* @__PURE__ */ new Set();
 
 // src/server/routes/extractionAndChatRoutes.ts
+async function getPDFParse() {
+  const mod = await import("pdf-parse");
+  return mod.PDFParse;
+}
 var MAX_SPREADSHEET_WORKERS = 2;
 var activeSpreadsheetWorkers = 0;
 var spreadsheetWorkerWaiters = [];
@@ -20717,7 +20726,8 @@ async function extractTextFromPagesArchive(buffer) {
       previewPdfEntry.compressionMethod
     );
     if (pdfBuf && pdfBuf.subarray(0, 1024).toString("utf-8").includes("%PDF-")) {
-      const parser = new import_pdf_parse.PDFParse({ data: pdfBuf });
+      const PDFParse = await getPDFParse();
+      const parser = new PDFParse({ data: pdfBuf });
       try {
         const result = await parser.getText();
         const text = sanitizeExtractedText(result.text || "");
@@ -20795,7 +20805,8 @@ function registerExtractionAndChatRoutes(app2, deps) {
       try {
         console.log("PDF_LIBRARY_LOADED");
         console.log("PDF_TEXT_EXTRACTION_STARTED");
-        const parser = new import_pdf_parse.PDFParse({ data: buffer });
+        const PDFParse = await getPDFParse();
+        const parser = new PDFParse({ data: buffer });
         const result = await parser.getText();
         await parser.destroy();
         const text = sanitizeExtractedText(result.text || "");
@@ -20923,7 +20934,8 @@ function registerExtractionAndChatRoutes(app2, deps) {
       if (!extractedText && ext === "pdf") {
         console.log("[EXTRACT_FILE] Processing PDF via pdf-parse...");
         try {
-          const parser = new import_pdf_parse.PDFParse({ data: buffer });
+          const PDFParse = await getPDFParse();
+          const parser = new PDFParse({ data: buffer });
           const result = await parser.getText();
           await parser.destroy();
           extractedText = sanitizeExtractedText(result.text || "");
