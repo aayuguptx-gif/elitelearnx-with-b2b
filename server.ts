@@ -31,7 +31,6 @@ process.stderr?.on("error", (error: NodeJS.ErrnoException) => {
 import express, { Request, Response } from "express";
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import { YoutubeTranscript } from "youtube-transcript";
 import { serverDb } from "./src/serverDb";
@@ -1126,6 +1125,7 @@ async function start() {
     try {
       if (!globalAny.__vite_instance) {
         console.log("[Vite] Initializing unique Vite dev server instance...");
+        const { createServer: createViteServer } = await import("vite");
         globalAny.__vite_instance = await createViteServer({
           server: { 
             middlewareMode: true,
@@ -1185,9 +1185,9 @@ async function start() {
   }
 }
 
-export { app, start, recoverUnfinishedJobs };
+export { app, start, recoverUnfinishedJobs, hydratePrimaryStoresBeforeListen };
 
-if (process.env.SKIP_SERVER_AUTO_START !== "true") {
+if (process.env.SKIP_SERVER_AUTO_START !== "true" && !process.env.VERCEL) {
   start();
 }
 
