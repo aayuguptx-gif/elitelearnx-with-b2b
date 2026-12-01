@@ -2,12 +2,13 @@
   "buildCommand": "vite build",
   "outputDirectory": "dist",
   "functions": {
-    "api/index.cjs": {
-      "maxDuration": 300
+    "api/index.js": {
+      "maxDuration": 300,
+      "includeFiles": "api/_bundle.cjs"
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.cjs" },
+    { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }
