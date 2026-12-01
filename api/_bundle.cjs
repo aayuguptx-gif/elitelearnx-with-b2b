@@ -839,7 +839,8 @@ var ServerStore = class {
     this.lastSyncedHashes = {};
     this.hydratedFromSupabase = false;
     this.sessionsSyncTimer = null;
-    this.sessionsSyncInFlight = false;
+    this.sessionsSyncPromise = null;
+    this.sessionsSyncPending = false;
     this.sessionsRefreshInFlight = null;
     // Database Transaction Management with Snapshot rollback
     this.snapshot = null;
@@ -984,17 +985,36 @@ var ServerStore = class {
       }
       return;
     }
-    if (this.sessionsSyncInFlight) return;
+    if (this.sessionsSyncTimer) {
+      clearTimeout(this.sessionsSyncTimer);
+      this.sessionsSyncTimer = null;
+    }
     const client = this.getSupabaseClient();
     if (!client) return;
-    this.sessionsSyncInFlight = true;
-    try {
-      await this.upsertConfigSlice(client, "server_sessions", this.buildCleanedSessions(), false);
-    } catch (err) {
-      console.warn("[ServerStore Sync] Sessions sync warning:", err?.message || err);
-    } finally {
-      this.sessionsSyncInFlight = false;
+    if (this.sessionsSyncPromise) {
+      this.sessionsSyncPending = true;
+      await this.sessionsSyncPromise;
+      if (!this.sessionsSyncPromise && !this.sessionsSyncPending) {
+        return;
+      }
     }
+    if (this.sessionsSyncPromise) {
+      await this.sessionsSyncPromise;
+      return;
+    }
+    this.sessionsSyncPromise = (async () => {
+      try {
+        do {
+          this.sessionsSyncPending = false;
+          await this.upsertConfigSlice(client, "server_sessions", this.buildCleanedSessions(), false);
+        } while (this.sessionsSyncPending);
+      } catch (err) {
+        console.warn("[ServerStore Sync] Sessions sync warning:", err?.message || err);
+      } finally {
+        this.sessionsSyncPromise = null;
+      }
+    })();
+    await this.sessionsSyncPromise;
   }
   async flushSupabaseSync(force = false) {
     if (this.syncDebounceTimer) {
@@ -2184,7 +2204,7 @@ var ServerStore = class {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         await this.flushSupabaseSync(false);
-        await this.syncSessionsToSupabase();
+        await this.syncSessionsToSupabase(true);
         return true;
       } catch (err) {
         if (attempt >= maxRetries) {
@@ -6409,9 +6429,12 @@ function registerInstituteRoutes(app2, deps) {
           };
           users.push(newUser);
           serverDb2.setUsers(users);
+          await serverDb2.flushCriticalSync();
           ownerUserId = newUserId;
         }
+        await serverDb2.refreshSessionsFromSupabase();
         const sessionPair = serverDb2.issueSessionPair(ownerUserId, { tokenPrefix: "inst-sess-" });
+        await serverDb2.syncSessionsToSupabase(true);
         issuedToken = sessionPair.token;
         issuedRefreshToken = sessionPair.refreshToken;
         issuedExpiresAt = sessionPair.expiresAt;
@@ -6668,12 +6691,18 @@ function registerInstituteRoutes(app2, deps) {
         });
       }
       const users = serverDb2.getUsers();
+      let usersMutated = false;
+      let membersMutated = false;
       let targetUser = matchedMember ? users.find((u) => u.id === matchedMember.userId || u.email && u.email.toLowerCase() === (matchedMember.email || "").toLowerCase()) : users.find((u) => u.email && u.email.toLowerCase() === identifier.toLowerCase());
       const inst = matchedMember ? institutes.find((i) => i.id === matchedMember.instituteId) : institutes.find((i) => i.contactEmail && i.contactEmail.toLowerCase() === identifierLower);
       if (!targetUser) {
         if (matchedMember) {
           const newUid = matchedMember.userId || genId("usr");
-          matchedMember.userId = newUid;
+          if (matchedMember.userId !== newUid) {
+            matchedMember.userId = newUid;
+            instituteStore.setMembers(members);
+            membersMutated = true;
+          }
           targetUser = {
             id: newUid,
             name: matchedMember.name || "Institute Member",
@@ -6687,6 +6716,7 @@ function registerInstituteRoutes(app2, deps) {
           };
           users.push(targetUser);
           serverDb2.setUsers(users);
+          usersMutated = true;
         } else if (inst) {
           const ownerUid = inst.ownerUserId || genId("usr");
           inst.ownerUserId = ownerUid;
@@ -6703,6 +6733,7 @@ function registerInstituteRoutes(app2, deps) {
           };
           users.push(targetUser);
           serverDb2.setUsers(users);
+          usersMutated = true;
         } else if (identifierLower === "ayusheditz63@gmail.com" || isAdmin2(identifierLower)) {
           targetUser = {
             id: "admin-id",
@@ -6717,6 +6748,7 @@ function registerInstituteRoutes(app2, deps) {
           };
           users.push(targetUser);
           serverDb2.setUsers(users);
+          usersMutated = true;
         }
       }
       if (!targetUser) {
@@ -6731,6 +6763,7 @@ function registerInstituteRoutes(app2, deps) {
           if (verification.needsUpgrade) {
             targetUser.passwordHash = hashPassword(rawPassword);
             serverDb2.setUsers(users);
+            usersMutated = true;
           }
         }
       }
@@ -6745,8 +6778,10 @@ function registerInstituteRoutes(app2, deps) {
         if (isValidPassword) {
           targetUser.passwordHash = hashPassword(rawPassword);
           serverDb2.setUsers(users);
+          usersMutated = true;
           matchedMember.mustResetPassword = true;
           instituteStore.setMembers(members);
+          membersMutated = true;
         }
       }
       if (!isValidPassword) {
@@ -6763,8 +6798,10 @@ function registerInstituteRoutes(app2, deps) {
               if (matchedMember && matchedMember.userId !== targetUser.id) {
                 matchedMember.userId = targetUser.id;
                 instituteStore.setMembers(members);
+                membersMutated = true;
               }
               serverDb2.setUsers(users);
+              usersMutated = true;
             }
           } catch (e) {
           }
@@ -6773,6 +6810,7 @@ function registerInstituteRoutes(app2, deps) {
       if (!isValidPassword) {
         return res.status(401).json({ success: false, error: "Invalid credentials." });
       }
+      await serverDb2.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
       const activeSession = serverDb2.getActiveSession(targetUser.id, incomingToken);
       if (activeSession) {
@@ -6788,6 +6826,14 @@ function registerInstituteRoutes(app2, deps) {
         }
       }
       const sessionPair = serverDb2.issueSessionPair(targetUser.id, { tokenPrefix: "inst-sess-" });
+      if (usersMutated) {
+        await serverDb2.flushCriticalSync();
+      } else {
+        await serverDb2.syncSessionsToSupabase(true);
+      }
+      if (membersMutated) {
+        await instituteStore.flushCriticalSync();
+      }
       const safeUser = sanitizeUserForClient(targetUser);
       const enrichedUser = {
         ...safeUser,
@@ -6846,8 +6892,11 @@ function registerInstituteRoutes(app2, deps) {
       }
     }
     instituteStore.setMembers(members);
+    await serverDb2.refreshSessionsFromSupabase();
     serverDb2.revokeUserSessions(auth.userId);
     const freshSession = serverDb2.issueSessionPair(auth.userId, { tokenPrefix: "inst-sess-" });
+    await serverDb2.flushCriticalSync();
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       token: freshSession.token,
@@ -11264,10 +11313,12 @@ ${combinedContent}
     if (!inst) {
       return res.status(404).json({ success: false, error: "Institute not found." });
     }
+    await serverDb2.refreshSessionsFromSupabase();
     const impPair = serverDb2.issueSessionPair(inst.ownerUserId, {
       isImpersonation: true,
       tokenPrefix: "token-imp-"
     });
+    await serverDb2.syncSessionsToSupabase(true);
     return res.json({
       success: true,
       token: impPair.token,
@@ -30483,6 +30534,7 @@ function registerAuthRoutes(app2, deps) {
         return res.status(401).json({ error: "Invalid email or password." });
       }
       if (isDirValid) {
+        await serverDb.refreshSessionsFromSupabase();
         const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
         const activeSession = serverDb.getActiveSession(directorUser.id, incomingToken);
         if (activeSession) {
@@ -30620,6 +30672,7 @@ function registerAuthRoutes(app2, deps) {
           localUsers[existingLocalIdx] = { ...localUsers[existingLocalIdx], ...userObj };
           serverDb.setUsers(localUsers);
         }
+        await serverDb.refreshSessionsFromSupabase();
         const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
         const activeSession = serverDb.getActiveSession(userObj.id, incomingToken);
         if (activeSession) {
@@ -30692,6 +30745,7 @@ function registerAuthRoutes(app2, deps) {
         user.passwordHash = hashPassword(password);
         serverDb.setUsers(users);
       }
+      await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
       const activeSession = serverDb.getActiveSession(user.id, incomingToken);
       if (activeSession) {
@@ -31401,7 +31455,11 @@ function registerAuthRoutes(app2, deps) {
       if (!refreshToken) {
         return res.status(401).json({ error: "Missing refresh token. Please log in again." });
       }
-      const rotated = serverDb.refreshSessionToken(refreshToken);
+      let rotated = serverDb.refreshSessionToken(refreshToken);
+      if (!rotated && USE_SUPABASE3) {
+        await serverDb.refreshSessionsFromSupabase();
+        rotated = serverDb.refreshSessionToken(refreshToken);
+      }
       if (!rotated) {
         return res.status(401).json({ error: "Session expired or invalidated. Please log in again." });
       }
@@ -31414,6 +31472,7 @@ function registerAuthRoutes(app2, deps) {
           if (dbUser) {
             if (dbUser.is_suspended || dbUser.is_disabled) {
               serverDb.revokeUserSessions(rotated.userId);
+              await serverDb.syncSessionsToSupabase(true);
               return res.status(403).json({ error: "This account has been suspended." });
             }
             if (!user) {
@@ -31433,8 +31492,10 @@ function registerAuthRoutes(app2, deps) {
       }
       if (!user || user.isSuspended) {
         serverDb.revokeUserSessions(rotated.userId);
+        await serverDb.syncSessionsToSupabase(true);
         return res.status(401).json({ error: "Account unavailable or suspended. Please log in again." });
       }
+      await serverDb.syncSessionsToSupabase(true);
       const enriched = await enrichUser2(user);
       return res.json({
         success: true,

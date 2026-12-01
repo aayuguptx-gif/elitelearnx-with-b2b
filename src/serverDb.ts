@@ -342,7 +342,8 @@ class ServerStore {
   }
 
   private sessionsSyncTimer: ReturnType<typeof setTimeout> | null = null;
-  private sessionsSyncInFlight = false;
+  private sessionsSyncPromise: Promise<void> | null = null;
+  private sessionsSyncPending = false;
   private sessionsRefreshInFlight: Promise<void> | null = null;
 
   public async refreshSessionsFromSupabase(): Promise<void> {
@@ -402,17 +403,36 @@ class ServerStore {
       }
       return;
     }
-    if (this.sessionsSyncInFlight) return;
+    if (this.sessionsSyncTimer) {
+      clearTimeout(this.sessionsSyncTimer);
+      this.sessionsSyncTimer = null;
+    }
     const client = this.getSupabaseClient();
     if (!client) return;
-    this.sessionsSyncInFlight = true;
-    try {
-      await this.upsertConfigSlice(client, 'server_sessions', this.buildCleanedSessions(), false);
-    } catch (err: any) {
-      console.warn('[ServerStore Sync] Sessions sync warning:', err?.message || err);
-    } finally {
-      this.sessionsSyncInFlight = false;
+    if (this.sessionsSyncPromise) {
+      this.sessionsSyncPending = true;
+      await this.sessionsSyncPromise;
+      if (!this.sessionsSyncPromise && !this.sessionsSyncPending) {
+        return;
+      }
     }
+    if (this.sessionsSyncPromise) {
+      await this.sessionsSyncPromise;
+      return;
+    }
+    this.sessionsSyncPromise = (async () => {
+      try {
+        do {
+          this.sessionsSyncPending = false;
+          await this.upsertConfigSlice(client, 'server_sessions', this.buildCleanedSessions(), false);
+        } while (this.sessionsSyncPending);
+      } catch (err: any) {
+        console.warn('[ServerStore Sync] Sessions sync warning:', err?.message || err);
+      } finally {
+        this.sessionsSyncPromise = null;
+      }
+    })();
+    await this.sessionsSyncPromise;
   }
 
   public async flushSupabaseSync(force = false): Promise<void> {
@@ -1794,7 +1814,7 @@ class ServerStore {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         await this.flushSupabaseSync(false);
-        await this.syncSessionsToSupabase();
+        await this.syncSessionsToSupabase(true);
         return true;
       } catch (err: any) {
         if (attempt >= maxRetries) {

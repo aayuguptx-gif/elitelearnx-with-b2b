@@ -795,6 +795,7 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     if (isDirValid) {
+      await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(directorUser.id, incomingToken);
       if (activeSession) {
@@ -964,6 +965,7 @@ app.post("/api/auth/login", async (req, res) => {
         serverDb.setUsers(localUsers);
       }
 
+      await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(userObj.id, incomingToken);
       if (activeSession) {
@@ -1049,6 +1051,7 @@ app.post("/api/auth/login", async (req, res) => {
       serverDb.setUsers(users);
     }
 
+    await serverDb.refreshSessionsFromSupabase();
     const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
     const activeSession = serverDb.getActiveSession(user.id, incomingToken);
     if (activeSession) {
@@ -1890,7 +1893,11 @@ app.post("/api/auth/refresh", async (req, res) => {
       return res.status(401).json({ error: "Missing refresh token. Please log in again." });
     }
 
-    const rotated = serverDb.refreshSessionToken(refreshToken);
+    let rotated = serverDb.refreshSessionToken(refreshToken);
+    if (!rotated && USE_SUPABASE) {
+      await serverDb.refreshSessionsFromSupabase();
+      rotated = serverDb.refreshSessionToken(refreshToken);
+    }
     if (!rotated) {
       return res.status(401).json({ error: "Session expired or invalidated. Please log in again." });
     }
@@ -1904,6 +1911,7 @@ app.post("/api/auth/refresh", async (req, res) => {
         if (dbUser) {
           if (dbUser.is_suspended || dbUser.is_disabled) {
             serverDb.revokeUserSessions(rotated.userId);
+            await serverDb.syncSessionsToSupabase(true);
             return res.status(403).json({ error: "This account has been suspended." });
           }
           if (!user) {
@@ -1923,9 +1931,11 @@ app.post("/api/auth/refresh", async (req, res) => {
 
     if (!user || user.isSuspended) {
       serverDb.revokeUserSessions(rotated.userId);
+      await serverDb.syncSessionsToSupabase(true);
       return res.status(401).json({ error: "Account unavailable or suspended. Please log in again." });
     }
 
+    await serverDb.syncSessionsToSupabase(true);
     const enriched = await enrichUser(user);
     return res.json({
       success: true,

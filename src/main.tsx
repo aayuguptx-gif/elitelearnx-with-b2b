@@ -67,7 +67,9 @@ const AUTH_NO_REFRESH_PATHS = [
   '/api/auth/forgot-password',
   '/api/auth/reset-password',
   '/api/institute/login',
-  '/api/institute/register'
+  '/api/institute/register',
+  '/api/institute/auth/member-login',
+  '/api/institute/auth/'
 ];
 
 let activeRefreshPromise: Promise<string | null> | null = null;

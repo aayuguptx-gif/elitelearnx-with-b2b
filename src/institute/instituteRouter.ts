@@ -1050,10 +1050,13 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
           };
           users.push(newUser);
           serverDb.setUsers(users);
+          await serverDb.flushCriticalSync();
           ownerUserId = newUserId;
         }
 
+        await serverDb.refreshSessionsFromSupabase();
         const sessionPair = serverDb.issueSessionPair(ownerUserId, { tokenPrefix: 'inst-sess-' });
+        await serverDb.syncSessionsToSupabase(true);
         issuedToken = sessionPair.token;
         issuedRefreshToken = sessionPair.refreshToken;
         issuedExpiresAt = sessionPair.expiresAt;
@@ -1357,6 +1360,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       }
 
       const users = serverDb.getUsers();
+      let usersMutated = false;
+      let membersMutated = false;
       let targetUser = matchedMember
         ? users.find((u: any) => u.id === matchedMember.userId || (u.email && u.email.toLowerCase() === (matchedMember.email || '').toLowerCase()))
         : users.find((u: any) => u.email && u.email.toLowerCase() === identifier.toLowerCase());
@@ -1369,7 +1374,11 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       if (!targetUser) {
         if (matchedMember) {
           const newUid = matchedMember.userId || genId('usr');
-          matchedMember.userId = newUid;
+          if (matchedMember.userId !== newUid) {
+            matchedMember.userId = newUid;
+            instituteStore.setMembers(members);
+            membersMutated = true;
+          }
           targetUser = {
             id: newUid,
             name: matchedMember.name || 'Institute Member',
@@ -1383,6 +1392,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
           };
           users.push(targetUser);
           serverDb.setUsers(users);
+          usersMutated = true;
         } else if (inst) {
           const ownerUid = inst.ownerUserId || genId('usr');
           inst.ownerUserId = ownerUid;
@@ -1399,6 +1409,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
           };
           users.push(targetUser);
           serverDb.setUsers(users);
+          usersMutated = true;
         } else if (identifierLower === 'ayusheditz63@gmail.com' || isAdmin(identifierLower)) {
           targetUser = {
             id: 'admin-id',
@@ -1413,6 +1424,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
           };
           users.push(targetUser);
           serverDb.setUsers(users);
+          usersMutated = true;
         }
       }
 
@@ -1431,6 +1443,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
           if (verification.needsUpgrade) {
             targetUser.passwordHash = hashPassword(rawPassword);
             serverDb.setUsers(users);
+            usersMutated = true;
           }
         }
       }
@@ -1448,8 +1461,10 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
         if (isValidPassword) {
           targetUser.passwordHash = hashPassword(rawPassword);
           serverDb.setUsers(users);
+          usersMutated = true;
           matchedMember.mustResetPassword = true;
           instituteStore.setMembers(members);
+          membersMutated = true;
         }
       }
 
@@ -1468,8 +1483,10 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
               if (matchedMember && matchedMember.userId !== targetUser.id) {
                 matchedMember.userId = targetUser.id;
                 instituteStore.setMembers(members);
+                membersMutated = true;
               }
               serverDb.setUsers(users);
+              usersMutated = true;
             }
           } catch (e) {}
         }
@@ -1479,6 +1496,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
         return res.status(401).json({ success: false, error: 'Invalid credentials.' });
       }
 
+      await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(targetUser.id, incomingToken);
       if (activeSession) {
@@ -1495,6 +1513,14 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       }
 
       const sessionPair = serverDb.issueSessionPair(targetUser.id, { tokenPrefix: 'inst-sess-' });
+      if (usersMutated) {
+        await serverDb.flushCriticalSync();
+      } else {
+        await serverDb.syncSessionsToSupabase(true);
+      }
+      if (membersMutated) {
+        await instituteStore.flushCriticalSync();
+      }
 
       const safeUser = sanitizeUserForClient(targetUser);
       const enrichedUser = {
@@ -1559,9 +1585,12 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       }
     }
     instituteStore.setMembers(members);
+    await serverDb.refreshSessionsFromSupabase();
     // Revoke old default-password sessions and issue a fresh session pair
     serverDb.revokeUserSessions(auth.userId);
     const freshSession = serverDb.issueSessionPair(auth.userId, { tokenPrefix: 'inst-sess-' });
+    await serverDb.flushCriticalSync();
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -7223,10 +7252,12 @@ ${combinedContent}
       return res.status(404).json({ success: false, error: 'Institute not found.' });
     }
 
+    await serverDb.refreshSessionsFromSupabase();
     const impPair = serverDb.issueSessionPair(inst.ownerUserId, {
       isImpersonation: true,
       tokenPrefix: 'token-imp-'
     });
+    await serverDb.syncSessionsToSupabase(true);
 
     return res.json({
       success: true,
