@@ -1,6 +1,9 @@
 import "./src/lib/env-init";
 import dotenv from "dotenv";
 dotenv.config({ override: process.env.SKIP_DOTENV_OVERRIDE !== "true" });
+if (process.env.VERCEL && !process.env.DISABLE_LOCAL_DISK_DB) {
+  process.env.DISABLE_LOCAL_DISK_DB = "true";
+}
 
 // Process-level crash prevention and EPIPE exception handling
 process.on("uncaughtException", (error) => {
