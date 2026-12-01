@@ -703,6 +703,11 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     if (isValidMemberPassword) {
+      if (matchedInstMember.userId !== instUser.id) {
+        matchedInstMember.userId = instUser.id;
+        instituteStore.setMembers(instituteStore.getMembers());
+      }
+
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(instUser.id, incomingToken);
       if (activeSession) {
@@ -718,6 +723,7 @@ app.post("/api/auth/login", async (req, res) => {
       }
 
       const sessionPair = serverDb.issueSessionPair(instUser.id, { tokenPrefix: 'inst-sess-' });
+      await serverDb.flushCriticalSync();
       const enriched = await enrichUser(instUser);
       return res.json({
         token: sessionPair.token,

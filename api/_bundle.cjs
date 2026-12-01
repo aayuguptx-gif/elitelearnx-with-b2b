@@ -6069,10 +6069,13 @@ function registerInstituteRoutes(app2, deps) {
       res.status(404).json({ success: false, error: "Institute not found." });
       return null;
     }
+    const userEmailClean = (auth.userObj?.email || "").toLowerCase().trim();
     const members = instituteStore.getMembers();
     const member = members.find(
       (m) => m.instituteId === instituteId && m.userId === auth.userId && m.status !== "deleted"
-    ) || null;
+    ) || (userEmailClean ? members.find(
+      (m) => m.instituteId === instituteId && m.email && m.email.toLowerCase().trim() === userEmailClean && m.status !== "deleted"
+    ) : void 0) || null;
     if (member && member.status === "suspended") {
       res.status(403).json({
         success: false,
@@ -6080,10 +6083,13 @@ function registerInstituteRoutes(app2, deps) {
       });
       return null;
     }
+    const isOwnerByEmail = Boolean(
+      userEmailClean && institute.contactEmail && institute.contactEmail.toLowerCase().trim() === userEmailClean
+    );
     let effectiveRole = null;
     if (auth.isPlatformAdmin) {
       effectiveRole = "platform_admin";
-    } else if (institute.ownerUserId === auth.userId || member?.role === "institute_admin") {
+    } else if (institute.ownerUserId === auth.userId || isOwnerByEmail || member?.role === "institute_admin") {
       effectiveRole = "institute_admin";
     } else if (member?.role === "teacher") {
       effectiveRole = "teacher";
@@ -30358,6 +30364,10 @@ function registerAuthRoutes(app2, deps) {
         return res.status(401).json({ error: "Invalid Login ID or password." });
       }
       if (isValidMemberPassword) {
+        if (matchedInstMember.userId !== instUser.id) {
+          matchedInstMember.userId = instUser.id;
+          instituteStore.setMembers(instituteStore.getMembers());
+        }
         const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
         const activeSession = serverDb.getActiveSession(instUser.id, incomingToken);
         if (activeSession) {
@@ -30372,6 +30382,7 @@ function registerAuthRoutes(app2, deps) {
           }
         }
         const sessionPair = serverDb.issueSessionPair(instUser.id, { tokenPrefix: "inst-sess-" });
+        await serverDb.flushCriticalSync();
         const enriched = await enrichUser2(instUser);
         return res.json({
           token: sessionPair.token,
@@ -34868,15 +34879,22 @@ if (process.env.VERCEL && !process.env.DISABLE_LOCAL_DISK_DB) {
 }
 process.env.SKIP_SERVER_AUTO_START = "true";
 var readyPromise = null;
-async function ensureHydrated() {
-  if (!readyPromise) {
-    readyPromise = hydratePrimaryStoresBeforeListen().catch((err) => {
+var lastHydratedAt = 0;
+async function ensureHydrated(reqUrl) {
+  const now = Date.now();
+  const isAuthPath = typeof reqUrl === "string" && reqUrl.startsWith("/api/auth/");
+  const staleMs = isAuthPath ? 3e3 : 15e3;
+  if (!readyPromise || now - lastHydratedAt > staleMs) {
+    const p = hydratePrimaryStoresBeforeListen().then(() => {
+      lastHydratedAt = Date.now();
+    }).catch((err) => {
       console.error("[Vercel API] Hydration warning:", err?.message || err);
     });
+    readyPromise = p;
   }
   await readyPromise;
 }
 async function handler(req, res) {
-  await ensureHydrated();
+  await ensureHydrated(req.url);
   return app(req, res);
 }

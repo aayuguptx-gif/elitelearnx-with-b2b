@@ -648,11 +648,22 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       return null;
     }
 
+    const userEmailClean = (auth.userObj?.email || '').toLowerCase().trim();
     const members = instituteStore.getMembers();
     const member =
       members.find(
         m => m.instituteId === instituteId && m.userId === auth.userId && m.status !== 'deleted'
-      ) || null;
+      ) ||
+      (userEmailClean
+        ? members.find(
+            m =>
+              m.instituteId === instituteId &&
+              m.email &&
+              m.email.toLowerCase().trim() === userEmailClean &&
+              m.status !== 'deleted'
+          )
+        : undefined) ||
+      null;
 
     if (member && member.status === 'suspended') {
       res.status(403).json({
@@ -662,10 +673,16 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       return null;
     }
 
+    const isOwnerByEmail = Boolean(
+      userEmailClean &&
+      institute.contactEmail &&
+      institute.contactEmail.toLowerCase().trim() === userEmailClean
+    );
+
     let effectiveRole: 'platform_admin' | 'institute_admin' | 'teacher' | 'institute_student' | null = null;
     if (auth.isPlatformAdmin) {
       effectiveRole = 'platform_admin';
-    } else if (institute.ownerUserId === auth.userId || member?.role === 'institute_admin') {
+    } else if (institute.ownerUserId === auth.userId || isOwnerByEmail || member?.role === 'institute_admin') {
       effectiveRole = 'institute_admin';
     } else if (member?.role === 'teacher') {
       effectiveRole = 'teacher';
