@@ -989,6 +989,10 @@ var ServerStore = class {
       clearTimeout(this.sessionsSyncTimer);
       this.sessionsSyncTimer = null;
     }
+    if (USE_SUPABASE && !this.hydratedFromSupabase) {
+      console.warn("[ServerStore Sync] Blocked syncSessionsToSupabase before Supabase hydration completed.");
+      return;
+    }
     const client = this.getSupabaseClient();
     if (!client) return;
     if (this.sessionsSyncPromise) {
@@ -1020,6 +1024,14 @@ var ServerStore = class {
     if (this.syncDebounceTimer) {
       clearTimeout(this.syncDebounceTimer);
       this.syncDebounceTimer = null;
+    }
+    if (USE_SUPABASE && !this.hydratedFromSupabase && !force) {
+      console.warn("[ServerStore Sync] Blocked flushSupabaseSync before Supabase hydration completed.");
+      return;
+    }
+    if (USE_SUPABASE && !this.hydratedFromSupabase && (process.env.VERCEL === "1" || process.env.DISABLE_LOCAL_DISK_DB === "true")) {
+      console.warn("[ServerStore Sync] Blocked forced flushSupabaseSync on unhydrated serverless instance.");
+      return;
     }
     const client = this.getSupabaseClient();
     if (!client) return;
@@ -1066,10 +1078,11 @@ var ServerStore = class {
       learningPathCourses: this.data.learningPathCourses || []
     };
     try {
-      if (!(process.env.VERCEL === "1" && (!Array.isArray(coreSlice.users) || coreSlice.users.length === 0))) {
+      const isDefaultSingleSeedOnVercel = process.env.VERCEL === "1" && Array.isArray(coreSlice.users) && coreSlice.users.length <= 1 && (coreSlice.users.length === 0 || coreSlice.users[0]?.id === "admin-id") && (!Array.isArray(coreSlice.geminiKeys) || coreSlice.geminiKeys.length === 0);
+      if (!isDefaultSingleSeedOnVercel) {
         await this.upsertConfigSlice(client, "server_core_state", coreSlice, force);
       } else {
-        console.warn("[ServerStore Sync] Skipping server_core_state upsert on Vercel because local users array is empty.");
+        console.warn("[ServerStore Sync] Skipping server_core_state upsert on Vercel because local state looks like default seed.");
       }
       await this.upsertConfigSlice(client, "server_sessions", this.buildCleanedSessions(), force);
       await this.upsertConfigSlice(client, "server_study_meta", studySlice, force);
@@ -34986,21 +34999,33 @@ process.env.SKIP_SERVER_AUTO_START = "true";
 var activeHydration = null;
 var lastHydratedAt = 0;
 async function ensureHydrated() {
+  const runHydrationAttempt = async () => {
+    await Promise.allSettled([
+      serverDb.hydrateFromSupabaseOnStartup(),
+      instituteStore.hydrateFromSupabaseOnStartup()
+    ]);
+  };
   const now = Date.now();
   const needsInitial = !serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase;
   const isStale = now - lastHydratedAt > 3e4;
   if (needsInitial || isStale) {
     if (!activeHydration) {
-      activeHydration = Promise.allSettled([
-        serverDb.hydrateFromSupabaseOnStartup(),
-        instituteStore.hydrateFromSupabaseOnStartup()
-      ]).then(() => {
-        lastHydratedAt = Date.now();
-      }).catch((err) => {
-        console.error("[Vercel API] Hydration warning:", err?.message || err);
-      }).finally(() => {
-        activeHydration = null;
-      });
+      activeHydration = (async () => {
+        try {
+          await runHydrationAttempt();
+          if (!serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase) {
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            await runHydrationAttempt();
+          }
+          if (serverDb.hydratedFromSupabase && instituteStore.hydratedFromSupabase) {
+            lastHydratedAt = Date.now();
+          }
+        } catch (err) {
+          console.error("[Vercel API] Hydration warning:", err?.message || err);
+        } finally {
+          activeHydration = null;
+        }
+      })();
     }
     await activeHydration;
   }

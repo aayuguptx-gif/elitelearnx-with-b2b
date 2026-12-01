@@ -12,25 +12,35 @@ let activeHydration: Promise<any> | null = null;
 let lastHydratedAt = 0;
 
 async function ensureHydrated() {
+  const runHydrationAttempt = async () => {
+    await Promise.allSettled([
+      serverDb.hydrateFromSupabaseOnStartup(),
+      instituteStore.hydrateFromSupabaseOnStartup()
+    ]);
+  };
+
   const now = Date.now();
   const needsInitial = !serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase;
   const isStale = now - lastHydratedAt > 30_000;
 
   if (needsInitial || isStale) {
     if (!activeHydration) {
-      activeHydration = Promise.allSettled([
-        serverDb.hydrateFromSupabaseOnStartup(),
-        instituteStore.hydrateFromSupabaseOnStartup()
-      ])
-        .then(() => {
-          lastHydratedAt = Date.now();
-        })
-        .catch((err: any) => {
+      activeHydration = (async () => {
+        try {
+          await runHydrationAttempt();
+          if (!serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase) {
+            await new Promise(resolve => setTimeout(resolve, 300));
+            await runHydrationAttempt();
+          }
+          if (serverDb.hydratedFromSupabase && instituteStore.hydratedFromSupabase) {
+            lastHydratedAt = Date.now();
+          }
+        } catch (err: any) {
           console.error('[Vercel API] Hydration warning:', err?.message || err);
-        })
-        .finally(() => {
+        } finally {
           activeHydration = null;
-        });
+        }
+      })();
     }
     await activeHydration;
   }
