@@ -343,6 +343,52 @@ class ServerStore {
 
   private sessionsSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private sessionsSyncInFlight = false;
+  private sessionsRefreshInFlight: Promise<void> | null = null;
+
+  public async refreshSessionsFromSupabase(): Promise<void> {
+    if (!USE_SUPABASE) return;
+    if (this.sessionsRefreshInFlight) {
+      await this.sessionsRefreshInFlight;
+      return;
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return;
+
+    this.sessionsRefreshInFlight = (async () => {
+      try {
+        const { data: row, error } = await client
+          .from('system_configs')
+          .select('value')
+          .eq('key', 'server_sessions')
+          .maybeSingle();
+
+        if (error || !row?.value) return;
+        const sessionsMap = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+        if (!sessionsMap || typeof sessionsMap !== 'object') return;
+
+        const isV2 = sessionsMap.__v === 2;
+        this.data.sessions = isV2
+          ? (sessionsMap.tokens && typeof sessionsMap.tokens === 'object' ? sessionsMap.tokens : {})
+          : sessionsMap;
+        this.data.sessionMeta = isV2 && sessionsMap.meta && typeof sessionsMap.meta === 'object'
+          ? sessionsMap.meta
+          : (this.data.sessionMeta || {});
+        this.data.refreshTokens = isV2 && sessionsMap.refreshTokens && typeof sessionsMap.refreshTokens === 'object'
+          ? sessionsMap.refreshTokens
+          : (this.data.refreshTokens || {});
+        this.data.userSessionInvalidatedAt = isV2 && sessionsMap.revokedBefore && typeof sessionsMap.revokedBefore === 'object'
+          ? sessionsMap.revokedBefore
+          : (this.data.userSessionInvalidatedAt || {});
+        this.pruneExpiredSessionsInPlace();
+      } catch (err: any) {
+        console.warn('[ServerStore Refresh] Sessions refresh warning:', err?.message || err);
+      } finally {
+        this.sessionsRefreshInFlight = null;
+      }
+    })();
+
+    await this.sessionsRefreshInFlight;
+  }
 
   public async syncSessionsToSupabase(immediate = false): Promise<void> {
     if (!immediate) {

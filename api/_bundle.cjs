@@ -840,6 +840,7 @@ var ServerStore = class {
     this.hydratedFromSupabase = false;
     this.sessionsSyncTimer = null;
     this.sessionsSyncInFlight = false;
+    this.sessionsRefreshInFlight = null;
     // Database Transaction Management with Snapshot rollback
     this.snapshot = null;
     this.pendingPaymentTxns = /* @__PURE__ */ new Map();
@@ -942,6 +943,34 @@ var ServerStore = class {
     }
     this.lastSyncedHashes[key] = hash;
     return true;
+  }
+  async refreshSessionsFromSupabase() {
+    if (!USE_SUPABASE) return;
+    if (this.sessionsRefreshInFlight) {
+      await this.sessionsRefreshInFlight;
+      return;
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    this.sessionsRefreshInFlight = (async () => {
+      try {
+        const { data: row, error } = await client.from("system_configs").select("value").eq("key", "server_sessions").maybeSingle();
+        if (error || !row?.value) return;
+        const sessionsMap = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+        if (!sessionsMap || typeof sessionsMap !== "object") return;
+        const isV2 = sessionsMap.__v === 2;
+        this.data.sessions = isV2 ? sessionsMap.tokens && typeof sessionsMap.tokens === "object" ? sessionsMap.tokens : {} : sessionsMap;
+        this.data.sessionMeta = isV2 && sessionsMap.meta && typeof sessionsMap.meta === "object" ? sessionsMap.meta : this.data.sessionMeta || {};
+        this.data.refreshTokens = isV2 && sessionsMap.refreshTokens && typeof sessionsMap.refreshTokens === "object" ? sessionsMap.refreshTokens : this.data.refreshTokens || {};
+        this.data.userSessionInvalidatedAt = isV2 && sessionsMap.revokedBefore && typeof sessionsMap.revokedBefore === "object" ? sessionsMap.revokedBefore : this.data.userSessionInvalidatedAt || {};
+        this.pruneExpiredSessionsInPlace();
+      } catch (err) {
+        console.warn("[ServerStore Refresh] Sessions refresh warning:", err?.message || err);
+      } finally {
+        this.sessionsRefreshInFlight = null;
+      }
+    })();
+    await this.sessionsRefreshInFlight;
   }
   async syncSessionsToSupabase(immediate = false) {
     if (!immediate) {
@@ -29764,6 +29793,10 @@ function createAuthService(deps) {
       return null;
     }
     let userId = serverDb.validateAccessToken(cleanToken) || null;
+    if (!userId && USE_SUPABASE3 && !cleanToken.includes(".")) {
+      await serverDb.refreshSessionsFromSupabase();
+      userId = serverDb.validateAccessToken(cleanToken) || null;
+    }
     if (!userId && USE_SUPABASE3 && cleanToken.split(".").length === 3) {
       const claims = parseJwtClaimsUnsafe2(cleanToken);
       if (claims?.expMs && claims.expMs <= Date.now()) {
@@ -30464,6 +30497,7 @@ function registerAuthRoutes(app2, deps) {
           }
         }
         const sessionPair = serverDb.issueSessionPair(directorUser.id, { tokenPrefix: "inst-sess-" });
+        await serverDb.syncSessionsToSupabase(true);
         const adminMember = instituteStore.getMembers().find(
           (m) => m.instituteId === instByDirector.id && (m.role === "institute_admin" || m.email && m.email.toLowerCase() === identifierLower)
         ) || {
@@ -30600,6 +30634,7 @@ function registerAuthRoutes(app2, deps) {
           }
         }
         const sessionPair = serverDb.issueSessionPair(userObj.id);
+        await serverDb.syncSessionsToSupabase(true);
         const enriched = await enrichUser2(userObj);
         const cleanEmail = (userObj.email || "").toLowerCase().trim();
         const matchedInstMember2 = instituteStore.getMembers().find(
@@ -30671,6 +30706,7 @@ function registerAuthRoutes(app2, deps) {
         }
       }
       const sessionPair = serverDb.issueSessionPair(user.id);
+      await serverDb.syncSessionsToSupabase(true);
       const enriched = await enrichUser2(user);
       const cleanEmail = (user.email || "").toLowerCase().trim();
       const matchedInstMember2 = instituteStore.getMembers().find(

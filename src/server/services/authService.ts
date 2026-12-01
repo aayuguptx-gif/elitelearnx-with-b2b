@@ -66,6 +66,11 @@ async function resolveUserIdFromToken(token: string | undefined): Promise<string
 
   let userId: string | null = serverDb.validateAccessToken(cleanToken) || null;
 
+  if (!userId && USE_SUPABASE && !cleanToken.includes(".")) {
+    await serverDb.refreshSessionsFromSupabase();
+    userId = serverDb.validateAccessToken(cleanToken) || null;
+  }
+
   // Verify legitimate Supabase Auth JWTs when no cached valid session matches
   if (!userId && USE_SUPABASE && cleanToken.split(".").length === 3) {
     const claims = parseJwtClaimsUnsafe(cleanToken);

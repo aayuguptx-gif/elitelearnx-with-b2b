@@ -810,6 +810,7 @@ app.post("/api/auth/login", async (req, res) => {
       }
 
       const sessionPair = serverDb.issueSessionPair(directorUser.id, { tokenPrefix: 'inst-sess-' });
+      await serverDb.syncSessionsToSupabase(true);
 
       const adminMember = instituteStore.getMembers().find(
         m => m.instituteId === instByDirector.id && (m.role === 'institute_admin' || (m.email && m.email.toLowerCase() === identifierLower))
@@ -978,6 +979,7 @@ app.post("/api/auth/login", async (req, res) => {
       }
 
       const sessionPair = serverDb.issueSessionPair(userObj.id);
+      await serverDb.syncSessionsToSupabase(true);
 
       const enriched = await enrichUser(userObj);
       const cleanEmail = (userObj.email || "").toLowerCase().trim();
@@ -1062,6 +1064,7 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     const sessionPair = serverDb.issueSessionPair(user.id);
+    await serverDb.syncSessionsToSupabase(true);
 
     const enriched = await enrichUser(user);
     const cleanEmail = (user.email || "").toLowerCase().trim();
