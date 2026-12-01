@@ -2902,7 +2902,7 @@ function toUuid(str) {
 }
 
 // src/institute/instituteRouter.ts
-var import_crypto5 = __toESM(require("crypto"), 1);
+var import_crypto6 = __toESM(require("crypto"), 1);
 
 // src/utils/password.ts
 var import_crypto3 = __toESM(require("crypto"), 1);
@@ -4015,16 +4015,48 @@ var InstituteDataStore = class {
         console.warn("[InstituteStore Sync] Error syncing wallet transactions:", e?.message || e);
       }
     }
-    if (this.data.systemSettings) {
-      try {
-        await client.from("system_configs").upsert({
+    try {
+      const configBatch = [];
+      const nowSyncIso = (/* @__PURE__ */ new Date()).toISOString();
+      if (this.data.systemSettings) {
+        configBatch.push({
           key: "institute_system_settings",
           value: JSON.stringify(this.data.systemSettings),
-          updated_at: (/* @__PURE__ */ new Date()).toISOString()
-        }, { onConflict: "key" });
-      } catch (e) {
-        console.warn("[InstituteStore Sync] Error syncing system_configs:", e?.message || e);
+          updated_at: nowSyncIso
+        });
       }
+      const faceProfiles = {};
+      for (const m of this.data.members || []) {
+        if (m.status !== "deleted" && m.registeredFacePhoto) {
+          faceProfiles[m.id] = {
+            userId: m.userId,
+            registeredFacePhoto: m.registeredFacePhoto,
+            faceEnrolled: true,
+            faceEnrolledAt: m.faceEnrolledAt
+          };
+        }
+      }
+      configBatch.push({
+        key: "institute_face_profiles",
+        value: JSON.stringify(faceProfiles),
+        updated_at: nowSyncIso
+      });
+      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1e3;
+      const recentSessions = (this.data.attendanceSessions || []).filter((s) => s.status === "active" || new Date(s.createdAt).getTime() >= sevenDaysAgoMs).slice(0, 500);
+      const recentRecords = (this.data.attendanceRecords || []).slice(0, 3e3);
+      configBatch.push({
+        key: "institute_attendance_state",
+        value: JSON.stringify({
+          attendanceSessions: recentSessions,
+          attendanceRecords: recentRecords
+        }),
+        updated_at: nowSyncIso
+      });
+      if (configBatch.length > 0) {
+        await client.from("system_configs").upsert(configBatch, { onConflict: "key" });
+      }
+    } catch (e) {
+      console.warn("[InstituteStore Sync] Error syncing system_configs:", e?.message || e);
     }
   }
   ensureDir() {
@@ -4871,6 +4903,50 @@ var InstituteDataStore = class {
       }
     }
   }
+  applyHydratedSystemConfigs(configRows, validInstituteIds) {
+    if (!Array.isArray(configRows) || configRows.length === 0) return;
+    const parseConfigVal = (val) => {
+      if (!val) return null;
+      return typeof val === "string" ? JSON.parse(val) : val;
+    };
+    for (const row of configRows) {
+      if (!row?.key || !row?.value) continue;
+      try {
+        const parsed = parseConfigVal(row.value);
+        if (!parsed || typeof parsed !== "object") continue;
+        if (row.key === "institute_system_settings") {
+          this.data.systemSettings = {
+            defaultMinStudentsToActivateBatch: 20,
+            defaultPricePerStudentPerMonthInr: 200,
+            ...parsed
+          };
+        } else if (row.key === "institute_face_profiles") {
+          const byMemberId = parsed;
+          const byUserId = /* @__PURE__ */ new Map();
+          for (const profile of Object.values(byMemberId)) {
+            if (profile?.userId && profile?.registeredFacePhoto) {
+              byUserId.set(profile.userId, profile);
+            }
+          }
+          for (const m of this.data.members || []) {
+            const profile = byMemberId[m.id] || byUserId.get(m.userId);
+            if (profile?.registeredFacePhoto) {
+              m.registeredFacePhoto = profile.registeredFacePhoto;
+              m.faceEnrolled = true;
+              m.faceEnrolledAt = profile.faceEnrolledAt || m.faceEnrolledAt;
+            }
+          }
+        } else if (row.key === "institute_attendance_state") {
+          const sessions2 = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
+          const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
+          this.data.attendanceSessions = validInstituteIds ? sessions2.filter((s) => validInstituteIds.has(s.instituteId)) : sessions2;
+          this.data.attendanceRecords = validInstituteIds ? records.filter((r) => validInstituteIds.has(r.instituteId)) : records;
+        }
+      } catch (e) {
+        console.warn(`[InstituteStore Hydrate] Error parsing system_configs[${row.key}]:`, e);
+      }
+    }
+  }
   /**
    * Ephemeral Disk Safety & Supabase Primary Source of Truth (Issue #1):
    * On startup, always treat Supabase as primary whenever cloud records exist;
@@ -4920,23 +4996,13 @@ var InstituteDataStore = class {
         client.from("institute_notices").select("*"),
         client.from("institute_timetable").select("*"),
         client.from("institute_wallet_transactions").select("*"),
-        client.from("system_configs").select("*").eq("key", "institute_system_settings").maybeSingle()
+        client.from("system_configs").select("*").in("key", [
+          "institute_system_settings",
+          "institute_face_profiles",
+          "institute_attendance_state"
+        ])
       ]);
-      if (sysConfigRes?.data?.value) {
-        try {
-          const val = sysConfigRes.data.value;
-          const parsed = typeof val === "string" ? JSON.parse(val) : val;
-          if (parsed && typeof parsed === "object") {
-            this.data.systemSettings = {
-              defaultMinStudentsToActivateBatch: 20,
-              defaultPricePerStudentPerMonthInr: 200,
-              ...parsed
-            };
-          }
-        } catch (e) {
-          console.warn("[InstituteStore Hydrate] Error parsing systemSettings from Supabase:", e);
-        }
-      }
+      this.applyHydratedSystemConfigs(sysConfigRes?.data);
       this.data.institutes = instRows.map((r) => this.mapSupabaseInstituteRow(r));
       if (Array.isArray(batchesRes.data)) {
         this.data.batches = batchesRes.data.map((b) => this.mapSupabaseBatchRow(b));
@@ -4987,8 +5053,10 @@ var InstituteDataStore = class {
           }).catch(() => {
           });
         }
+        this.applyHydratedSystemConfigs(sysConfigRes?.data);
         this.reconcileBatchesAfterHydrate();
       } else {
+        this.applyHydratedSystemConfigs(sysConfigRes?.data);
         this.reconcileBatchesAfterHydrate();
       }
       if (Array.isArray(foldersRes.data)) {
@@ -5193,23 +5261,12 @@ var InstituteDataStore = class {
       ] = await Promise.all([
         client.from("institute_batches").select("*"),
         client.from("institute_members").select("*"),
-        client.from("system_configs").select("*").eq("key", "institute_system_settings").maybeSingle()
+        client.from("system_configs").select("*").in("key", [
+          "institute_system_settings",
+          "institute_face_profiles",
+          "institute_attendance_state"
+        ])
       ]);
-      if (sysConfigRes?.data?.value) {
-        try {
-          const val = sysConfigRes.data.value;
-          const parsed = typeof val === "string" ? JSON.parse(val) : val;
-          if (parsed && typeof parsed === "object") {
-            this.data.systemSettings = {
-              defaultMinStudentsToActivateBatch: 20,
-              defaultPricePerStudentPerMonthInr: 200,
-              ...parsed
-            };
-          }
-        } catch (e) {
-          console.warn("[InstituteStore Refresh] Error parsing systemSettings:", e);
-        }
-      }
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
       const dbInstIds = new Set(dbInstitutes.map((r) => r.id));
       this.data.institutes = dbInstitutes.map((r) => this.mapSupabaseInstituteRow(r));
@@ -5265,6 +5322,7 @@ var InstituteDataStore = class {
       } else {
         this.data.batches = (this.data.batches || []).filter((b) => dbInstIds.has(b.instituteId));
       }
+      this.applyHydratedSystemConfigs(sysConfigRes?.data, dbInstIds);
       this.reconcileBatchesAfterHydrate();
       this.data.folders = (this.data.folders || []).filter((f) => dbInstIds.has(f.instituteId));
       this.data.assignments = (this.data.assignments || []).filter((a) => dbInstIds.has(a.instituteId));
@@ -5375,6 +5433,19 @@ var InstituteDataStore = class {
     member.registeredFacePhoto = facePhotoBase64;
     member.faceEnrolled = true;
     member.faceEnrolledAt = (/* @__PURE__ */ new Date()).toISOString();
+    member.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    this.save();
+    return member;
+  }
+  resetMemberFaceProfile(memberIdOrUserId) {
+    this.reloadIfChanged();
+    const member = (this.data.members || []).find(
+      (m) => (m.id === memberIdOrUserId || m.userId === memberIdOrUserId) && m.status !== "deleted"
+    );
+    if (!member) return null;
+    member.registeredFacePhoto = void 0;
+    member.faceEnrolled = false;
+    member.faceEnrolledAt = void 0;
     member.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     this.save();
     return member;
@@ -5559,181 +5630,984 @@ function scoreExamAttemptOnServer(exam, attempt, submittedAnswers, timeSpentByQu
 }
 
 // src/utils/faceBiometrics.ts
-function analyzeFaceImage(base64DataUrl) {
-  if (!base64DataUrl || typeof base64DataUrl !== "string") {
-    return {
-      hasFace: false,
-      isCoveredOrBlank: true,
-      isTooDark: true,
-      averageBrightness: 0,
-      contrastVariance: 0,
-      perceptualHash: [],
-      error: "Empty image data provided."
-    };
-  }
-  const cleanBase64 = base64DataUrl.replace(/^data:image\/\w+;base64,/, "").trim();
-  if (cleanBase64.length < 200) {
-    return {
-      hasFace: false,
-      isCoveredOrBlank: true,
-      isTooDark: true,
-      averageBrightness: 0,
-      contrastVariance: 0,
-      perceptualHash: [],
-      error: "Image data is too small to be a camera snapshot."
-    };
-  }
-  let buffer;
+var import_crypto5 = __toESM(require("crypto"), 1);
+
+// src/server/services/aiProviders.ts
+var import_genai = require("@google/genai");
+var aiTestSimulation = null;
+var aiClient = null;
+function getGeminiClient(customKey) {
+  const apiConfig = serverDb.getApi();
+  let dbKey = null;
   try {
-    buffer = Buffer.from(cleanBase64, "base64");
-  } catch {
-    return {
-      hasFace: false,
-      isCoveredOrBlank: true,
-      isTooDark: true,
-      averageBrightness: 0,
-      contrastVariance: 0,
-      perceptualHash: [],
-      error: "Invalid base64 encoding."
-    };
-  }
-  if (buffer.length < 500) {
-    return {
-      hasFace: false,
-      isCoveredOrBlank: true,
-      isTooDark: true,
-      averageBrightness: 0,
-      contrastVariance: 0,
-      perceptualHash: [],
-      error: "Corrupt or incomplete image payload."
-    };
-  }
-  const sampleCount = Math.min(2048, buffer.length);
-  const step = Math.max(1, Math.floor(buffer.length / sampleCount));
-  let sum = 0;
-  const samples = [];
-  for (let i = 0; i < sampleCount; i++) {
-    const val = buffer[i * step];
-    sum += val;
-    samples.push(val);
-  }
-  const avg = sum / sampleCount;
-  let varianceSum = 0;
-  for (const val of samples) {
-    varianceSum += Math.pow(val - avg, 2);
-  }
-  const variance = Math.sqrt(varianceSum / sampleCount);
-  const isTooDark = avg < 15;
-  const isCoveredOrBlank = avg < 18 || variance < 14;
-  if (isTooDark) {
-    return {
-      hasFace: false,
-      isCoveredOrBlank: true,
-      isTooDark: true,
-      averageBrightness: Math.round(avg),
-      contrastVariance: Math.round(variance),
-      perceptualHash: [],
-      error: "Camera lens is covered or pitch dark! Please show your face in good lighting."
-    };
-  }
-  if (isCoveredOrBlank) {
-    return {
-      hasFace: false,
-      isCoveredOrBlank: true,
-      isTooDark: false,
-      averageBrightness: Math.round(avg),
-      contrastVariance: Math.round(variance),
-      perceptualHash: [],
-      error: "No face detected in camera! Solid or blank surface detected."
-    };
-  }
-  const blockSize = Math.floor(samples.length / 16);
-  const perceptualHash = [];
-  for (let b = 0; b < 16; b++) {
-    let blockSum = 0;
-    for (let j = 0; j < blockSize; j++) {
-      blockSum += samples[b * blockSize + j];
+    const keys = serverDb.getGeminiKeys();
+    const activeKeys = keys.filter((k) => k.enabled && k.key && k.key.trim().length > 0);
+    const nonCoolingPrimary = activeKeys.find((k) => k.role === "primary" && !isKeyInCooldown(k.id));
+    const nonCoolingBackup = activeKeys.find((k) => !isKeyInCooldown(k.id));
+    const chosenKey = nonCoolingPrimary || nonCoolingBackup || activeKeys.find((k) => k.role === "primary") || activeKeys[0];
+    if (chosenKey) {
+      dbKey = chosenKey.key.trim();
     }
-    perceptualHash.push(Math.round(blockSum / blockSize));
+  } catch (dbErr) {
+    console.error("Failed to read geminiKeys from serverDb:", dbErr);
+  }
+  const apiKey = customKey || (apiConfig.useCustomKey ? apiConfig.geminiKey : null) || dbKey || process.env.GEMINI_API_KEY_PRIMARY || process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured. Please register a key in the Secrets panel or modern Admin controls.");
+  }
+  if (!aiClient || aiClient.apiKey !== apiKey) {
+    aiClient = new import_genai.GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build"
+        }
+      }
+    });
+    aiClient.apiKey = apiKey;
+  }
+  return aiClient;
+}
+async function generateWithTimeout(promise, timeoutMs = 45e3, label = "AI request") {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+      err.status = 504;
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function generateGeminiQueued(params, timeoutMs = 45e3, label = "Gemini API", priority = "normal") {
+  if (!aiCircuitBreaker.canAttempt("gemini")) {
+    throw new Error("Gemini service temporarily paused by circuit breaker after repeated failures. Please retry shortly.");
+  }
+  return aiQueue.enqueue(async () => {
+    try {
+      if (aiTestSimulation?.enabled) {
+        if (aiTestSimulation.latencyMs) {
+          await new Promise((resolve) => setTimeout(resolve, aiTestSimulation.latencyMs));
+        }
+        if (aiTestSimulation.failProvider === "gemini" || aiTestSimulation.failProvider === "all") {
+          const simErr = new Error(`Simulated Gemini HTTP ${aiTestSimulation.failStatus || 503}`);
+          simErr.status = aiTestSimulation.failStatus || 503;
+          throw simErr;
+        }
+        aiCircuitBreaker.recordSuccess("gemini");
+        return { text: aiTestSimulation.responseText || JSON.stringify(aiTestSimulation.responseJson || { ok: true }) };
+      }
+      const gemini = getGeminiClient();
+      const result = await generateWithTimeout(gemini.models.generateContent(params), timeoutMs, label);
+      aiCircuitBreaker.recordSuccess("gemini");
+      return result;
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      const isAuthIssue = msg.includes("401") || msg.includes("UNAUTHENTICATED") || msg.includes("API key");
+      if (!isAuthIssue) {
+        aiCircuitBreaker.recordFailure("gemini");
+      }
+      throw err;
+    }
+  }, { priority, label, provider: "gemini" });
+}
+function classifyGeminiCallError(err) {
+  const errStr = String(err?.message || err || "").toLowerCase();
+  const status = err?.status || err?.statusCode || err?.response?.status || 0;
+  const isQuota = status === 429 || errStr.includes("429") || errStr.includes("quota") || errStr.includes("rate limit") || errStr.includes("exhausted");
+  const isOverload = status === 503 || status === 500 || status === 502 || status === 504 || errStr.includes("503") || errStr.includes("500") || errStr.includes("502") || errStr.includes("504") || errStr.includes("overload") || errStr.includes("unavailable") || errStr.includes("high demand") || errStr.includes("busy") || errStr.includes("model is currently experiencing high demand");
+  const isTimeout = errStr.includes("timed out") || errStr.includes("timeout") || errStr.includes("etimedout");
+  const isAuthOrUnsupported = status === 400 || status === 401 || status === 403 || status === 404 || errStr.includes("400") || errStr.includes("401") || errStr.includes("403") || errStr.includes("404") || errStr.includes("unauthenticated") || errStr.includes("permission") || errStr.includes("not found") || errStr.includes("unsupported") || errStr.includes("invalid model") || errStr.includes("not supported");
+  return { isQuota, isOverload: isOverload || isTimeout, isAuthOrUnsupported, status };
+}
+async function generateContentWithFallbackAndRotation(params) {
+  if (isAiEmergencyPaused().paused) {
+    const pauseErr = new Error(isAiEmergencyPaused().reason || "AI generation is temporarily paused for maintenance. Please retry shortly.");
+    pauseErr.status = 503;
+    pauseErr.code = "AI_EMERGENCY_PAUSED";
+    pauseErr.retryAfterSeconds = 30;
+    throw pauseErr;
+  }
+  if (!params.bypassCircuit && !aiCircuitBreaker.canAttempt("gemini")) {
+    const circuitErr = new Error("Gemini circuit breaker is temporarily open; routing to fallback provider.");
+    circuitErr.status = 503;
+    circuitErr.code = "GEMINI_CIRCUIT_OPEN";
+    throw circuitErr;
+  }
+  let circuitOutcomeRecorded = false;
+  try {
+    const keys = serverDb.getGeminiKeys();
+    const activeKeys = keys.filter((k) => k.enabled && k.key && k.key.trim().length > 0);
+    if (activeKeys.length === 0 && !aiTestSimulation?.enabled) {
+      console.error("GEMINI_ALL_KEYS_FAILED - No active keys found");
+      throw new Error("No active Gemini API keys are configured in the system.");
+    }
+    const orderedKeys = activeKeys.length > 0 ? [...activeKeys].sort((a, b) => {
+      const aCooling = isKeyInCooldown(a.id);
+      const bCooling = isKeyInCooldown(b.id);
+      if (!aCooling && bCooling) return -1;
+      if (aCooling && !bCooling) return 1;
+      if (a.health === "healthy" && b.health !== "healthy") return -1;
+      if (a.health !== "healthy" && b.health === "healthy") return 1;
+      if (a.role === "primary" && b.role !== "primary") return -1;
+      if (a.role !== "primary" && b.role === "primary") return 1;
+      return (a.errorCount || 0) - (b.errorCount || 0);
+    }) : [{ id: "sim-key", name: "SimulatedKey", key: "sim", role: "primary", enabled: true, health: "healthy", requestCount: 0, errorCount: 0 }];
+    const minCooldownMs = getShortestKeyCooldownRemainingMs(orderedKeys.map((k) => k.id));
+    if (minCooldownMs > 2500) {
+      const cooldownErr = new Error(`All Gemini keys are currently in quota cooldown (${Math.ceil(minCooldownMs / 1e3)}s remaining); routing to fallback provider.`);
+      cooldownErr.status = 429;
+      cooldownErr.code = "GEMINI_ALL_KEYS_COOLING_DOWN";
+      throw cooldownErr;
+    } else if (minCooldownMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, minCooldownMs + 50));
+    }
+    const prohibitedModels = ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-pro", "gemini-2.0-pro", "gemini-3.8-flash"];
+    const validDefaults = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+    const candidateModels = [];
+    if (params.model && !prohibitedModels.includes(params.model)) {
+      candidateModels.push(params.model);
+    }
+    for (const m of validDefaults) {
+      if (!candidateModels.includes(m)) {
+        candidateModels.push(m);
+      }
+    }
+    let lastError = null;
+    let transientFailures = 0;
+    for (const modelToUse of candidateModels) {
+      const maxAttempts = Math.min(3, orderedKeys.length);
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const keyConfig = orderedKeys[(attempt - 1) % orderedKeys.length];
+        const keyIndexInDb = keys.findIndex((k) => k.id === keyConfig.id);
+        const apiKeyValue = keyConfig.key.trim();
+        if (attempt > 1) {
+          const delayMs = computeBackoffMs(attempt, 500, 3500);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        const paramsToUse = { model: modelToUse, contents: params.contents };
+        const client = new import_genai.GoogleGenAI({
+          apiKey: apiKeyValue,
+          httpOptions: {
+            headers: {
+              "User-Agent": "aistudio-build"
+            }
+          }
+        });
+        try {
+          if (keyIndexInDb !== -1) {
+            keys[keyIndexInDb].requestCount++;
+            keys[keyIndexInDb].lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+          }
+          const effectiveTimeout = params.timeoutMs || 6e4;
+          const response = await aiQueue.enqueue(
+            async () => {
+              if (aiTestSimulation?.enabled) {
+                if (aiTestSimulation.latencyMs) {
+                  await new Promise((resolve) => setTimeout(resolve, aiTestSimulation.latencyMs));
+                }
+                if (aiTestSimulation.failProvider === "gemini" || aiTestSimulation.failProvider === "all") {
+                  const simErr = new Error(`Simulated Gemini HTTP ${aiTestSimulation.failStatus || 503}`);
+                  simErr.status = aiTestSimulation.failStatus || 503;
+                  throw simErr;
+                }
+                return { text: aiTestSimulation.responseText || JSON.stringify(aiTestSimulation.responseJson || { ok: true }) };
+              }
+              return generateWithTimeout(
+                client.models.generateContent(paramsToUse),
+                effectiveTimeout,
+                `Gemini(${modelToUse})`
+              );
+            },
+            { priority: params.priority || "normal", label: `gemini:${modelToUse}`, provider: "gemini" }
+          );
+          clearKeyCooldown(keyConfig.id);
+          aiCircuitBreaker.recordSuccess("gemini");
+          circuitOutcomeRecorded = true;
+          if (keyIndexInDb !== -1) {
+            keys[keyIndexInDb].health = "healthy";
+          }
+          return response;
+        } catch (err) {
+          if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL" || err?.code === "PROVIDER_RPM_SATURATED") {
+            circuitOutcomeRecorded = true;
+            throw err;
+          }
+          lastError = err;
+          const errInfo = classifyGeminiCallError(err);
+          const statusReport = errInfo.status ? `HTTP ${errInfo.status}` : "Network/Timeout error";
+          console.warn(`[Gemini Fallback] Model: ${modelToUse}, Attempt: ${attempt}/${maxAttempts}, Status: ${statusReport}, Reason: ${err?.message || err}`);
+          if (errInfo.isQuota) {
+            transientFailures++;
+            const cooldownMs = recordKeyQuotaCooldown(keyConfig.id);
+            console.warn(`[Gemini Cooldown] Key "${keyConfig.name}" placed in ${Math.round(cooldownMs / 1e3)}s cooldown after 429.`);
+          } else if (errInfo.isOverload) {
+            transientFailures++;
+          }
+          if (keyIndexInDb !== -1) {
+            keys[keyIndexInDb].errorCount++;
+            if (errInfo.isQuota) {
+              keys[keyIndexInDb].health = "quota_exceeded";
+            } else if (errInfo.isAuthOrUnsupported) {
+              keys[keyIndexInDb].health = "error";
+            }
+          }
+          if (errInfo.isAuthOrUnsupported) {
+            break;
+          }
+          if (errInfo.isOverload && attempt >= maxAttempts) {
+            break;
+          }
+        }
+      }
+    }
+    if (transientFailures > 0) {
+      aiCircuitBreaker.recordFailure("gemini");
+      circuitOutcomeRecorded = true;
+    }
+    const errorObj = new Error("AI service is temporarily busy or unavailable across all model versions. Please retry shortly.");
+    errorObj.status = 503;
+    errorObj.code = "GEMINI_TEMPORARILY_UNAVAILABLE";
+    throw lastError || errorObj;
+  } finally {
+    if (!params.bypassCircuit && !circuitOutcomeRecorded) {
+      aiCircuitBreaker.recordFailure("gemini");
+    }
+  }
+}
+async function invokeExternalProviderCompletion(opts) {
+  const { provider, model, prompt, messages, timeoutMs, maxTokens, temperature = 0.3, priority = "normal" } = opts;
+  const payloadMessages = messages && messages.length > 0 ? messages : [{ role: "user", content: prompt || "" }];
+  try {
+    return await aiQueue.enqueueWithRetry(
+      async () => {
+        if (aiTestSimulation?.enabled) {
+          if (aiTestSimulation.latencyMs) {
+            await new Promise((resolve) => setTimeout(resolve, aiTestSimulation.latencyMs));
+          }
+          if (aiTestSimulation.failProvider === provider.providerKey || aiTestSimulation.failProvider === "all") {
+            const simErr = new Error(`Simulated ${provider.name} HTTP ${aiTestSimulation.failStatus || 503}`);
+            simErr.status = aiTestSimulation.failStatus || 503;
+            throw simErr;
+          }
+          aiCircuitBreaker.recordSuccess(provider.providerKey);
+          return aiTestSimulation.responseText || JSON.stringify(aiTestSimulation.responseJson || { ok: true, simulatedProvider: provider.name });
+        }
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const resApi = await fetch(provider.url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${provider.apiKey}`
+            },
+            body: JSON.stringify({
+              model,
+              messages: payloadMessages,
+              temperature,
+              max_tokens: maxTokens
+            }),
+            signal: controller.signal
+          });
+          if (!resApi.ok) {
+            const errText = await resApi.text();
+            const err = new Error(`HTTP ${resApi.status}: ${errText}`);
+            err.status = resApi.status;
+            throw err;
+          }
+          const data = await resApi.json();
+          const rawText = data?.choices?.[0]?.message?.content;
+          if (!rawText) {
+            throw new Error("Empty content returned from choices");
+          }
+          aiCircuitBreaker.recordSuccess(provider.providerKey);
+          return rawText;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      },
+      {
+        priority,
+        label: `${provider.providerKey}:${model}`,
+        provider: provider.providerKey,
+        estimatedTokens: Math.min(maxTokens, 2500),
+        maxRetries: 2,
+        baseDelayMs: 450,
+        maxDelayMs: 2500,
+        shouldRetry: (err) => {
+          if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") return false;
+          return isRetryableAiError(err);
+        },
+        onRetry: (err, attempt, delayMs) => {
+          console.warn(`[AI_RETRY_QUEUE] ${provider.name} (${model}) attempt ${attempt} failed (${err?.message || err}); retrying in ${delayMs}ms...`);
+        }
+      }
+    );
+  } catch (err) {
+    if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") {
+      throw err;
+    }
+    const status = err?.status || err?.statusCode || 0;
+    if (status === 0 || status === 429 || status >= 500 || isRetryableAiError(err)) {
+      aiCircuitBreaker.recordFailure(provider.providerKey);
+    }
+    throw err;
+  }
+}
+async function generateContentWithAllFallbacks(params) {
+  if (isAiEmergencyPaused().paused) {
+    const pauseErr = new Error(isAiEmergencyPaused().reason || "AI generation is temporarily paused for maintenance. Please retry shortly.");
+    pauseErr.status = 503;
+    pauseErr.code = "AI_EMERGENCY_PAUSED";
+    pauseErr.retryAfterSeconds = 30;
+    throw pauseErr;
+  }
+  try {
+    const geminiModel = params.model || "gemini-3.5-flash-lite";
+    const geminiRes = await generateContentWithFallbackAndRotation({
+      model: geminiModel,
+      contents: params.contents,
+      priority: params.priority
+    });
+    if (geminiRes && geminiRes.text) {
+      return { text: geminiRes.text, provider: "Gemini" };
+    }
+  } catch (geminiErr) {
+    if (geminiErr?.code === "AI_EMERGENCY_PAUSED" || geminiErr?.code === "AI_QUEUE_FULL") {
+      throw geminiErr;
+    }
+    console.warn("[Gemini Fallback Exhausted] Gemini failed, advancing seamlessly to fallback cascade:", geminiErr?.message || geminiErr);
+  }
+  const externalProviders = [
+    {
+      providerKey: "nvidia",
+      name: "NVIDIA",
+      apiKey: process.env.NVIDIA_API_KEY || (aiTestSimulation?.enabled ? "sim-nvidia" : void 0),
+      url: "https://integrate.api.nvidia.com/v1/chat/completions",
+      models: [
+        "meta/llama-3.3-70b-instruct",
+        "meta/llama-3.2-11b-vision-instruct",
+        "poolside/laguna-xs-2.1"
+      ]
+    },
+    {
+      providerKey: "groq",
+      name: "Groq",
+      apiKey: process.env.GROQ_API_KEY || (aiTestSimulation?.enabled ? "sim-groq" : void 0),
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      models: [
+        "llama-3.3-70b-versatile",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b"
+      ]
+    }
+  ];
+  for (const provider of externalProviders) {
+    if (!provider.apiKey || !provider.apiKey.trim()) {
+      continue;
+    }
+    if (!aiCircuitBreaker.canAttempt(provider.providerKey)) {
+      continue;
+    }
+    for (const model of provider.models) {
+      try {
+        const timeoutMs = provider.name === "NVIDIA" ? 15e3 : 2e4;
+        const rawText = await invokeExternalProviderCompletion({
+          provider,
+          model,
+          prompt: params.contents,
+          timeoutMs,
+          maxTokens: 4096,
+          priority: params.priority
+        });
+        if (rawText && rawText.trim().length > 50) {
+          return { text: rawText, provider: provider.name };
+        }
+      } catch (err) {
+        if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") {
+          throw err;
+        }
+        console.warn(`[PROVIDER_FAILED] ${provider.name} (${model}):`, err.message || err);
+      }
+    }
+  }
+  console.error("AI_ALL_PROVIDERS_FAILED");
+  const failureErr = new Error("AI servers are busy right now across all available providers. Please try again in a few minutes.");
+  failureErr.status = 503;
+  failureErr.code = "AI_ALL_PROVIDERS_FAILED";
+  throw failureErr;
+}
+function tryRepairAndParseJSON(rawText) {
+  let cleaned = rawText.trim();
+  cleaned = cleaned.replace(/```json/gi, "").replace(/```/g, "").trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (err) {
+    console.log("[JSON_REPAIR_ATTEMPT] Failed initial parse, trying repair.");
+  }
+  try {
+    const firstBrace = cleaned.indexOf("{");
+    const firstBracket = cleaned.indexOf("[");
+    let startIdx = -1;
+    let endIdx = -1;
+    if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
+      startIdx = firstBracket;
+      endIdx = cleaned.lastIndexOf("]");
+    } else if (firstBrace !== -1) {
+      startIdx = firstBrace;
+      endIdx = cleaned.lastIndexOf("}");
+    }
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+      const candidate = cleaned.slice(startIdx, endIdx + 1);
+      return JSON.parse(candidate);
+    }
+  } catch (repairErr) {
+    console.log("[JSON_REPAIR_FAILED] Simple repair attempt 1 failed:", repairErr);
+  }
+  try {
+    let fixed = cleaned;
+    fixed = fixed.replace(/,\s*([\]}])/g, "$1");
+    const openBrackets = (fixed.match(/\[/g) || []).length;
+    const closeBrackets = (fixed.match(/\]/g) || []).length;
+    const openBraces = (fixed.match(/\{/g) || []).length;
+    const closeBraces = (fixed.match(/\}/g) || []).length;
+    if (openBrackets > closeBrackets) {
+      fixed += "]".repeat(openBrackets - closeBrackets);
+    }
+    if (openBraces > closeBraces) {
+      fixed += "}".repeat(openBraces - closeBraces);
+    }
+    return JSON.parse(fixed);
+  } catch (repairErr2) {
+    console.log("[JSON_REPAIR_FAILED] Simple repair attempt 2 failed:", repairErr2);
+  }
+  throw new Error("JSON could not be repaired or parsed.");
+}
+async function generateWithProviderFallback(params) {
+  if (isAiEmergencyPaused().paused) {
+    const pauseErr = new Error(isAiEmergencyPaused().reason || "AI generation is temporarily paused for maintenance. Please retry shortly.");
+    pauseErr.status = 503;
+    pauseErr.code = "AI_EMERGENCY_PAUSED";
+    pauseErr.retryAfterSeconds = 30;
+    throw pauseErr;
+  }
+  if (params.feature === "quiz") {
+    console.log("QUIZ_AI_FALLBACK_STARTED");
+  } else if (params.feature === "flashcard") {
+    console.log("FLASHCARD_AI_FALLBACK_STARTED");
+  } else if (params.feature === "mindmap") {
+    console.log("MINDMAP_AI_FALLBACK_STARTED");
+  } else if (params.feature === "learn_course") {
+    console.log("LEARN_COURSE_AI_FALLBACK_STARTED");
+  }
+  const providers = [
+    {
+      providerKey: "nvidia",
+      name: "NVIDIA",
+      apiKey: process.env.NVIDIA_API_KEY || (aiTestSimulation?.enabled ? "sim-nvidia" : void 0),
+      url: "https://integrate.api.nvidia.com/v1/chat/completions",
+      models: [
+        "meta/llama-3.2-11b-vision-instruct",
+        "poolside/laguna-xs-2.1"
+      ]
+    },
+    {
+      providerKey: "groq",
+      name: "Groq",
+      apiKey: process.env.GROQ_API_KEY || (aiTestSimulation?.enabled ? "sim-groq" : void 0),
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      models: [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "allam-2-7b"
+      ]
+    }
+  ];
+  let parsedJsonResult = null;
+  let successProviderName = null;
+  try {
+    const fastModel = "gemini-3.5-flash-lite";
+    console.log("PROVIDER_SELECTED", "Gemini", fastModel);
+    const response = await generateContentWithFallbackAndRotation({
+      model: fastModel,
+      contents: params.prompt,
+      timeoutMs: params.feature === "learn_course" ? 6e4 : 3e4
+    });
+    const rawText = response.text || "";
+    parsedJsonResult = tryRepairAndParseJSON(rawText);
+    if (parsedJsonResult) {
+      successProviderName = "Gemini";
+    }
+  } catch (geminiErr) {
+    if (geminiErr?.code === "AI_EMERGENCY_PAUSED" || geminiErr?.code === "AI_QUEUE_FULL") {
+      throw geminiErr;
+    }
+    console.warn(`[Gemini Fast Engine] Primary generation attempt failed for ${params.feature}, advancing to secondary fallback:`, geminiErr?.message || geminiErr);
+  }
+  if (!parsedJsonResult) {
+    for (const provider of providers) {
+      if (!provider.apiKey || !provider.apiKey.trim()) {
+        continue;
+      }
+      if (!aiCircuitBreaker.canAttempt(provider.providerKey)) {
+        console.log("CIRCUIT_OPEN_SKIPPED", provider.name);
+        continue;
+      }
+      let providerSucceeded = false;
+      for (const model of provider.models) {
+        console.log("PROVIDER_SELECTED", provider.name, model);
+        try {
+          const timeoutMs = params.feature === "learn_course" ? 3e4 : 12e3;
+          const maxTokens = params.feature === "learn_course" || params.feature === "flashcard" || params.feature === "quiz" || params.feature === "mindmap" ? 8192 : 4096;
+          const rawText = await invokeExternalProviderCompletion({
+            provider,
+            model,
+            prompt: params.prompt,
+            timeoutMs,
+            maxTokens
+          });
+          try {
+            parsedJsonResult = tryRepairAndParseJSON(rawText);
+            providerSucceeded = true;
+            successProviderName = provider.name;
+            break;
+          } catch (repairErr) {
+            console.log("PROVIDER_FAILED", provider.name, `JSON Parsing failed: ${repairErr.message}`);
+            throw repairErr;
+          }
+        } catch (err) {
+          if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") {
+            throw err;
+          }
+          console.log("PROVIDER_FAILED", provider.name, err.message || err);
+        }
+      }
+      if (providerSucceeded && parsedJsonResult) {
+        break;
+      }
+    }
+  }
+  if (!parsedJsonResult) {
+    console.log("EMERGENCY_GEMINI_USED");
+    const emergencyModel = "gemini-3.1-flash-lite";
+    console.log("PROVIDER_SELECTED", "Gemini", emergencyModel);
+    try {
+      const response = await generateContentWithFallbackAndRotation({
+        model: emergencyModel,
+        contents: params.prompt,
+        timeoutMs: params.feature === "learn_course" ? 6e4 : 3e4,
+        bypassCircuit: true
+      });
+      const rawText = response.text || "";
+      parsedJsonResult = tryRepairAndParseJSON(rawText);
+      if (parsedJsonResult) {
+        successProviderName = "Gemini";
+      }
+    } catch (err) {
+      console.log("PROVIDER_FAILED", "Gemini", err.message || err);
+    }
+  }
+  if (parsedJsonResult) {
+    return {
+      provider: successProviderName,
+      data: parsedJsonResult
+    };
+  } else {
+    console.log("AI_ALL_PROVIDERS_FAILED");
+    throw new Error("AI servers are busy right now. Please try again in a few minutes.");
+  }
+}
+var activePromises = /* @__PURE__ */ new Map();
+var activeFlashcardGenerations = /* @__PURE__ */ new Set();
+
+// src/utils/faceBiometrics.ts
+var LIVENESS_CHALLENGES = [
+  {
+    id: "show_two_fingers",
+    instruction: "Hold up 2 fingers (Peace / Victory sign) clearly next to your face"
+  },
+  {
+    id: "show_three_fingers",
+    instruction: "Hold up 3 fingers clearly next to your face"
+  },
+  {
+    id: "show_thumbs_up",
+    instruction: "Show a Thumbs Up clearly next to your face"
+  },
+  {
+    id: "show_open_palm",
+    instruction: "Show your open palm (5 fingers spread) clearly next to your face"
+  },
+  {
+    id: "turn_head_left",
+    instruction: "Turn your head clearly to your LEFT"
+  },
+  {
+    id: "turn_head_right",
+    instruction: "Turn your head clearly to your RIGHT"
+  }
+];
+var CHALLENGE_TTL_MS = 35e3;
+var MIN_IMAGE_BYTES = 1500;
+var MAX_IMAGE_BYTES = 3e6;
+var consumedChallenges = /* @__PURE__ */ new Map();
+function pruneConsumedChallenges(nowMs = Date.now()) {
+  if (consumedChallenges.size < 200) return;
+  for (const [cid, exp] of consumedChallenges.entries()) {
+    if (exp < nowMs) {
+      consumedChallenges.delete(cid);
+    }
+  }
+}
+function isChallengeConsumed(challengeId) {
+  const exp = consumedChallenges.get(challengeId);
+  if (exp === void 0) return false;
+  if (exp < Date.now()) {
+    consumedChallenges.delete(challengeId);
+    return false;
+  }
+  return true;
+}
+function markChallengeConsumed(challengeId, expiresAt) {
+  const nowMs = Date.now();
+  pruneConsumedChallenges(nowMs);
+  consumedChallenges.set(challengeId, Math.max(expiresAt || 0, nowMs + CHALLENGE_TTL_MS * 2));
+}
+function computeRollingQrToken(sessionId, secretToken, windowIndex) {
+  return import_crypto5.default.createHmac("sha256", secretToken).update(`${sessionId}:${windowIndex}`).digest("hex").slice(0, 16);
+}
+function computeRollingPasscode(sessionId, secretToken, windowIndex) {
+  return import_crypto5.default.createHmac("sha256", secretToken).update(`passcode:${sessionId}:${windowIndex}`).digest("hex").slice(0, 6).toUpperCase();
+}
+function verifyStrictLiveSessionCode(session, token, passcode, nowMs = Date.now()) {
+  if (session.status !== "active") {
+    return { valid: false, windowIndex: 0, error: "This attendance session has already ended." };
+  }
+  if (session.expiresAt && new Date(session.expiresAt).getTime() < nowMs) {
+    return { valid: false, windowIndex: 0, error: "This attendance session has expired." };
+  }
+  const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
+  const currentWindow = Math.floor(nowMs / (rotationSec * 1e3));
+  if (token && String(token).trim().length > 0) {
+    const expectedToken = computeRollingQrToken(session.id, session.secretToken, currentWindow);
+    const provided = String(token).trim();
+    if (provided !== expectedToken) {
+      return {
+        valid: false,
+        windowIndex: currentWindow,
+        error: "Invalid or Expired QR Code! Old QR codes are strictly rejected \u2014 scan the current live screen QR."
+      };
+    }
+    return { valid: true, windowIndex: currentWindow };
+  }
+  if (passcode && String(passcode).trim().length > 0) {
+    const expectedPass = computeRollingPasscode(session.id, session.secretToken, currentWindow);
+    const cleanPass = String(passcode).replace(/[\s-]/g, "").toUpperCase();
+    if (cleanPass !== expectedPass) {
+      return {
+        valid: false,
+        windowIndex: currentWindow,
+        error: "Invalid or Expired Session Code! Old codes are strictly rejected \u2014 enter the current live code."
+      };
+    }
+    return { valid: true, windowIndex: currentWindow };
+  }
+  return { valid: false, windowIndex: currentWindow, error: "Live QR token or 6-character code is required." };
+}
+function pickRandomLivenessChallenge() {
+  const idx = import_crypto5.default.randomInt(0, LIVENESS_CHALLENGES.length);
+  return LIVENESS_CHALLENGES[idx];
+}
+function signLivenessChallenge(params) {
+  const payload = {
+    challengeId: import_crypto5.default.randomBytes(12).toString("hex"),
+    sessionId: params.sessionId,
+    instituteId: params.instituteId,
+    studentId: params.studentId,
+    actionId: params.challenge.id,
+    instruction: params.challenge.instruction,
+    expiresAt: Date.now() + (params.ttlMs || CHALLENGE_TTL_MS)
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
+  const sig = import_crypto5.default.createHmac("sha256", params.secretToken).update(encoded).digest("base64url");
+  return { token: `${encoded}.${sig}`, payload };
+}
+function verifyLivenessChallengeToken(params) {
+  if (!params.token || typeof params.token !== "string" || !params.token.includes(".")) {
+    return { valid: false, error: "Invalid liveness challenge token. Please scan the live QR/code again." };
+  }
+  const [encoded, sig] = params.token.split(".");
+  if (!encoded || !sig) {
+    return { valid: false, error: "Malformed liveness challenge token." };
+  }
+  const expectedSig = import_crypto5.default.createHmac("sha256", params.secretToken).update(encoded).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !import_crypto5.default.timingSafeEqual(sigBuf, expBuf)) {
+    return { valid: false, error: "Challenge signature mismatch. Please rescan the live QR/code." };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf-8"));
+  } catch {
+    return { valid: false, error: "Corrupt challenge token." };
+  }
+  if (payload.sessionId !== params.expectedSessionId || payload.instituteId !== params.expectedInstituteId || payload.studentId !== params.expectedStudentId) {
+    return { valid: false, error: "Challenge token does not belong to this student or session." };
+  }
+  if (!payload.expiresAt || Date.now() > payload.expiresAt) {
+    return { valid: false, error: "Liveness challenge expired! Please scan the live QR/code again." };
+  }
+  if (isChallengeConsumed(payload.challengeId)) {
+    return { valid: false, error: "This liveness challenge has already been used. Please scan the live QR/code again." };
+  }
+  return { valid: true, payload };
+}
+function extractBase64Image(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== "string") return null;
+  const match = dataUrl.trim().match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,(.+)$/i);
+  const mimeType = match ? match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase() : "image/jpeg";
+  const rawBase64 = (match ? match[2] : dataUrl.replace(/^data:image\/\w+;base64,/, "")).replace(/\s+/g, "");
+  if (!rawBase64 || rawBase64.length < 200) return null;
+  let buf;
+  try {
+    buf = Buffer.from(rawBase64, "base64");
+  } catch {
+    return null;
+  }
+  if (buf.length < MIN_IMAGE_BYTES || buf.length > MAX_IMAGE_BYTES) {
+    return null;
   }
   return {
-    hasFace: true,
-    isCoveredOrBlank: false,
-    isTooDark: false,
-    averageBrightness: Math.round(avg),
-    contrastVariance: Math.round(variance),
-    perceptualHash
+    mimeType,
+    data: rawBase64,
+    byteLength: buf.length
   };
 }
-function verifyFaceBiometrics(referenceBase64, liveBase64) {
-  const liveAnalysis = analyzeFaceImage(liveBase64);
-  if (!liveAnalysis.hasFace || liveAnalysis.isCoveredOrBlank) {
+function parseJsonResponse(rawText) {
+  if (!rawText || typeof rawText !== "string") return null;
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const objMatch = candidate.match(/\{[\s\S]*\}/);
+    if (!objMatch) return null;
+    try {
+      return JSON.parse(objMatch[0]);
+    } catch {
+      return null;
+    }
+  }
+}
+async function runVisionJsonPrompt(parts, label) {
+  const models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+  for (const model of models) {
+    try {
+      const response = await generateGeminiQueued(
+        {
+          model,
+          contents: { parts },
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0
+          }
+        },
+        25e3,
+        label,
+        "high"
+      );
+      const parsed = parseJsonResponse(response?.text || "");
+      if (parsed && typeof parsed === "object") {
+        return parsed;
+      }
+    } catch (err) {
+      console.warn(`[FaceBiometrics:${label}] Model ${model} failed:`, err?.message || err);
+    }
+  }
+  return null;
+}
+async function verifyFaceEnrollmentWithAI(faceBase64) {
+  const parsedImg = extractBase64Image(faceBase64);
+  if (!parsedImg) {
     return {
       verified: false,
       confidenceScore: 0,
-      reason: liveAnalysis.error || "No human face detected in camera view."
+      reason: "Invalid or low-quality face snapshot. Please capture a clear front camera photo."
     };
   }
-  if (!referenceBase64) {
-    return {
-      verified: true,
-      confidenceScore: 95,
-      reason: "Face baseline initialized."
-    };
-  }
-  const refAnalysis = analyzeFaceImage(referenceBase64);
-  if (!refAnalysis.hasFace) {
-    return {
-      verified: true,
-      confidenceScore: 92,
-      reason: "Reference face baseline updated."
-    };
-  }
-  const v1 = refAnalysis.perceptualHash;
-  const v2 = liveAnalysis.perceptualHash;
-  if (v1.length !== v2.length || v1.length === 0) {
+  const prompt = `You are a strict forensic anti-spoofing and biometric enrollment auditor.
+Inspect this selfie image for student Face ID registration.
+Return ONLY valid JSON matching this exact schema:
+{
+  "hasSingleClearFace": boolean,
+  "isLiveRealHuman": boolean,
+  "spoofDetected": boolean,
+  "reason": string
+}
+Rules:
+1. "hasSingleClearFace": true ONLY if there is exactly ONE clearly visible, unobstructed human face looking toward the camera in adequate lighting (no face mask, no sunglasses, no covered lens, not blurry).
+2. "spoofDetected": true if ANY sign suggests this is a photo or video played on another phone, tablet, laptop, or monitor screen (screen edges/bezels, pixel grid, moir\xE9 pattern, unnatural backlight/glare, someone holding a device/photo) OR a printed paper/ID card photograph.
+3. "isLiveRealHuman": true ONLY if this is genuinely a live real person directly in front of the camera.
+4. Keep "reason" concise (1 short sentence).`;
+  const result = await runVisionJsonPrompt(
+    [
+      { text: prompt },
+      { inlineData: { mimeType: parsedImg.mimeType, data: parsedImg.data } }
+    ],
+    "Face Enroll Anti-Spoof"
+  );
+  if (!result) {
     return {
       verified: false,
       confidenceScore: 0,
-      reason: "Biometric vector extraction failed."
+      reason: "Biometric AI verification service unavailable. Please retry in a moment."
     };
   }
-  let totalDiff = 0;
-  for (let i = 0; i < v1.length; i++) {
-    totalDiff += Math.abs(v1[i] - v2[i]);
-  }
-  const meanBlockDiff = totalDiff / (v1.length * 255);
-  const lumDiff = Math.abs(refAnalysis.averageBrightness - liveAnalysis.averageBrightness) / 255;
-  const varDiff = Math.abs(refAnalysis.contrastVariance - liveAnalysis.contrastVariance) / 255;
-  let dotProduct = 0;
-  let mag1 = 0;
-  let mag2 = 0;
-  for (let i = 0; i < v1.length; i++) {
-    dotProduct += v1[i] * v2[i];
-    mag1 += v1[i] * v1[i];
-    mag2 += v2[i] * v2[i];
-  }
-  const denominator = Math.sqrt(mag1) * Math.sqrt(mag2);
-  const cosineSim = denominator > 0 ? dotProduct / denominator : 0;
-  const distancePenalty = meanBlockDiff * 0.5 + lumDiff * 0.3 + varDiff * 0.2;
-  const combinedScore = Math.max(0, Math.min(100, Math.round(cosineSim * (1 - distancePenalty) * 100)));
-  if (combinedScore < 68) {
+  if (result.spoofDetected === true || result.isLiveRealHuman !== true) {
     return {
       verified: false,
-      confidenceScore: combinedScore,
-      reason: `Biometric Face Mismatch (Similarity: ${combinedScore}%, Required: 75%). The camera face does not match the student's registered Face ID.`
+      confidenceScore: 0,
+      spoofDetected: true,
+      reason: "Anti-Spoof Failed: Please register using your real live face directly \u2014 photos or screens are not allowed."
+    };
+  }
+  if (result.hasSingleClearFace !== true) {
+    return {
+      verified: false,
+      confidenceScore: 0,
+      reason: result.reason || "Face not clearly visible. Ensure good lighting and keep your entire face unobstructed."
     };
   }
   return {
     verified: true,
-    confidenceScore: combinedScore,
-    reason: `Face verified successfully (${combinedScore}% match).`
+    confidenceScore: 98,
+    spoofDetected: false,
+    reason: "Live human face verified for enrollment."
+  };
+}
+async function verifyAttendanceFaceWithAI(params) {
+  const refImg = extractBase64Image(params.referenceBase64);
+  const neutralImg = extractBase64Image(params.neutralBase64);
+  const challengeImg = extractBase64Image(params.challengeBase64);
+  if (!refImg) {
+    return {
+      verified: false,
+      confidenceScore: 0,
+      reason: "Student Face ID is not enrolled. Please enroll your Face ID first."
+    };
+  }
+  if (!neutralImg || !challengeImg) {
+    return {
+      verified: false,
+      confidenceScore: 0,
+      reason: "Both live camera verification frames are required. Please capture clearly."
+    };
+  }
+  if (neutralImg.data === challengeImg.data) {
+    return {
+      verified: false,
+      confidenceScore: 0,
+      spoofDetected: true,
+      reason: "Anti-Spoof Failed: Static/identical camera frame detected. Perform the live liveness action."
+    };
+  }
+  const prompt = `You are a strict forensic biometric identity and anti-spoofing auditor for classroom attendance.
+You are given THREE images in order:
+- IMAGE 1: The student's official enrolled Reference Face ID.
+- IMAGE 2: Live Camera Frame 1 (student looking straight at the camera).
+- IMAGE 3: Live Camera Frame 2 (captured seconds later while performing the assigned liveness action).
+
+Assigned Liveness Action for IMAGE 3: "${params.challengeInstruction}"
+
+Return ONLY valid JSON with this exact schema:
+{
+  "isSamePerson": boolean,
+  "identityConfidence": number,
+  "isLiveRealHuman": boolean,
+  "spoofDetected": boolean,
+  "challengeCompleted": boolean,
+  "singleClearFace": boolean,
+  "reason": string
+}
+
+Strict forensic rules:
+1. IDENTITY MATCH ("isSamePerson" and "identityConfidence" 0-100): Compare facial bone structure, eyes, nose bridge, jawline, eyebrows, mouth, and ears across IMAGE 1, IMAGE 2, and IMAGE 3. If IMAGE 2 or IMAGE 3 is a DIFFERENT person from IMAGE 1 (even slightly), set "isSamePerson": false and "identityConfidence" below 50.
+2. ANTI-SPOOFING ("spoofDetected", "isLiveRealHuman"): Inspect IMAGE 2 and IMAGE 3 carefully for ANY sign of a presentation attack \u2014 a photo or video shown on another smartphone, tablet, laptop, or monitor (screen bezels/edges, glare/reflection, moir\xE9/pixel grid, rectangular frame held up, hands holding a phone/printout, flat 2D photograph with background mismatch, or no natural 3D depth change between IMAGE 2 and IMAGE 3). If ANY spoofing is suspected, set "spoofDetected": true and "isLiveRealHuman": false.
+3. LIVENESS CHALLENGE ("challengeCompleted"): Verify IMAGE 3 genuinely performs "${params.challengeInstruction}" AND shows natural live motion/pose change compared to IMAGE 2. If the action was NOT performed or fingers/head turn are wrong/missing, set "challengeCompleted": false.
+4. FACE VISIBILITY ("singleClearFace"): Both IMAGE 2 and IMAGE 3 must show exactly ONE unobstructed human face clearly.
+5. Keep "reason" concise (1 short sentence).`;
+  const result = await runVisionJsonPrompt(
+    [
+      { text: prompt },
+      { text: "IMAGE 1 (Enrolled Official Reference Face ID):" },
+      { inlineData: { mimeType: refImg.mimeType, data: refImg.data } },
+      { text: "IMAGE 2 (Live Frame 1 - Straight Neutral):" },
+      { inlineData: { mimeType: neutralImg.mimeType, data: neutralImg.data } },
+      { text: `IMAGE 3 (Live Frame 2 - Performing "${params.challengeInstruction}"):` },
+      { inlineData: { mimeType: challengeImg.mimeType, data: challengeImg.data } }
+    ],
+    "Attendance Biometric Verify"
+  );
+  if (!result) {
+    return {
+      verified: false,
+      confidenceScore: 0,
+      reason: "Biometric AI verification could not be completed. Please retry in good lighting."
+    };
+  }
+  const confidence = Math.max(0, Math.min(100, Math.round(Number(result.identityConfidence || 0))));
+  if (result.spoofDetected === true || result.isLiveRealHuman !== true) {
+    return {
+      verified: false,
+      confidenceScore: confidence,
+      spoofDetected: true,
+      reason: result.reason || "Anti-Spoof Failed: Photo, screen, or another device detected! Show your real live face."
+    };
+  }
+  if (result.singleClearFace !== true) {
+    return {
+      verified: false,
+      confidenceScore: confidence,
+      spoofDetected: false,
+      reason: result.reason || "Face Not Clear: Ensure only your unobstructed face is visible in good lighting."
+    };
+  }
+  if (result.challengeCompleted !== true) {
+    return {
+      verified: false,
+      confidenceScore: confidence,
+      spoofDetected: false,
+      reason: `Liveness Challenge Failed: Please perform "${params.challengeInstruction}" clearly in front of the camera.`
+    };
+  }
+  if (result.isSamePerson !== true || confidence < 80) {
+    return {
+      verified: false,
+      confidenceScore: confidence,
+      spoofDetected: false,
+      reason: `Biometric Face Mismatch (${confidence}%): Camera face does not match the student's registered Face ID.`
+    };
+  }
+  return {
+    verified: true,
+    confidenceScore: confidence,
+    spoofDetected: false,
+    reason: `Live face & liveness verified (${confidence}% match).`
   };
 }
 
 // src/institute/instituteRouter.ts
 function genId(prefix) {
-  return `${prefix}-${Date.now().toString(36)}-${import_crypto5.default.randomBytes(4).toString("hex")}`;
+  return `${prefix}-${Date.now().toString(36)}-${import_crypto6.default.randomBytes(4).toString("hex")}`;
 }
 function resolveInitialMemberPassword(explicitPassword, instituteDefault) {
   const explicit = typeof explicitPassword === "string" ? explicitPassword.trim() : "";
@@ -5819,7 +6693,7 @@ function normalizeQuestionItem(raw, index, fallbackTopic) {
     }
   }
   return {
-    id: String(raw.id || `q-${index + 1}-${import_crypto5.default.createHash("md5").update(qText).digest("hex").slice(0, 6)}`),
+    id: String(raw.id || `q-${index + 1}-${import_crypto6.default.createHash("md5").update(qText).digest("hex").slice(0, 6)}`),
     question: qText,
     options: opts,
     correctAnswerIndex: correctIndex,
@@ -5908,7 +6782,7 @@ function sanitizeAndEnforceMcqs(rawQuestions, countNum, sourceTitles) {
       }
     }
     sanitized.push({
-      id: `q-${sanitized.length + 1}-${import_crypto5.default.randomBytes(3).toString("hex")}`,
+      id: `q-${sanitized.length + 1}-${import_crypto6.default.randomBytes(3).toString("hex")}`,
       question: qText,
       options: rawOpts,
       correctAnswerIndex: correctIndex,
@@ -5922,7 +6796,7 @@ function sanitizeAndEnforceMcqs(rawQuestions, countNum, sourceTitles) {
     const idx = sanitized.length + 1;
     const t = sourceTitles[idx % (sourceTitles.length || 1)] || "Study Assessment";
     sanitized.push({
-      id: `q-${idx}-${import_crypto5.default.randomBytes(3).toString("hex")}`,
+      id: `q-${idx}-${import_crypto6.default.randomBytes(3).toString("hex")}`,
       question: `Key concept synthesis question ${idx} regarding ${t}`,
       options: [
         `Primary validated principle ${idx}`,
@@ -7308,7 +8182,7 @@ function registerInstituteRoutes(app2, deps) {
     const safeInstCode = String(params.institute.code || "INST").toUpperCase();
     let loginId = `ELX-${safeInstCode}-STU-${seqNum}`;
     while (members.some((m) => m.loginId && m.loginId.toLowerCase() === loginId.toLowerCase())) {
-      loginId = `ELX-${safeInstCode}-STU-${seqNum}-${import_crypto5.default.randomBytes(2).toString("hex").toUpperCase()}`;
+      loginId = `ELX-${safeInstCode}-STU-${seqNum}-${import_crypto6.default.randomBytes(2).toString("hex").toUpperCase()}`;
     }
     const internalEmail = cleanEmail || `${loginId.toLowerCase()}@student.${safeInstCode.toLowerCase()}.elitelearnx.local`;
     const startIso = params.planStartDate ? new Date(params.planStartDate).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
@@ -9286,7 +10160,7 @@ ${combinedContent}
         else if (Array.isArray(objAny.mcqs)) parsedQuestions = objAny.mcqs;
       }
       const sanitizedQuestions = sanitizeAndEnforceMcqs(parsedQuestions, targetCount, resolved.titles);
-      const canonicalSetId = `inst-qset-${Date.now()}-${import_crypto5.default.randomBytes(3).toString("hex")}`;
+      const canonicalSetId = `inst-qset-${Date.now()}-${import_crypto6.default.randomBytes(3).toString("hex")}`;
       return res.json({
         success: true,
         canonicalSetId,
@@ -10646,7 +11520,7 @@ ${combinedContent}
       const buffer = Buffer.from(JSON.stringify(requestData));
       const base64Payload = buffer.toString("base64");
       const stringToSign = base64Payload + "/pg/v1/pay" + saltKey;
-      const sha256 = import_crypto5.default.createHash("sha256").update(stringToSign).digest("hex");
+      const sha256 = import_crypto6.default.createHash("sha256").update(stringToSign).digest("hex");
       const xVerify = sha256 + "###" + saltIndex;
       const gatewayUrl = isProd ? "https://api.phonepe.com/apis/hermes/pg/v1/pay" : "https://api-preprod.phonepe.com/apis/pg-sandbox/pg/v1/pay";
       const simulationUrl = !isProd ? `/payment/phonepe/simulate?txnId=${txnId}&userId=${ctx.userId}&instituteId=${ctx.institute.id}&amountInr=${numericAmount}&purpose=institute_topup&amount=${amountInPaise}&base64=${encodeURIComponent(base64Payload)}&xVerify=${encodeURIComponent(xVerify)}&redirectUrl=${encodeURIComponent(redirectUrl)}` : void 0;
@@ -11619,9 +12493,9 @@ ${combinedContent}
         return res.status(404).json({ success: false, error: "Batch not found." });
       }
       const now = /* @__PURE__ */ new Date();
-      const secretToken = import_crypto5.default.randomBytes(16).toString("hex");
+      const secretToken = import_crypto6.default.randomBytes(16).toString("hex");
       const session = {
-        id: `att-sess-${Date.now()}-${import_crypto5.default.randomBytes(4).toString("hex")}`,
+        id: `att-sess-${Date.now()}-${import_crypto6.default.randomBytes(4).toString("hex")}`,
         instituteId,
         teacherId: ctx.userId,
         teacherName: ctx.member?.name || ctx.userObj?.name || "Teacher",
@@ -11640,6 +12514,7 @@ ${combinedContent}
         // 45 min session
       };
       const saved = instituteStore.createAttendanceSession(session);
+      await instituteStore.flushCriticalSync();
       return res.json({ success: true, session: saved });
     } catch (err) {
       console.error("[Attendance] Start session error:", err);
@@ -11663,12 +12538,12 @@ ${combinedContent}
         instituteStore.endAttendanceSession(sessionId);
         session.status = "ended";
       }
-      const rotationSec = session.qrRotationIntervalSeconds || 15;
+      const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
       const nowMs = Date.now();
       const windowIndex = Math.floor(nowMs / (rotationSec * 1e3));
       const remainingSeconds = rotationSec - Math.floor(nowMs / 1e3) % rotationSec;
-      const rollingToken = import_crypto5.default.createHmac("sha256", session.secretToken).update(`${session.id}:${windowIndex}`).digest("hex").slice(0, 16);
-      const rollingPasscode = import_crypto5.default.createHmac("sha256", session.secretToken).update(`passcode:${session.id}:${windowIndex}`).digest("hex").slice(0, 6).toUpperCase();
+      const rollingToken = computeRollingQrToken(session.id, session.secretToken, windowIndex);
+      const rollingPasscode = computeRollingPasscode(session.id, session.secretToken, windowIndex);
       const qrPayload = JSON.stringify({
         sid: session.id,
         tok: rollingToken,
@@ -11679,7 +12554,7 @@ ${combinedContent}
         instId: session.instituteId
       });
       const attendees = instituteStore.getAttendanceRecordsForSession(sessionId);
-      const totalBatchStudents = instituteStore.getMembers().filter((m) => m.instituteId === instituteId && m.role === "institute_student" && Array.isArray(m.batchIds) && m.batchIds.includes(session.batchId)).length;
+      const totalBatchStudents = instituteStore.getMembers().filter((m) => m.instituteId === instituteId && m.role === "institute_student" && m.status !== "deleted" && Array.isArray(m.batchIds) && m.batchIds.includes(session.batchId)).length;
       return res.json({
         success: true,
         session,
@@ -11710,6 +12585,7 @@ ${combinedContent}
       if (!ended) {
         return res.status(404).json({ success: false, error: "Session not found." });
       }
+      await instituteStore.flushCriticalSync();
       return res.json({ success: true, session: ended, message: "Attendance session successfully ended." });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message || "Failed to end session." });
@@ -11770,22 +12646,157 @@ ${combinedContent}
         "institute_student"
       ]);
       if (!ctx) return;
+      if (ctx.effectiveRole === "institute_student" && ctx.member?.registeredFacePhoto) {
+        return res.status(403).json({
+          success: false,
+          error: "Your Face ID is already enrolled and locked. Contact your Institute Admin to reset it."
+        });
+      }
       const { facePhotoBase64 } = req.body;
-      if (!facePhotoBase64 || typeof facePhotoBase64 !== "string" || facePhotoBase64.length < 50) {
-        return res.status(400).json({ success: false, error: "Valid face selfie capture is required." });
+      if (!facePhotoBase64 || typeof facePhotoBase64 !== "string" || facePhotoBase64.length < 200) {
+        return res.status(400).json({ success: false, error: "Valid live face selfie capture is required." });
+      }
+      const enrollmentCheck = await verifyFaceEnrollmentWithAI(facePhotoBase64);
+      if (!enrollmentCheck.verified) {
+        return res.status(400).json({
+          success: false,
+          spoofDetected: Boolean(enrollmentCheck.spoofDetected),
+          error: enrollmentCheck.reason || "Face ID enrollment rejected. Please show your real live face clearly."
+        });
       }
       const targetMemberId = ctx.member?.id || ctx.userId;
       const updated = instituteStore.updateMemberFaceProfile(targetMemberId, facePhotoBase64);
       if (!updated) {
         return res.status(404).json({ success: false, error: "Student member record not found." });
       }
+      await instituteStore.flushCriticalSync();
       return res.json({
         success: true,
-        message: "Face ID successfully enrolled and linked to student account!",
+        message: "Face ID successfully verified, enrolled, and locked to your student account!",
         faceEnrolledAt: updated.faceEnrolledAt
       });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message || "Failed to enroll face." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/attendance/student/:memberId/reset-face", async (req, res) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      const resetMember = instituteStore.resetMemberFaceProfile(memberId);
+      if (!resetMember || resetMember.instituteId !== instituteId) {
+        return res.status(404).json({ success: false, error: "Student member record not found." });
+      }
+      await instituteStore.flushCriticalSync();
+      return res.json({
+        success: true,
+        message: `Face ID reset for ${resetMember.name}. Student will be asked to enroll live on next attendance.`
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to reset student Face ID." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/attendance/student/challenge", async (req, res) => {
+    try {
+      const { instituteId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      const { sessionId, token, passcode, studentLat, studentLng } = req.body;
+      if (!sessionId || !token && !passcode) {
+        return res.status(400).json({ success: false, error: "Session ID and live QR token or 6-character code are required." });
+      }
+      const session = instituteStore.getAttendanceSession(sessionId);
+      if (!session || session.instituteId !== instituteId) {
+        return res.status(404).json({ success: false, error: "Attendance session not found." });
+      }
+      const member = ctx.member;
+      const studentId = member ? member.id : ctx.userId;
+      if (ctx.effectiveRole === "institute_student" && member) {
+        const belongsToBatch = Array.isArray(member.batchIds) && member.batchIds.includes(session.batchId);
+        if (!belongsToBatch) {
+          return res.status(403).json({
+            success: false,
+            error: `You are not enrolled in batch "${session.batchName}". Attendance denied.`
+          });
+        }
+      }
+      if (!member?.registeredFacePhoto) {
+        return res.status(400).json({
+          success: false,
+          code: "FACE_NOT_ENROLLED",
+          error: "Please enroll your official Face ID before marking attendance."
+        });
+      }
+      const existingRecords = instituteStore.getAttendanceRecordsForSession(session.id);
+      const alreadyMarked = existingRecords.find((r) => r.studentId === studentId || r.studentId === ctx.userId);
+      if (alreadyMarked) {
+        return res.json({
+          success: true,
+          alreadyMarked: true,
+          message: "Your attendance is already marked for this session!",
+          record: alreadyMarked
+        });
+      }
+      const codeCheck = verifyStrictLiveSessionCode(session, token, passcode);
+      if (!codeCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          code: "EXPIRED_OR_INVALID_CODE",
+          error: codeCheck.error || "Invalid or Expired QR/Code! Please scan the current live screen."
+        });
+      }
+      if (studentLat === void 0 || studentLng === void 0 || isNaN(Number(studentLat)) || isNaN(Number(studentLng)) || !session.instituteLat || !session.instituteLng) {
+        return res.status(400).json({
+          success: false,
+          error: "Real GPS location is required to verify physical presence inside the classroom."
+        });
+      }
+      const distanceMeters = calculateDistanceMeters(
+        Number(studentLat),
+        Number(studentLng),
+        session.instituteLat,
+        session.instituteLng
+      );
+      if (distanceMeters > session.allowedRadiusMeters) {
+        return res.status(400).json({
+          success: false,
+          error: `Location Verification Failed! You are ${distanceMeters}m away from the classroom (Max: ${session.allowedRadiusMeters}m).`,
+          distanceMeters,
+          allowedRadiusMeters: session.allowedRadiusMeters
+        });
+      }
+      const challenge = pickRandomLivenessChallenge();
+      const signed = signLivenessChallenge({
+        sessionId: session.id,
+        instituteId,
+        studentId,
+        secretToken: session.secretToken,
+        challenge
+      });
+      return res.json({
+        success: true,
+        challengeToken: signed.token,
+        challenge: {
+          id: challenge.id,
+          instruction: challenge.instruction
+        },
+        expiresAt: signed.payload.expiresAt,
+        expiresInSeconds: 35,
+        distanceMeters
+      });
+    } catch (err) {
+      console.error("[Attendance] Challenge issue error:", err);
+      return res.status(500).json({ success: false, error: err.message || "Failed to initialize liveness challenge." });
     }
   });
   app2.post("/api/institute/:instituteId/attendance/student/verify", async (req, res) => {
@@ -11800,24 +12811,26 @@ ${combinedContent}
       if (!ctx) return;
       const {
         sessionId,
-        token,
-        passcode,
-        windowIndex,
+        challengeToken,
         studentLat,
         studentLng,
-        capturedFaceBase64,
-        verificationMethod = "dual_camera",
+        neutralFaceBase64,
+        challengeFaceBase64,
+        verificationMethod = "sequential_camera",
         deviceInfo
       } = req.body;
-      if (!sessionId || !token && !passcode) {
-        return res.status(400).json({ success: false, error: "Session ID and QR token or passcode are required." });
+      if (!sessionId || !challengeToken) {
+        return res.status(400).json({
+          success: false,
+          error: "Live liveness challenge verification is required. Please scan the live QR/code again."
+        });
       }
       const session = instituteStore.getAttendanceSession(sessionId);
       if (!session || session.instituteId !== instituteId) {
         return res.status(404).json({ success: false, error: "Attendance session not found." });
       }
-      if (session.status !== "active") {
-        return res.status(400).json({ success: false, error: "This attendance session has already ended." });
+      if (session.status !== "active" || session.expiresAt && new Date(session.expiresAt).getTime() < Date.now()) {
+        return res.status(400).json({ success: false, error: "This attendance session has already ended or expired." });
       }
       const member = ctx.member;
       const studentId = member ? member.id : ctx.userId;
@@ -11842,73 +12855,71 @@ ${combinedContent}
           record: alreadyMarked
         });
       }
-      const rotationSec = session.qrRotationIntervalSeconds || 15;
-      const currentWindow = Math.floor(Date.now() / (rotationSec * 1e3));
-      const candidateWindows = [currentWindow, currentWindow - 1, currentWindow + 1];
-      if (token) {
-        const validTokens = candidateWindows.map(
-          (w) => import_crypto5.default.createHmac("sha256", session.secretToken).update(`${session.id}:${w}`).digest("hex").slice(0, 16)
-        );
-        if (!validTokens.includes(token)) {
-          return res.status(400).json({
-            success: false,
-            error: "Invalid or Expired QR Code! Please point camera at the live teacher screen QR code."
-          });
-        }
-      } else if (passcode) {
-        const validPasscodes = candidateWindows.map(
-          (w) => import_crypto5.default.createHmac("sha256", session.secretToken).update(`passcode:${session.id}:${w}`).digest("hex").slice(0, 6).toUpperCase()
-        );
-        const cleanPass = String(passcode).replace(/[\s-]/g, "").toUpperCase();
-        if (!validPasscodes.includes(cleanPass)) {
-          return res.status(400).json({
-            success: false,
-            error: "Invalid or Expired Laptop Session Code! Please check the live code on the teacher screen."
-          });
-        }
-      }
-      let distanceMeters = 0;
-      if (studentLat !== void 0 && studentLng !== void 0 && session.instituteLat && session.instituteLng) {
-        distanceMeters = calculateDistanceMeters(
-          Number(studentLat),
-          Number(studentLng),
-          session.instituteLat,
-          session.instituteLng
-        );
-        if (distanceMeters > session.allowedRadiusMeters) {
-          return res.status(400).json({
-            success: false,
-            error: `Location Verification Failed! You are ${distanceMeters}m away from the classroom. Maximum allowed distance is ${session.allowedRadiusMeters}m. Proxies are strictly prohibited.`,
-            distanceMeters,
-            allowedRadiusMeters: session.allowedRadiusMeters
-          });
-        }
-      } else {
+      const challengeCheck = verifyLivenessChallengeToken({
+        token: challengeToken,
+        secretToken: session.secretToken,
+        expectedSessionId: session.id,
+        expectedInstituteId: instituteId,
+        expectedStudentId: studentId
+      });
+      if (!challengeCheck.valid || !challengeCheck.payload) {
         return res.status(400).json({
           success: false,
-          error: "GPS Location is required to verify physical presence inside the institute."
+          code: "CHALLENGE_INVALID_OR_EXPIRED",
+          error: challengeCheck.error || "Liveness challenge expired. Please scan the live QR/code again."
         });
       }
-      if (!capturedFaceBase64 || typeof capturedFaceBase64 !== "string" || capturedFaceBase64.length < 100) {
+      if (studentLat === void 0 || studentLng === void 0 || isNaN(Number(studentLat)) || isNaN(Number(studentLng)) || !session.instituteLat || !session.instituteLng) {
         return res.status(400).json({
           success: false,
-          error: "Front camera student face capture is required for anti-proxy verification."
+          error: "Real GPS Location is required to verify physical presence inside the institute."
+        });
+      }
+      const distanceMeters = calculateDistanceMeters(
+        Number(studentLat),
+        Number(studentLng),
+        session.instituteLat,
+        session.instituteLng
+      );
+      if (distanceMeters > session.allowedRadiusMeters) {
+        return res.status(400).json({
+          success: false,
+          error: `Location Verification Failed! You are ${distanceMeters}m away from the classroom (Max: ${session.allowedRadiusMeters}m).`,
+          distanceMeters,
+          allowedRadiusMeters: session.allowedRadiusMeters
         });
       }
       const registeredRefFace = member?.registeredFacePhoto;
-      const faceMatch = verifyFaceBiometrics(registeredRefFace, capturedFaceBase64);
+      if (!registeredRefFace) {
+        return res.status(400).json({
+          success: false,
+          code: "FACE_NOT_ENROLLED",
+          error: "Student Face ID is not enrolled. Please register your official Face ID first."
+        });
+      }
+      if (!neutralFaceBase64 || typeof neutralFaceBase64 !== "string" || !challengeFaceBase64 || typeof challengeFaceBase64 !== "string") {
+        return res.status(400).json({
+          success: false,
+          error: "Both live camera verification frames (straight + liveness action) are required."
+        });
+      }
+      markChallengeConsumed(challengeCheck.payload.challengeId, challengeCheck.payload.expiresAt);
+      const faceMatch = await verifyAttendanceFaceWithAI({
+        referenceBase64: registeredRefFace,
+        neutralBase64: neutralFaceBase64,
+        challengeBase64: challengeFaceBase64,
+        challengeInstruction: challengeCheck.payload.instruction
+      });
       if (!faceMatch.verified) {
         return res.status(400).json({
           success: false,
+          spoofDetected: Boolean(faceMatch.spoofDetected),
           error: faceMatch.reason || "Biometric Face Verification Failed! Camera face does not match student profile.",
           faceConfidenceScore: faceMatch.confidenceScore
         });
       }
-      if (!registeredRefFace && member) {
-        instituteStore.updateMemberFaceProfile(member.id, capturedFaceBase64);
-      }
       const record = {
-        id: `att-rec-${Date.now()}-${import_crypto5.default.randomBytes(4).toString("hex")}`,
+        id: `att-rec-${Date.now()}-${import_crypto6.default.randomBytes(4).toString("hex")}`,
         sessionId: session.id,
         instituteId,
         batchId: session.batchId,
@@ -11924,11 +12935,12 @@ ${combinedContent}
         distanceMeters,
         faceVerified: true,
         faceConfidenceScore: faceMatch.confidenceScore,
-        capturedFacePhotoUrl: capturedFaceBase64 ? capturedFaceBase64.slice(0, 500) + "..." : void 0,
+        capturedFacePhotoUrl: challengeFaceBase64.slice(0, 500) + "...",
         deviceInfo: deviceInfo || req.headers["user-agent"] || "Mobile Browser",
         ipAddress: req.ip || req.headers["x-forwarded-for"] || ""
       };
       const saved = instituteStore.recordAttendance(record);
+      await instituteStore.flushCriticalSync();
       let xpAwarded = 15;
       try {
         await awardUserXpAndStreak2(ctx.userId, 15, "attendance_punctuality", req, {
@@ -11943,6 +12955,7 @@ ${combinedContent}
         record: saved,
         distanceMeters,
         faceVerified: true,
+        faceConfidenceScore: faceMatch.confidenceScore,
         xpAwarded,
         message: "Attendance Verified & Marked Successfully! (+15 XP Punctuality Bonus)"
       });
@@ -12686,7 +13699,7 @@ function registerFolderRoutes(app2, deps) {
 }
 
 // src/server/routes/masterQuizRoutes.ts
-var import_crypto6 = __toESM(require("crypto"), 1);
+var import_crypto7 = __toESM(require("crypto"), 1);
 
 // src/server/services/roomLifecycleManager.ts
 var import_livekit_server_sdk = require("livekit-server-sdk");
@@ -12856,7 +13869,7 @@ function registerMasterQuizRoutes(app2, deps) {
   }
   async function persistMasterQuizRoom(roomState) {
     const persistentRoom = {
-      id: toUuid(roomState.code) || import_crypto6.default.randomUUID(),
+      id: toUuid(roomState.code) || import_crypto7.default.randomUUID(),
       roomCode: roomState.code,
       hostUserId: roomState.hostUserId,
       hostName: roomState.hostName,
@@ -12944,7 +13957,7 @@ function registerMasterQuizRoutes(app2, deps) {
     const { ownerId, roomCode, quizMode, questions, questionCount, sourceNoteIds = [] } = params;
     const createdAtIso = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAtIso = new Date(Date.now() + 15 * 24 * 60 * 60 * 1e3).toISOString();
-    const setRecordId = roomCode ? toUuid(roomCode) : import_crypto6.default.randomUUID();
+    const setRecordId = roomCode ? toUuid(roomCode) : import_crypto7.default.randomUUID();
     const record = {
       id: setRecordId,
       ownerId,
@@ -14390,7 +15403,7 @@ ${combinedContent}
 // src/server/routes/weakTopicsRoutes.ts
 var import_fs4 = __toESM(require("fs"), 1);
 var import_path4 = __toESM(require("path"), 1);
-var import_crypto7 = __toESM(require("crypto"), 1);
+var import_crypto8 = __toESM(require("crypto"), 1);
 var CANONICAL_EXPLANATIONS_FILE = import_path4.default.join(process.cwd(), "data", "canonical_weakpoint_explanations.json");
 var canonicalExplanationCache = /* @__PURE__ */ new Map();
 function loadCanonicalExplanationsFromDisk() {
@@ -14427,7 +15440,7 @@ function computeCanonicalExplanationKey(sourceType, questionOrCardText, correctA
   const cleanQ = (questionOrCardText || "").toLowerCase().replace(/\s+/g, " ").trim();
   const cleanA = (correctAnswer || "").toLowerCase().replace(/\s+/g, " ").trim();
   const raw = `${sourceType}:${cleanQ}::${cleanA}`;
-  return import_crypto7.default.createHash("sha256").update(raw).digest("hex");
+  return import_crypto8.default.createHash("sha256").update(raw).digest("hex");
 }
 loadCanonicalExplanationsFromDisk();
 function registerWeakTopicsRoutes(app2, deps) {
@@ -16092,7 +17105,7 @@ Return ONLY a valid JSON array of ${questionCount} questions. No markdown, no ba
     if (!noteId || !summaryText) {
       return res.status(400).json({ error: "Missing noteId or summaryText." });
     }
-    const resolvedIdempotencyKey = idempotencyKey || userId + ":" + noteId + ":" + import_crypto7.default.createHash("sha256").update(summaryText.trim()).digest("hex");
+    const resolvedIdempotencyKey = idempotencyKey || userId + ":" + noteId + ":" + import_crypto8.default.createHash("sha256").update(summaryText.trim()).digest("hex");
     console.log(`[SUMMARY_AUDIT] Starting analysis for user: ${userId}, note: ${noteId}`);
     let note = void 0;
     if (USE_SUPABASE3 && !userId.startsWith("guest-session-")) {
@@ -16391,7 +17404,7 @@ misconceptions=${(audit.misconceptions || []).length}`);
 }
 
 // src/server/routes/paymentRoutes.ts
-var import_crypto8 = __toESM(require("crypto"), 1);
+var import_crypto9 = __toESM(require("crypto"), 1);
 function registerPaymentRoutes(app2, deps) {
   const {
     useSupabase: USE_SUPABASE3,
@@ -16547,7 +17560,7 @@ function registerPaymentRoutes(app2, deps) {
       const buffer = Buffer.from(JSON.stringify(requestData));
       const base64Payload = buffer.toString("base64");
       const stringToSign = base64Payload + "/pg/v1/pay" + saltKey;
-      const sha256 = import_crypto8.default.createHash("sha256").update(stringToSign).digest("hex");
+      const sha256 = import_crypto9.default.createHash("sha256").update(stringToSign).digest("hex");
       const xVerify = sha256 + "###" + saltIndex;
       const response = await fetch("https://api.phonepe.com/apis/hermes/pg/v1/pay", {
         method: "POST",
@@ -16612,7 +17625,7 @@ function registerPaymentRoutes(app2, deps) {
     if (!merchantId || !saltKey) {
       return res.status(500).json({ error: "Payment gateway credentials are not configured on server." });
     }
-    const txnId = "TXN_" + Date.now() + "_" + import_crypto8.default.randomBytes(4).toString("hex");
+    const txnId = "TXN_" + Date.now() + "_" + import_crypto9.default.randomBytes(4).toString("hex");
     const amountInPaise = Math.round(finalPrice * 83.5 * 100);
     serverDb.registerPendingPaymentTxn({
       txnId,
@@ -16646,7 +17659,7 @@ function registerPaymentRoutes(app2, deps) {
     const buffer = Buffer.from(JSON.stringify(requestData));
     const base64Payload = buffer.toString("base64");
     const stringToSign = base64Payload + "/pg/v1/pay" + saltKey;
-    const sha256 = import_crypto8.default.createHash("sha256").update(stringToSign).digest("hex");
+    const sha256 = import_crypto9.default.createHash("sha256").update(stringToSign).digest("hex");
     const xVerify = sha256 + "###" + saltIndex;
     const gatewayUrl = isProd ? "https://api.phonepe.com/apis/hermes/pg/v1/pay" : "https://api-preprod.phonepe.com/apis/pg-sandbox/pg/v1/pay";
     try {
@@ -16694,7 +17707,7 @@ function registerPaymentRoutes(app2, deps) {
     const bufA = Buffer.from(a.toLowerCase().trim());
     const bufB = Buffer.from(b.toLowerCase().trim());
     if (bufA.length !== bufB.length) return false;
-    return import_crypto8.default.timingSafeEqual(bufA, bufB);
+    return import_crypto9.default.timingSafeEqual(bufA, bufB);
   }
   async function fulfillPaymentTransaction(pendingTxn, txnId) {
     const userId = pendingTxn.userId;
@@ -16752,7 +17765,7 @@ function registerPaymentRoutes(app2, deps) {
         }
         if (tierName !== "Free" && plan && plan.price > 0) {
           const subPayload = {
-            id: import_crypto8.default.randomUUID(),
+            id: import_crypto9.default.randomUUID(),
             user_id: userId,
             plan: tierName,
             status: "active",
@@ -16804,7 +17817,7 @@ function registerPaymentRoutes(app2, deps) {
         console.warn("[PHONEPE_WEBHOOK_REJECTED] PhonePe salt key is unconfigured on server.");
         return res.status(503).json({ success: false, error: "Payment gateway webhook secret unconfigured." });
       }
-      const expectedHash = import_crypto8.default.createHash("sha256").update(base64Response + saltKey).digest("hex");
+      const expectedHash = import_crypto9.default.createHash("sha256").update(base64Response + saltKey).digest("hex");
       if (!safeCompareHex(receivedHash, expectedHash) || receivedIndex !== saltIndex) {
         console.warn("[PHONEPE_WEBHOOK_REJECTED] Invalid X-VERIFY signature mismatch.");
         return res.status(401).json({ success: false, error: "Invalid signature." });
@@ -16897,7 +17910,7 @@ function registerPaymentRoutes(app2, deps) {
       try {
         const statusBaseUrl = pendingTxn.env === "production" ? "https://api.phonepe.com/apis/hermes" : "https://api-preprod.phonepe.com/apis/pg-sandbox";
         const statusPath = `/pg/v1/status/${pendingTxn.merchantId}/${txnId}`;
-        const sha256 = import_crypto8.default.createHash("sha256").update(statusPath + pendingTxn.saltKey).digest("hex");
+        const sha256 = import_crypto9.default.createHash("sha256").update(statusPath + pendingTxn.saltKey).digest("hex");
         const statusResp = await fetch(`${statusBaseUrl}${statusPath}`, {
           method: "GET",
           headers: {
@@ -19154,7 +20167,7 @@ function createSupabaseSchemaChecks(deps) {
 }
 
 // src/server/services/learningHelpers.ts
-var import_crypto9 = __toESM(require("crypto"), 1);
+var import_crypto10 = __toESM(require("crypto"), 1);
 var UNIVERSAL_QUIZ_QUALITY_PROMPT2 = `You are the assessment-generation engine for EliteLearnX, an AI-powered student learning platform. Generate high-quality, educationally valuable quizzes using ONLY the supplied Pass 1 generated notes as the authoritative source.
 
 1. SOURCE GROUNDING:
@@ -19477,7 +20490,7 @@ function createLearningHelpers(deps) {
         if (data.isCorrect === true || data.isFirstAttempt === false) {
           return null;
         }
-        const newId = import_crypto9.default.randomUUID();
+        const newId = import_crypto10.default.randomUUID();
         const insertPayload = {
           id: newId,
           user_id: userUuid,
@@ -19614,7 +20627,7 @@ function createLearningHelpers(deps) {
         const noteUuid = noteId ? toUuid(noteId) : null;
         const dueDate = new Date(Date.now() + 15 * 24 * 60 * 60 * 1e3).toISOString();
         await client.from("revision_reminders").insert({
-          id: import_crypto9.default.randomUUID(),
+          id: import_crypto10.default.randomUUID(),
           user_id: userUuid,
           note_id: noteUuid,
           note_title: noteTitle || "Study Material",
@@ -20256,601 +21269,6 @@ function validateUploadBufferSignature(buf, ext) {
   }
   return { ok: false, error: `Unsupported upload type.` };
 }
-
-// src/server/services/aiProviders.ts
-var import_genai = require("@google/genai");
-var aiTestSimulation = null;
-var aiClient = null;
-function getGeminiClient(customKey) {
-  const apiConfig = serverDb.getApi();
-  let dbKey = null;
-  try {
-    const keys = serverDb.getGeminiKeys();
-    const activeKeys = keys.filter((k) => k.enabled && k.key && k.key.trim().length > 0);
-    const nonCoolingPrimary = activeKeys.find((k) => k.role === "primary" && !isKeyInCooldown(k.id));
-    const nonCoolingBackup = activeKeys.find((k) => !isKeyInCooldown(k.id));
-    const chosenKey = nonCoolingPrimary || nonCoolingBackup || activeKeys.find((k) => k.role === "primary") || activeKeys[0];
-    if (chosenKey) {
-      dbKey = chosenKey.key.trim();
-    }
-  } catch (dbErr) {
-    console.error("Failed to read geminiKeys from serverDb:", dbErr);
-  }
-  const apiKey = customKey || (apiConfig.useCustomKey ? apiConfig.geminiKey : null) || dbKey || process.env.GEMINI_API_KEY_PRIMARY || process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured. Please register a key in the Secrets panel or modern Admin controls.");
-  }
-  if (!aiClient || aiClient.apiKey !== apiKey) {
-    aiClient = new import_genai.GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build"
-        }
-      }
-    });
-    aiClient.apiKey = apiKey;
-  }
-  return aiClient;
-}
-async function generateWithTimeout(promise, timeoutMs = 45e3, label = "AI request") {
-  let timer;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      const err = new Error(`${label} timed out after ${timeoutMs}ms`);
-      err.status = 504;
-      reject(err);
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([promise, timeoutPromise]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-async function generateGeminiQueued(params, timeoutMs = 45e3, label = "Gemini API", priority = "normal") {
-  if (!aiCircuitBreaker.canAttempt("gemini")) {
-    throw new Error("Gemini service temporarily paused by circuit breaker after repeated failures. Please retry shortly.");
-  }
-  return aiQueue.enqueue(async () => {
-    try {
-      if (aiTestSimulation?.enabled) {
-        if (aiTestSimulation.latencyMs) {
-          await new Promise((resolve) => setTimeout(resolve, aiTestSimulation.latencyMs));
-        }
-        if (aiTestSimulation.failProvider === "gemini" || aiTestSimulation.failProvider === "all") {
-          const simErr = new Error(`Simulated Gemini HTTP ${aiTestSimulation.failStatus || 503}`);
-          simErr.status = aiTestSimulation.failStatus || 503;
-          throw simErr;
-        }
-        aiCircuitBreaker.recordSuccess("gemini");
-        return { text: aiTestSimulation.responseText || JSON.stringify(aiTestSimulation.responseJson || { ok: true }) };
-      }
-      const gemini = getGeminiClient();
-      const result = await generateWithTimeout(gemini.models.generateContent(params), timeoutMs, label);
-      aiCircuitBreaker.recordSuccess("gemini");
-      return result;
-    } catch (err) {
-      const msg = String(err?.message || err || "");
-      const isAuthIssue = msg.includes("401") || msg.includes("UNAUTHENTICATED") || msg.includes("API key");
-      if (!isAuthIssue) {
-        aiCircuitBreaker.recordFailure("gemini");
-      }
-      throw err;
-    }
-  }, { priority, label, provider: "gemini" });
-}
-function classifyGeminiCallError(err) {
-  const errStr = String(err?.message || err || "").toLowerCase();
-  const status = err?.status || err?.statusCode || err?.response?.status || 0;
-  const isQuota = status === 429 || errStr.includes("429") || errStr.includes("quota") || errStr.includes("rate limit") || errStr.includes("exhausted");
-  const isOverload = status === 503 || status === 500 || status === 502 || status === 504 || errStr.includes("503") || errStr.includes("500") || errStr.includes("502") || errStr.includes("504") || errStr.includes("overload") || errStr.includes("unavailable") || errStr.includes("high demand") || errStr.includes("busy") || errStr.includes("model is currently experiencing high demand");
-  const isTimeout = errStr.includes("timed out") || errStr.includes("timeout") || errStr.includes("etimedout");
-  const isAuthOrUnsupported = status === 400 || status === 401 || status === 403 || status === 404 || errStr.includes("400") || errStr.includes("401") || errStr.includes("403") || errStr.includes("404") || errStr.includes("unauthenticated") || errStr.includes("permission") || errStr.includes("not found") || errStr.includes("unsupported") || errStr.includes("invalid model") || errStr.includes("not supported");
-  return { isQuota, isOverload: isOverload || isTimeout, isAuthOrUnsupported, status };
-}
-async function generateContentWithFallbackAndRotation(params) {
-  if (isAiEmergencyPaused().paused) {
-    const pauseErr = new Error(isAiEmergencyPaused().reason || "AI generation is temporarily paused for maintenance. Please retry shortly.");
-    pauseErr.status = 503;
-    pauseErr.code = "AI_EMERGENCY_PAUSED";
-    pauseErr.retryAfterSeconds = 30;
-    throw pauseErr;
-  }
-  if (!params.bypassCircuit && !aiCircuitBreaker.canAttempt("gemini")) {
-    const circuitErr = new Error("Gemini circuit breaker is temporarily open; routing to fallback provider.");
-    circuitErr.status = 503;
-    circuitErr.code = "GEMINI_CIRCUIT_OPEN";
-    throw circuitErr;
-  }
-  let circuitOutcomeRecorded = false;
-  try {
-    const keys = serverDb.getGeminiKeys();
-    const activeKeys = keys.filter((k) => k.enabled && k.key && k.key.trim().length > 0);
-    if (activeKeys.length === 0 && !aiTestSimulation?.enabled) {
-      console.error("GEMINI_ALL_KEYS_FAILED - No active keys found");
-      throw new Error("No active Gemini API keys are configured in the system.");
-    }
-    const orderedKeys = activeKeys.length > 0 ? [...activeKeys].sort((a, b) => {
-      const aCooling = isKeyInCooldown(a.id);
-      const bCooling = isKeyInCooldown(b.id);
-      if (!aCooling && bCooling) return -1;
-      if (aCooling && !bCooling) return 1;
-      if (a.health === "healthy" && b.health !== "healthy") return -1;
-      if (a.health !== "healthy" && b.health === "healthy") return 1;
-      if (a.role === "primary" && b.role !== "primary") return -1;
-      if (a.role !== "primary" && b.role === "primary") return 1;
-      return (a.errorCount || 0) - (b.errorCount || 0);
-    }) : [{ id: "sim-key", name: "SimulatedKey", key: "sim", role: "primary", enabled: true, health: "healthy", requestCount: 0, errorCount: 0 }];
-    const minCooldownMs = getShortestKeyCooldownRemainingMs(orderedKeys.map((k) => k.id));
-    if (minCooldownMs > 2500) {
-      const cooldownErr = new Error(`All Gemini keys are currently in quota cooldown (${Math.ceil(minCooldownMs / 1e3)}s remaining); routing to fallback provider.`);
-      cooldownErr.status = 429;
-      cooldownErr.code = "GEMINI_ALL_KEYS_COOLING_DOWN";
-      throw cooldownErr;
-    } else if (minCooldownMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, minCooldownMs + 50));
-    }
-    const prohibitedModels = ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-pro", "gemini-2.0-pro", "gemini-3.8-flash"];
-    const validDefaults = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
-    const candidateModels = [];
-    if (params.model && !prohibitedModels.includes(params.model)) {
-      candidateModels.push(params.model);
-    }
-    for (const m of validDefaults) {
-      if (!candidateModels.includes(m)) {
-        candidateModels.push(m);
-      }
-    }
-    let lastError = null;
-    let transientFailures = 0;
-    for (const modelToUse of candidateModels) {
-      const maxAttempts = Math.min(3, orderedKeys.length);
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const keyConfig = orderedKeys[(attempt - 1) % orderedKeys.length];
-        const keyIndexInDb = keys.findIndex((k) => k.id === keyConfig.id);
-        const apiKeyValue = keyConfig.key.trim();
-        if (attempt > 1) {
-          const delayMs = computeBackoffMs(attempt, 500, 3500);
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
-        const paramsToUse = { model: modelToUse, contents: params.contents };
-        const client = new import_genai.GoogleGenAI({
-          apiKey: apiKeyValue,
-          httpOptions: {
-            headers: {
-              "User-Agent": "aistudio-build"
-            }
-          }
-        });
-        try {
-          if (keyIndexInDb !== -1) {
-            keys[keyIndexInDb].requestCount++;
-            keys[keyIndexInDb].lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
-          }
-          const effectiveTimeout = params.timeoutMs || 6e4;
-          const response = await aiQueue.enqueue(
-            async () => {
-              if (aiTestSimulation?.enabled) {
-                if (aiTestSimulation.latencyMs) {
-                  await new Promise((resolve) => setTimeout(resolve, aiTestSimulation.latencyMs));
-                }
-                if (aiTestSimulation.failProvider === "gemini" || aiTestSimulation.failProvider === "all") {
-                  const simErr = new Error(`Simulated Gemini HTTP ${aiTestSimulation.failStatus || 503}`);
-                  simErr.status = aiTestSimulation.failStatus || 503;
-                  throw simErr;
-                }
-                return { text: aiTestSimulation.responseText || JSON.stringify(aiTestSimulation.responseJson || { ok: true }) };
-              }
-              return generateWithTimeout(
-                client.models.generateContent(paramsToUse),
-                effectiveTimeout,
-                `Gemini(${modelToUse})`
-              );
-            },
-            { priority: params.priority || "normal", label: `gemini:${modelToUse}`, provider: "gemini" }
-          );
-          clearKeyCooldown(keyConfig.id);
-          aiCircuitBreaker.recordSuccess("gemini");
-          circuitOutcomeRecorded = true;
-          if (keyIndexInDb !== -1) {
-            keys[keyIndexInDb].health = "healthy";
-          }
-          return response;
-        } catch (err) {
-          if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL" || err?.code === "PROVIDER_RPM_SATURATED") {
-            circuitOutcomeRecorded = true;
-            throw err;
-          }
-          lastError = err;
-          const errInfo = classifyGeminiCallError(err);
-          const statusReport = errInfo.status ? `HTTP ${errInfo.status}` : "Network/Timeout error";
-          console.warn(`[Gemini Fallback] Model: ${modelToUse}, Attempt: ${attempt}/${maxAttempts}, Status: ${statusReport}, Reason: ${err?.message || err}`);
-          if (errInfo.isQuota) {
-            transientFailures++;
-            const cooldownMs = recordKeyQuotaCooldown(keyConfig.id);
-            console.warn(`[Gemini Cooldown] Key "${keyConfig.name}" placed in ${Math.round(cooldownMs / 1e3)}s cooldown after 429.`);
-          } else if (errInfo.isOverload) {
-            transientFailures++;
-          }
-          if (keyIndexInDb !== -1) {
-            keys[keyIndexInDb].errorCount++;
-            if (errInfo.isQuota) {
-              keys[keyIndexInDb].health = "quota_exceeded";
-            } else if (errInfo.isAuthOrUnsupported) {
-              keys[keyIndexInDb].health = "error";
-            }
-          }
-          if (errInfo.isAuthOrUnsupported) {
-            break;
-          }
-          if (errInfo.isOverload && attempt >= maxAttempts) {
-            break;
-          }
-        }
-      }
-    }
-    if (transientFailures > 0) {
-      aiCircuitBreaker.recordFailure("gemini");
-      circuitOutcomeRecorded = true;
-    }
-    const errorObj = new Error("AI service is temporarily busy or unavailable across all model versions. Please retry shortly.");
-    errorObj.status = 503;
-    errorObj.code = "GEMINI_TEMPORARILY_UNAVAILABLE";
-    throw lastError || errorObj;
-  } finally {
-    if (!params.bypassCircuit && !circuitOutcomeRecorded) {
-      aiCircuitBreaker.recordFailure("gemini");
-    }
-  }
-}
-async function invokeExternalProviderCompletion(opts) {
-  const { provider, model, prompt, messages, timeoutMs, maxTokens, temperature = 0.3, priority = "normal" } = opts;
-  const payloadMessages = messages && messages.length > 0 ? messages : [{ role: "user", content: prompt || "" }];
-  try {
-    return await aiQueue.enqueueWithRetry(
-      async () => {
-        if (aiTestSimulation?.enabled) {
-          if (aiTestSimulation.latencyMs) {
-            await new Promise((resolve) => setTimeout(resolve, aiTestSimulation.latencyMs));
-          }
-          if (aiTestSimulation.failProvider === provider.providerKey || aiTestSimulation.failProvider === "all") {
-            const simErr = new Error(`Simulated ${provider.name} HTTP ${aiTestSimulation.failStatus || 503}`);
-            simErr.status = aiTestSimulation.failStatus || 503;
-            throw simErr;
-          }
-          aiCircuitBreaker.recordSuccess(provider.providerKey);
-          return aiTestSimulation.responseText || JSON.stringify(aiTestSimulation.responseJson || { ok: true, simulatedProvider: provider.name });
-        }
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          const resApi = await fetch(provider.url, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": `Bearer ${provider.apiKey}`
-            },
-            body: JSON.stringify({
-              model,
-              messages: payloadMessages,
-              temperature,
-              max_tokens: maxTokens
-            }),
-            signal: controller.signal
-          });
-          if (!resApi.ok) {
-            const errText = await resApi.text();
-            const err = new Error(`HTTP ${resApi.status}: ${errText}`);
-            err.status = resApi.status;
-            throw err;
-          }
-          const data = await resApi.json();
-          const rawText = data?.choices?.[0]?.message?.content;
-          if (!rawText) {
-            throw new Error("Empty content returned from choices");
-          }
-          aiCircuitBreaker.recordSuccess(provider.providerKey);
-          return rawText;
-        } finally {
-          clearTimeout(timeoutId);
-        }
-      },
-      {
-        priority,
-        label: `${provider.providerKey}:${model}`,
-        provider: provider.providerKey,
-        estimatedTokens: Math.min(maxTokens, 2500),
-        maxRetries: 2,
-        baseDelayMs: 450,
-        maxDelayMs: 2500,
-        shouldRetry: (err) => {
-          if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") return false;
-          return isRetryableAiError(err);
-        },
-        onRetry: (err, attempt, delayMs) => {
-          console.warn(`[AI_RETRY_QUEUE] ${provider.name} (${model}) attempt ${attempt} failed (${err?.message || err}); retrying in ${delayMs}ms...`);
-        }
-      }
-    );
-  } catch (err) {
-    if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") {
-      throw err;
-    }
-    const status = err?.status || err?.statusCode || 0;
-    if (status === 0 || status === 429 || status >= 500 || isRetryableAiError(err)) {
-      aiCircuitBreaker.recordFailure(provider.providerKey);
-    }
-    throw err;
-  }
-}
-async function generateContentWithAllFallbacks(params) {
-  if (isAiEmergencyPaused().paused) {
-    const pauseErr = new Error(isAiEmergencyPaused().reason || "AI generation is temporarily paused for maintenance. Please retry shortly.");
-    pauseErr.status = 503;
-    pauseErr.code = "AI_EMERGENCY_PAUSED";
-    pauseErr.retryAfterSeconds = 30;
-    throw pauseErr;
-  }
-  try {
-    const geminiModel = params.model || "gemini-3.5-flash-lite";
-    const geminiRes = await generateContentWithFallbackAndRotation({
-      model: geminiModel,
-      contents: params.contents,
-      priority: params.priority
-    });
-    if (geminiRes && geminiRes.text) {
-      return { text: geminiRes.text, provider: "Gemini" };
-    }
-  } catch (geminiErr) {
-    if (geminiErr?.code === "AI_EMERGENCY_PAUSED" || geminiErr?.code === "AI_QUEUE_FULL") {
-      throw geminiErr;
-    }
-    console.warn("[Gemini Fallback Exhausted] Gemini failed, advancing seamlessly to fallback cascade:", geminiErr?.message || geminiErr);
-  }
-  const externalProviders = [
-    {
-      providerKey: "nvidia",
-      name: "NVIDIA",
-      apiKey: process.env.NVIDIA_API_KEY || (aiTestSimulation?.enabled ? "sim-nvidia" : void 0),
-      url: "https://integrate.api.nvidia.com/v1/chat/completions",
-      models: [
-        "meta/llama-3.3-70b-instruct",
-        "meta/llama-3.2-11b-vision-instruct",
-        "poolside/laguna-xs-2.1"
-      ]
-    },
-    {
-      providerKey: "groq",
-      name: "Groq",
-      apiKey: process.env.GROQ_API_KEY || (aiTestSimulation?.enabled ? "sim-groq" : void 0),
-      url: "https://api.groq.com/openai/v1/chat/completions",
-      models: [
-        "llama-3.3-70b-versatile",
-        "qwen/qwen3.8-27b",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b"
-      ]
-    }
-  ];
-  for (const provider of externalProviders) {
-    if (!provider.apiKey || !provider.apiKey.trim()) {
-      continue;
-    }
-    if (!aiCircuitBreaker.canAttempt(provider.providerKey)) {
-      continue;
-    }
-    for (const model of provider.models) {
-      try {
-        const timeoutMs = provider.name === "NVIDIA" ? 15e3 : 2e4;
-        const rawText = await invokeExternalProviderCompletion({
-          provider,
-          model,
-          prompt: params.contents,
-          timeoutMs,
-          maxTokens: 4096,
-          priority: params.priority
-        });
-        if (rawText && rawText.trim().length > 50) {
-          return { text: rawText, provider: provider.name };
-        }
-      } catch (err) {
-        if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") {
-          throw err;
-        }
-        console.warn(`[PROVIDER_FAILED] ${provider.name} (${model}):`, err.message || err);
-      }
-    }
-  }
-  console.error("AI_ALL_PROVIDERS_FAILED");
-  const failureErr = new Error("AI servers are busy right now across all available providers. Please try again in a few minutes.");
-  failureErr.status = 503;
-  failureErr.code = "AI_ALL_PROVIDERS_FAILED";
-  throw failureErr;
-}
-function tryRepairAndParseJSON(rawText) {
-  let cleaned = rawText.trim();
-  cleaned = cleaned.replace(/```json/gi, "").replace(/```/g, "").trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch (err) {
-    console.log("[JSON_REPAIR_ATTEMPT] Failed initial parse, trying repair.");
-  }
-  try {
-    const firstBrace = cleaned.indexOf("{");
-    const firstBracket = cleaned.indexOf("[");
-    let startIdx = -1;
-    let endIdx = -1;
-    if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
-      startIdx = firstBracket;
-      endIdx = cleaned.lastIndexOf("]");
-    } else if (firstBrace !== -1) {
-      startIdx = firstBrace;
-      endIdx = cleaned.lastIndexOf("}");
-    }
-    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-      const candidate = cleaned.slice(startIdx, endIdx + 1);
-      return JSON.parse(candidate);
-    }
-  } catch (repairErr) {
-    console.log("[JSON_REPAIR_FAILED] Simple repair attempt 1 failed:", repairErr);
-  }
-  try {
-    let fixed = cleaned;
-    fixed = fixed.replace(/,\s*([\]}])/g, "$1");
-    const openBrackets = (fixed.match(/\[/g) || []).length;
-    const closeBrackets = (fixed.match(/\]/g) || []).length;
-    const openBraces = (fixed.match(/\{/g) || []).length;
-    const closeBraces = (fixed.match(/\}/g) || []).length;
-    if (openBrackets > closeBrackets) {
-      fixed += "]".repeat(openBrackets - closeBrackets);
-    }
-    if (openBraces > closeBraces) {
-      fixed += "}".repeat(openBraces - closeBraces);
-    }
-    return JSON.parse(fixed);
-  } catch (repairErr2) {
-    console.log("[JSON_REPAIR_FAILED] Simple repair attempt 2 failed:", repairErr2);
-  }
-  throw new Error("JSON could not be repaired or parsed.");
-}
-async function generateWithProviderFallback(params) {
-  if (isAiEmergencyPaused().paused) {
-    const pauseErr = new Error(isAiEmergencyPaused().reason || "AI generation is temporarily paused for maintenance. Please retry shortly.");
-    pauseErr.status = 503;
-    pauseErr.code = "AI_EMERGENCY_PAUSED";
-    pauseErr.retryAfterSeconds = 30;
-    throw pauseErr;
-  }
-  if (params.feature === "quiz") {
-    console.log("QUIZ_AI_FALLBACK_STARTED");
-  } else if (params.feature === "flashcard") {
-    console.log("FLASHCARD_AI_FALLBACK_STARTED");
-  } else if (params.feature === "mindmap") {
-    console.log("MINDMAP_AI_FALLBACK_STARTED");
-  } else if (params.feature === "learn_course") {
-    console.log("LEARN_COURSE_AI_FALLBACK_STARTED");
-  }
-  const providers = [
-    {
-      providerKey: "nvidia",
-      name: "NVIDIA",
-      apiKey: process.env.NVIDIA_API_KEY || (aiTestSimulation?.enabled ? "sim-nvidia" : void 0),
-      url: "https://integrate.api.nvidia.com/v1/chat/completions",
-      models: [
-        "meta/llama-3.2-11b-vision-instruct",
-        "poolside/laguna-xs-2.1"
-      ]
-    },
-    {
-      providerKey: "groq",
-      name: "Groq",
-      apiKey: process.env.GROQ_API_KEY || (aiTestSimulation?.enabled ? "sim-groq" : void 0),
-      url: "https://api.groq.com/openai/v1/chat/completions",
-      models: [
-        "qwen/qwen3.8-27b",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "allam-2-7b"
-      ]
-    }
-  ];
-  let parsedJsonResult = null;
-  let successProviderName = null;
-  try {
-    const fastModel = "gemini-3.5-flash-lite";
-    console.log("PROVIDER_SELECTED", "Gemini", fastModel);
-    const response = await generateContentWithFallbackAndRotation({
-      model: fastModel,
-      contents: params.prompt,
-      timeoutMs: params.feature === "learn_course" ? 6e4 : 3e4
-    });
-    const rawText = response.text || "";
-    parsedJsonResult = tryRepairAndParseJSON(rawText);
-    if (parsedJsonResult) {
-      successProviderName = "Gemini";
-    }
-  } catch (geminiErr) {
-    if (geminiErr?.code === "AI_EMERGENCY_PAUSED" || geminiErr?.code === "AI_QUEUE_FULL") {
-      throw geminiErr;
-    }
-    console.warn(`[Gemini Fast Engine] Primary generation attempt failed for ${params.feature}, advancing to secondary fallback:`, geminiErr?.message || geminiErr);
-  }
-  if (!parsedJsonResult) {
-    for (const provider of providers) {
-      if (!provider.apiKey || !provider.apiKey.trim()) {
-        continue;
-      }
-      if (!aiCircuitBreaker.canAttempt(provider.providerKey)) {
-        console.log("CIRCUIT_OPEN_SKIPPED", provider.name);
-        continue;
-      }
-      let providerSucceeded = false;
-      for (const model of provider.models) {
-        console.log("PROVIDER_SELECTED", provider.name, model);
-        try {
-          const timeoutMs = params.feature === "learn_course" ? 3e4 : 12e3;
-          const maxTokens = params.feature === "learn_course" || params.feature === "flashcard" || params.feature === "quiz" || params.feature === "mindmap" ? 8192 : 4096;
-          const rawText = await invokeExternalProviderCompletion({
-            provider,
-            model,
-            prompt: params.prompt,
-            timeoutMs,
-            maxTokens
-          });
-          try {
-            parsedJsonResult = tryRepairAndParseJSON(rawText);
-            providerSucceeded = true;
-            successProviderName = provider.name;
-            break;
-          } catch (repairErr) {
-            console.log("PROVIDER_FAILED", provider.name, `JSON Parsing failed: ${repairErr.message}`);
-            throw repairErr;
-          }
-        } catch (err) {
-          if (err?.code === "AI_EMERGENCY_PAUSED" || err?.code === "AI_QUEUE_FULL") {
-            throw err;
-          }
-          console.log("PROVIDER_FAILED", provider.name, err.message || err);
-        }
-      }
-      if (providerSucceeded && parsedJsonResult) {
-        break;
-      }
-    }
-  }
-  if (!parsedJsonResult) {
-    console.log("EMERGENCY_GEMINI_USED");
-    const emergencyModel = "gemini-3.1-flash-lite";
-    console.log("PROVIDER_SELECTED", "Gemini", emergencyModel);
-    try {
-      const response = await generateContentWithFallbackAndRotation({
-        model: emergencyModel,
-        contents: params.prompt,
-        timeoutMs: params.feature === "learn_course" ? 6e4 : 3e4,
-        bypassCircuit: true
-      });
-      const rawText = response.text || "";
-      parsedJsonResult = tryRepairAndParseJSON(rawText);
-      if (parsedJsonResult) {
-        successProviderName = "Gemini";
-      }
-    } catch (err) {
-      console.log("PROVIDER_FAILED", "Gemini", err.message || err);
-    }
-  }
-  if (parsedJsonResult) {
-    return {
-      provider: successProviderName,
-      data: parsedJsonResult
-    };
-  } else {
-    console.log("AI_ALL_PROVIDERS_FAILED");
-    throw new Error("AI servers are busy right now. Please try again in a few minutes.");
-  }
-}
-var activePromises = /* @__PURE__ */ new Map();
-var activeFlashcardGenerations = /* @__PURE__ */ new Set();
 
 // src/server/routes/extractionAndChatRoutes.ts
 async function getPDFParse() {
@@ -22051,7 +22469,7 @@ ${pdfContext}`;
 }
 
 // src/server/routes/gamificationRoutes.ts
-var import_crypto10 = __toESM(require("crypto"), 1);
+var import_crypto11 = __toESM(require("crypto"), 1);
 var import_fs6 = __toESM(require("fs"), 1);
 var import_path5 = __toESM(require("path"), 1);
 function registerGamificationRoutes(app2, deps) {
@@ -22224,7 +22642,7 @@ function registerGamificationRoutes(app2, deps) {
       return () => {
       };
     }
-    const safeId = import_crypto10.default.createHash("sha256").update(resourceId).digest("hex").substring(0, 24);
+    const safeId = import_crypto11.default.createHash("sha256").update(resourceId).digest("hex").substring(0, 24);
     const lockDir = import_path5.default.join(process.cwd(), "data", "locks", `lock_${safeId}`);
     try {
       import_fs6.default.mkdirSync(import_path5.default.dirname(lockDir), { recursive: true });
@@ -27666,7 +28084,7 @@ function formatLineText(text) {
 }
 
 // src/server/services/supabasePersist.ts
-var import_crypto11 = __toESM(require("crypto"), 1);
+var import_crypto12 = __toESM(require("crypto"), 1);
 function createSupabasePersist(deps) {
   const { useSupabase: USE_SUPABASE3, generateId: generateId2, ensureUserInSupabase: ensureUserInSupabase2 } = deps;
   function addJobToDb2(job) {
@@ -28183,7 +28601,7 @@ function createSupabasePersist(deps) {
       }
     } else {
       const { error: inErr } = await client.from("flashcard_progress").insert({
-        id: import_crypto11.default.randomUUID(),
+        id: import_crypto12.default.randomUUID(),
         user_id: userUuid,
         set_id: setUuid,
         card_index: cardIndex,
@@ -32059,7 +32477,7 @@ function registerAuthRoutes(app2, deps) {
 }
 
 // src/server/routes/notesRoutes.ts
-var import_crypto12 = __toESM(require("crypto"), 1);
+var import_crypto13 = __toESM(require("crypto"), 1);
 var import_fs7 = __toESM(require("fs"), 1);
 var import_path7 = __toESM(require("path"), 1);
 
@@ -32830,7 +33248,7 @@ ${step1Notes}
       }
       job.videoTitle = finalNoteTitle;
       job.source_name = finalNoteTitle;
-      const finalNoteId = import_crypto12.default.randomUUID();
+      const finalNoteId = import_crypto13.default.randomUUID();
       const finalNote = {
         id: finalNoteId,
         userId: job.userId,
@@ -33015,7 +33433,7 @@ noteId=${job.noteId}`);
     }
     let videoId = "";
     if (finalExtractedText) {
-      const textHash = import_crypto12.default.createHash("sha256").update((finalExtractedText || finalVideoTitle || "").trim()).digest("hex").substring(0, 16);
+      const textHash = import_crypto13.default.createHash("sha256").update((finalExtractedText || finalVideoTitle || "").trim()).digest("hex").substring(0, 16);
       videoId = "text-source-" + textHash;
     } else {
       if (!youtubeUrl || youtubeUrl === "text-source") {
@@ -34045,7 +34463,7 @@ noteId=${noteId}`);
 }
 
 // src/server/services/supabaseUserSync.ts
-var import_crypto13 = __toESM(require("crypto"), 1);
+var import_crypto14 = __toESM(require("crypto"), 1);
 function createSupabaseUserSync(deps) {
   const { useSupabase: USE_SUPABASE3, isAdmin: isAdmin2 } = deps;
   const ensuredUserCache = /* @__PURE__ */ new Map();
@@ -34160,7 +34578,7 @@ function createSupabaseUserSync(deps) {
         }).eq("id", existing.id);
       } else if (cleanEmail) {
         await client.from("users").insert({
-          id: targetUuid || import_crypto13.default.randomUUID(),
+          id: targetUuid || import_crypto14.default.randomUUID(),
           email: cleanEmail,
           name: name || "User",
           tier: "Free",

@@ -35,7 +35,17 @@ import type {
   AttendanceSession,
   AttendanceRecord
 } from './instituteTypes';
-import { verifyFaceBiometrics } from '../utils/faceBiometrics';
+import {
+  computeRollingQrToken,
+  computeRollingPasscode,
+  verifyStrictLiveSessionCode,
+  pickRandomLivenessChallenge,
+  signLivenessChallenge,
+  verifyLivenessChallengeToken,
+  markChallengeConsumed,
+  verifyFaceEnrollmentWithAI,
+  verifyAttendanceFaceWithAI
+} from '../utils/faceBiometrics';
 
 export interface InstituteRouterDependencies {
   getAuthUserId: (req: any) => Promise<string | null>;
@@ -7605,6 +7615,7 @@ ${combinedContent}
       };
 
       const saved = instituteStore.createAttendanceSession(session);
+      await instituteStore.flushCriticalSync();
       return res.json({ success: true, session: saved });
     } catch (err: any) {
       console.error('[Attendance] Start session error:', err);
@@ -7634,25 +7645,14 @@ ${combinedContent}
         session.status = 'ended';
       }
 
-      const rotationSec = session.qrRotationIntervalSeconds || 15;
+      const rotationSec = Math.max(10, Math.min(60, Number(session.qrRotationIntervalSeconds || 15)));
       const nowMs = Date.now();
       const windowIndex = Math.floor(nowMs / (rotationSec * 1000));
       const remainingSeconds = rotationSec - (Math.floor(nowMs / 1000) % rotationSec);
 
-      // Compute rolling HMAC token
-      const rollingToken = crypto
-        .createHmac('sha256', session.secretToken)
-        .update(`${session.id}:${windowIndex}`)
-        .digest('hex')
-        .slice(0, 16);
-
-      // Compute 6-character rotating passcode for Laptop / Desktop users
-      const rollingPasscode = crypto
-        .createHmac('sha256', session.secretToken)
-        .update(`passcode:${session.id}:${windowIndex}`)
-        .digest('hex')
-        .slice(0, 6)
-        .toUpperCase();
+      // Compute rolling HMAC token & 6-character rotating passcode for currentWindow
+      const rollingToken = computeRollingQrToken(session.id, session.secretToken, windowIndex);
+      const rollingPasscode = computeRollingPasscode(session.id, session.secretToken, windowIndex);
 
       const qrPayload = JSON.stringify({
         sid: session.id,
@@ -7667,7 +7667,7 @@ ${combinedContent}
       const attendees = instituteStore.getAttendanceRecordsForSession(sessionId);
       const totalBatchStudents = instituteStore
         .getMembers()
-        .filter(m => m.instituteId === instituteId && m.role === 'institute_student' && Array.isArray(m.batchIds) && m.batchIds.includes(session.batchId))
+        .filter(m => m.instituteId === instituteId && m.role === 'institute_student' && m.status !== 'deleted' && Array.isArray(m.batchIds) && m.batchIds.includes(session.batchId))
         .length;
 
       return res.json({
@@ -7703,6 +7703,7 @@ ${combinedContent}
       if (!ended) {
         return res.status(404).json({ success: false, error: 'Session not found.' });
       }
+      await instituteStore.flushCriticalSync();
 
       return res.json({ success: true, session: ended, message: 'Attendance session successfully ended.' });
     } catch (err: any) {
@@ -7767,7 +7768,7 @@ ${combinedContent}
     }
   });
 
-  // 4B. Student: Enroll One-Time Biometric Face ID
+  // 4B. Student: Enroll One-Time Biometric Face ID (Locked once enrolled + AI Anti-Spoof Checked)
   app.post('/api/institute/:instituteId/attendance/student/enroll-face', async (req: Request, res: Response) => {
     try {
       const { instituteId } = req.params;
@@ -7779,9 +7780,25 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      if (ctx.effectiveRole === 'institute_student' && ctx.member?.registeredFacePhoto) {
+        return res.status(403).json({
+          success: false,
+          error: 'Your Face ID is already enrolled and locked. Contact your Institute Admin to reset it.'
+        });
+      }
+
       const { facePhotoBase64 } = req.body;
-      if (!facePhotoBase64 || typeof facePhotoBase64 !== 'string' || facePhotoBase64.length < 50) {
-        return res.status(400).json({ success: false, error: 'Valid face selfie capture is required.' });
+      if (!facePhotoBase64 || typeof facePhotoBase64 !== 'string' || facePhotoBase64.length < 200) {
+        return res.status(400).json({ success: false, error: 'Valid live face selfie capture is required.' });
+      }
+
+      const enrollmentCheck = await verifyFaceEnrollmentWithAI(facePhotoBase64);
+      if (!enrollmentCheck.verified) {
+        return res.status(400).json({
+          success: false,
+          spoofDetected: Boolean(enrollmentCheck.spoofDetected),
+          error: enrollmentCheck.reason || 'Face ID enrollment rejected. Please show your real live face clearly.'
+        });
       }
 
       const targetMemberId = ctx.member?.id || ctx.userId;
@@ -7789,10 +7806,11 @@ ${combinedContent}
       if (!updated) {
         return res.status(404).json({ success: false, error: 'Student member record not found.' });
       }
+      await instituteStore.flushCriticalSync();
 
       return res.json({
         success: true,
-        message: 'Face ID successfully enrolled and linked to student account!',
+        message: 'Face ID successfully verified, enrolled, and locked to your student account!',
         faceEnrolledAt: updated.faceEnrolledAt
       });
     } catch (err: any) {
@@ -7800,7 +7818,150 @@ ${combinedContent}
     }
   });
 
-  // 5. Student: Verify QR + Geofence + Face and Mark Attendance
+  // 4C. Admin/Teacher: Reset Student Face ID (allows re-enrollment by genuine student)
+  app.post('/api/institute/:instituteId/attendance/student/:memberId/reset-face', async (req: Request, res: Response) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      const resetMember = instituteStore.resetMemberFaceProfile(memberId);
+      if (!resetMember || resetMember.instituteId !== instituteId) {
+        return res.status(404).json({ success: false, error: 'Student member record not found.' });
+      }
+      await instituteStore.flushCriticalSync();
+
+      return res.json({
+        success: true,
+        message: `Face ID reset for ${resetMember.name}. Student will be asked to enroll live on next attendance.`
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to reset student Face ID.' });
+    }
+  });
+
+  // 5A. Student: Step 1 - Strictly Validate Live QR/Code (currentWindow ONLY) + Geofence -> Issue Random Liveness Challenge
+  app.post('/api/institute/:instituteId/attendance/student/challenge', async (req: Request, res: Response) => {
+    try {
+      const { instituteId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher',
+        'institute_student'
+      ]);
+      if (!ctx) return;
+
+      const { sessionId, token, passcode, studentLat, studentLng } = req.body;
+      if (!sessionId || (!token && !passcode)) {
+        return res.status(400).json({ success: false, error: 'Session ID and live QR token or 6-character code are required.' });
+      }
+
+      const session = instituteStore.getAttendanceSession(sessionId);
+      if (!session || session.instituteId !== instituteId) {
+        return res.status(404).json({ success: false, error: 'Attendance session not found.' });
+      }
+
+      const member = ctx.member;
+      const studentId = member ? member.id : ctx.userId;
+
+      if (ctx.effectiveRole === 'institute_student' && member) {
+        const belongsToBatch = Array.isArray(member.batchIds) && member.batchIds.includes(session.batchId);
+        if (!belongsToBatch) {
+          return res.status(403).json({
+            success: false,
+            error: `You are not enrolled in batch "${session.batchName}". Attendance denied.`
+          });
+        }
+      }
+
+      if (!member?.registeredFacePhoto) {
+        return res.status(400).json({
+          success: false,
+          code: 'FACE_NOT_ENROLLED',
+          error: 'Please enroll your official Face ID before marking attendance.'
+        });
+      }
+
+      const existingRecords = instituteStore.getAttendanceRecordsForSession(session.id);
+      const alreadyMarked = existingRecords.find(r => r.studentId === studentId || r.studentId === ctx.userId);
+      if (alreadyMarked) {
+        return res.json({
+          success: true,
+          alreadyMarked: true,
+          message: 'Your attendance is already marked for this session!',
+          record: alreadyMarked
+        });
+      }
+
+      // Strict currentWindow-only verification (NO grace for old/expired codes)
+      const codeCheck = verifyStrictLiveSessionCode(session, token, passcode);
+      if (!codeCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          code: 'EXPIRED_OR_INVALID_CODE',
+          error: codeCheck.error || 'Invalid or Expired QR/Code! Please scan the current live screen.'
+        });
+      }
+
+      // Geofence verification
+      if (
+        studentLat === undefined || studentLng === undefined ||
+        isNaN(Number(studentLat)) || isNaN(Number(studentLng)) ||
+        !session.instituteLat || !session.instituteLng
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'Real GPS location is required to verify physical presence inside the classroom.'
+        });
+      }
+
+      const distanceMeters = calculateDistanceMeters(
+        Number(studentLat),
+        Number(studentLng),
+        session.instituteLat,
+        session.instituteLng
+      );
+      if (distanceMeters > session.allowedRadiusMeters) {
+        return res.status(400).json({
+          success: false,
+          error: `Location Verification Failed! You are ${distanceMeters}m away from the classroom (Max: ${session.allowedRadiusMeters}m).`,
+          distanceMeters,
+          allowedRadiusMeters: session.allowedRadiusMeters
+        });
+      }
+
+      const challenge = pickRandomLivenessChallenge();
+      const signed = signLivenessChallenge({
+        sessionId: session.id,
+        instituteId,
+        studentId,
+        secretToken: session.secretToken,
+        challenge
+      });
+
+      return res.json({
+        success: true,
+        challengeToken: signed.token,
+        challenge: {
+          id: challenge.id,
+          instruction: challenge.instruction
+        },
+        expiresAt: signed.payload.expiresAt,
+        expiresInSeconds: 35,
+        distanceMeters
+      });
+    } catch (err: any) {
+      console.error('[Attendance] Challenge issue error:', err);
+      return res.status(500).json({ success: false, error: err.message || 'Failed to initialize liveness challenge.' });
+    }
+  });
+
+  // 5B. Student: Step 2 - Verify Single-Use Liveness Challenge + 3-Image AI Biometric Anti-Spoof & Mark Attendance
   app.post('/api/institute/:instituteId/attendance/student/verify', async (req: Request, res: Response) => {
     try {
       const { instituteId } = req.params;
@@ -7814,18 +7975,20 @@ ${combinedContent}
 
       const {
         sessionId,
-        token,
-        passcode,
-        windowIndex,
+        challengeToken,
         studentLat,
         studentLng,
-        capturedFaceBase64,
-        verificationMethod = 'dual_camera',
+        neutralFaceBase64,
+        challengeFaceBase64,
+        verificationMethod = 'sequential_camera',
         deviceInfo
       } = req.body;
 
-      if (!sessionId || (!token && !passcode)) {
-        return res.status(400).json({ success: false, error: 'Session ID and QR token or passcode are required.' });
+      if (!sessionId || !challengeToken) {
+        return res.status(400).json({
+          success: false,
+          error: 'Live liveness challenge verification is required. Please scan the live QR/code again.'
+        });
       }
 
       const session = instituteStore.getAttendanceSession(sessionId);
@@ -7833,11 +7996,10 @@ ${combinedContent}
         return res.status(404).json({ success: false, error: 'Attendance session not found.' });
       }
 
-      if (session.status !== 'active') {
-        return res.status(400).json({ success: false, error: 'This attendance session has already ended.' });
+      if (session.status !== 'active' || (session.expiresAt && new Date(session.expiresAt).getTime() < Date.now())) {
+        return res.status(400).json({ success: false, error: 'This attendance session has already ended or expired.' });
       }
 
-      // Step A: Student verification - verify student belongs to institute batch
       const member = ctx.member;
       const studentId = member ? member.id : ctx.userId;
       const studentName = member?.name || ctx.userObj?.name || 'Student';
@@ -7853,7 +8015,7 @@ ${combinedContent}
         }
       }
 
-      // Step B: Duplicate attendance check
+      // Duplicate attendance check
       const existingRecords = instituteStore.getAttendanceRecordsForSession(session.id);
       const alreadyMarked = existingRecords.find(r => r.studentId === studentId || r.studentId === ctx.userId);
       if (alreadyMarked) {
@@ -7865,91 +8027,90 @@ ${combinedContent}
         });
       }
 
-      // Step C: Dynamic Rolling QR / Passcode Verification (Time-based HMAC)
-      const rotationSec = session.qrRotationIntervalSeconds || 15;
-      const currentWindow = Math.floor(Date.now() / (rotationSec * 1000));
-      // Allow current window, previous window (-1 for network lag/scan time), or next window (+1 for clock skew)
-      const candidateWindows = [currentWindow, currentWindow - 1, currentWindow + 1];
-
-      if (token) {
-        const validTokens = candidateWindows.map(w =>
-          crypto.createHmac('sha256', session.secretToken).update(`${session.id}:${w}`).digest('hex').slice(0, 16)
-        );
-        if (!validTokens.includes(token)) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid or Expired QR Code! Please point camera at the live teacher screen QR code.'
-          });
-        }
-      } else if (passcode) {
-        const validPasscodes = candidateWindows.map(w =>
-          crypto
-            .createHmac('sha256', session.secretToken)
-            .update(`passcode:${session.id}:${w}`)
-            .digest('hex')
-            .slice(0, 6)
-            .toUpperCase()
-        );
-        const cleanPass = String(passcode).replace(/[\s-]/g, '').toUpperCase();
-        if (!validPasscodes.includes(cleanPass)) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid or Expired Laptop Session Code! Please check the live code on the teacher screen.'
-          });
-        }
-      }
-
-      // Step D: Geofence Location Verification
-      let distanceMeters = 0;
-      if (studentLat !== undefined && studentLng !== undefined && session.instituteLat && session.instituteLng) {
-        distanceMeters = calculateDistanceMeters(
-          Number(studentLat),
-          Number(studentLng),
-          session.instituteLat,
-          session.instituteLng
-        );
-
-        if (distanceMeters > session.allowedRadiusMeters) {
-          return res.status(400).json({
-            success: false,
-            error: `Location Verification Failed! You are ${distanceMeters}m away from the classroom. Maximum allowed distance is ${session.allowedRadiusMeters}m. Proxies are strictly prohibited.`,
-            distanceMeters,
-            allowedRadiusMeters: session.allowedRadiusMeters
-          });
-        }
-      } else {
+      // Verify single-use signed challenge token (35s TTL, bound to student + session)
+      const challengeCheck = verifyLivenessChallengeToken({
+        token: challengeToken,
+        secretToken: session.secretToken,
+        expectedSessionId: session.id,
+        expectedInstituteId: instituteId,
+        expectedStudentId: studentId
+      });
+      if (!challengeCheck.valid || !challengeCheck.payload) {
         return res.status(400).json({
           success: false,
-          error: 'GPS Location is required to verify physical presence inside the institute.'
+          code: 'CHALLENGE_INVALID_OR_EXPIRED',
+          error: challengeCheck.error || 'Liveness challenge expired. Please scan the live QR/code again.'
         });
       }
 
-      // Step E: Real Biometric Face Verification against Registered Profile
-      if (!capturedFaceBase64 || typeof capturedFaceBase64 !== 'string' || capturedFaceBase64.length < 100) {
+      // Geofence Location Verification
+      if (
+        studentLat === undefined || studentLng === undefined ||
+        isNaN(Number(studentLat)) || isNaN(Number(studentLng)) ||
+        !session.instituteLat || !session.instituteLng
+      ) {
         return res.status(400).json({
           success: false,
-          error: 'Front camera student face capture is required for anti-proxy verification.'
+          error: 'Real GPS Location is required to verify physical presence inside the institute.'
         });
       }
 
-      // Check if student has registered their Face ID
+      const distanceMeters = calculateDistanceMeters(
+        Number(studentLat),
+        Number(studentLng),
+        session.instituteLat,
+        session.instituteLng
+      );
+      if (distanceMeters > session.allowedRadiusMeters) {
+        return res.status(400).json({
+          success: false,
+          error: `Location Verification Failed! You are ${distanceMeters}m away from the classroom (Max: ${session.allowedRadiusMeters}m).`,
+          distanceMeters,
+          allowedRadiusMeters: session.allowedRadiusMeters
+        });
+      }
+
+      // Require enrolled baseline Face ID (never auto-enroll on /verify)
       const registeredRefFace = member?.registeredFacePhoto;
-      const faceMatch = verifyFaceBiometrics(registeredRefFace, capturedFaceBase64);
+      if (!registeredRefFace) {
+        return res.status(400).json({
+          success: false,
+          code: 'FACE_NOT_ENROLLED',
+          error: 'Student Face ID is not enrolled. Please register your official Face ID first.'
+        });
+      }
+
+      if (
+        !neutralFaceBase64 || typeof neutralFaceBase64 !== 'string' ||
+        !challengeFaceBase64 || typeof challengeFaceBase64 !== 'string'
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'Both live camera verification frames (straight + liveness action) are required.'
+        });
+      }
+
+      // Consume challenge strictly before/on verification attempt so spoof attempts cannot reuse tokens
+      markChallengeConsumed(challengeCheck.payload.challengeId, challengeCheck.payload.expiresAt);
+
+      // Run Real AI Multimodal Biometric + Active Liveness + Anti-Spoof Inspection
+      const faceMatch = await verifyAttendanceFaceWithAI({
+        referenceBase64: registeredRefFace,
+        neutralBase64: neutralFaceBase64,
+        challengeBase64: challengeFaceBase64,
+        challengeInstruction: challengeCheck.payload.instruction
+      });
 
       if (!faceMatch.verified) {
         return res.status(400).json({
           success: false,
+          spoofDetected: Boolean(faceMatch.spoofDetected),
           error: faceMatch.reason || 'Biometric Face Verification Failed! Camera face does not match student profile.',
           faceConfidenceScore: faceMatch.confidenceScore
         });
       }
 
-      // If student was not yet enrolled in store, enroll this verified face
-      if (!registeredRefFace && member) {
-        instituteStore.updateMemberFaceProfile(member.id, capturedFaceBase64);
-      }
-
-      // Step F: Record Attendance
+      // Record Attendance
       const record: AttendanceRecord = {
         id: `att-rec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
         sessionId: session.id,
@@ -7972,12 +8133,13 @@ ${combinedContent}
         distanceMeters,
         faceVerified: true,
         faceConfidenceScore: faceMatch.confidenceScore,
-        capturedFacePhotoUrl: capturedFaceBase64 ? capturedFaceBase64.slice(0, 500) + '...' : undefined,
+        capturedFacePhotoUrl: challengeFaceBase64.slice(0, 500) + '...',
         deviceInfo: deviceInfo || req.headers['user-agent'] || 'Mobile Browser',
         ipAddress: req.ip || (req.headers['x-forwarded-for'] as string) || ''
       };
 
       const saved = instituteStore.recordAttendance(record);
+      await instituteStore.flushCriticalSync();
 
       // Award Punctuality XP (+15 XP)
       let xpAwarded = 15;
@@ -7995,6 +8157,7 @@ ${combinedContent}
         record: saved,
         distanceMeters,
         faceVerified: true,
+        faceConfidenceScore: faceMatch.confidenceScore,
         xpAwarded,
         message: 'Attendance Verified & Marked Successfully! (+15 XP Punctuality Bonus)'
       });

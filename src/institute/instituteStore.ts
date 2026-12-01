@@ -454,17 +454,55 @@ export class InstituteDataStore {
         }
       }
 
-      // 13. Sync System Settings (Institute-wide thresholds and configs)
-      if (this.data.systemSettings) {
-        try {
-          await client.from('system_configs').upsert({
+      // 13. Sync System Settings, Biometric Face Profiles & Attendance State
+      try {
+        const configBatch: Array<{ key: string; value: string; updated_at: string }> = [];
+        const nowSyncIso = new Date().toISOString();
+
+        if (this.data.systemSettings) {
+          configBatch.push({
             key: 'institute_system_settings',
             value: JSON.stringify(this.data.systemSettings),
-            updated_at: new Date().toISOString()
-          }, { onConflict: 'key' });
-        } catch (e) {
-          console.warn('[InstituteStore Sync] Error syncing system_configs:', (e as any)?.message || e);
+            updated_at: nowSyncIso
+          });
         }
+
+        const faceProfiles: Record<string, { userId: string; registeredFacePhoto: string; faceEnrolled: boolean; faceEnrolledAt?: string }> = {};
+        for (const m of (this.data.members || [])) {
+          if (m.status !== 'deleted' && m.registeredFacePhoto) {
+            faceProfiles[m.id] = {
+              userId: m.userId,
+              registeredFacePhoto: m.registeredFacePhoto,
+              faceEnrolled: true,
+              faceEnrolledAt: m.faceEnrolledAt
+            };
+          }
+        }
+        configBatch.push({
+          key: 'institute_face_profiles',
+          value: JSON.stringify(faceProfiles),
+          updated_at: nowSyncIso
+        });
+
+        const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        const recentSessions = (this.data.attendanceSessions || [])
+          .filter(s => s.status === 'active' || new Date(s.createdAt).getTime() >= sevenDaysAgoMs)
+          .slice(0, 500);
+        const recentRecords = (this.data.attendanceRecords || []).slice(0, 3000);
+        configBatch.push({
+          key: 'institute_attendance_state',
+          value: JSON.stringify({
+            attendanceSessions: recentSessions,
+            attendanceRecords: recentRecords
+          }),
+          updated_at: nowSyncIso
+        });
+
+        if (configBatch.length > 0) {
+          await client.from('system_configs').upsert(configBatch, { onConflict: 'key' });
+        }
+      } catch (e) {
+        console.warn('[InstituteStore Sync] Error syncing system_configs:', (e as any)?.message || e);
       }
   }
 
@@ -1468,6 +1506,58 @@ export class InstituteDataStore {
     }
   }
 
+  private applyHydratedSystemConfigs(configRows: any[] | null | undefined, validInstituteIds?: Set<string>): void {
+    if (!Array.isArray(configRows) || configRows.length === 0) return;
+
+    const parseConfigVal = (val: any) => {
+      if (!val) return null;
+      return typeof val === 'string' ? JSON.parse(val) : val;
+    };
+
+    for (const row of configRows) {
+      if (!row?.key || !row?.value) continue;
+      try {
+        const parsed = parseConfigVal(row.value);
+        if (!parsed || typeof parsed !== 'object') continue;
+
+        if (row.key === 'institute_system_settings') {
+          this.data.systemSettings = {
+            defaultMinStudentsToActivateBatch: 20,
+            defaultPricePerStudentPerMonthInr: 200,
+            ...parsed
+          };
+        } else if (row.key === 'institute_face_profiles') {
+          const byMemberId = parsed as Record<string, any>;
+          const byUserId = new Map<string, any>();
+          for (const profile of Object.values(byMemberId)) {
+            if (profile?.userId && profile?.registeredFacePhoto) {
+              byUserId.set(profile.userId, profile);
+            }
+          }
+          for (const m of (this.data.members || [])) {
+            const profile = byMemberId[m.id] || byUserId.get(m.userId);
+            if (profile?.registeredFacePhoto) {
+              m.registeredFacePhoto = profile.registeredFacePhoto;
+              m.faceEnrolled = true;
+              m.faceEnrolledAt = profile.faceEnrolledAt || m.faceEnrolledAt;
+            }
+          }
+        } else if (row.key === 'institute_attendance_state') {
+          const sessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
+          const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
+          this.data.attendanceSessions = validInstituteIds
+            ? sessions.filter((s: any) => validInstituteIds.has(s.instituteId))
+            : sessions;
+          this.data.attendanceRecords = validInstituteIds
+            ? records.filter((r: any) => validInstituteIds.has(r.instituteId))
+            : records;
+        }
+      } catch (e) {
+        console.warn(`[InstituteStore Hydrate] Error parsing system_configs[${row.key}]:`, e);
+      }
+    }
+  }
+
   /**
    * Ephemeral Disk Safety & Supabase Primary Source of Truth (Issue #1):
    * On startup, always treat Supabase as primary whenever cloud records exist;
@@ -1521,24 +1611,14 @@ export class InstituteDataStore {
         client.from('institute_notices').select('*'),
         client.from('institute_timetable').select('*'),
         client.from('institute_wallet_transactions').select('*'),
-        client.from('system_configs').select('*').eq('key', 'institute_system_settings').maybeSingle()
+        client.from('system_configs').select('*').in('key', [
+          'institute_system_settings',
+          'institute_face_profiles',
+          'institute_attendance_state'
+        ])
       ]);
 
-      if (sysConfigRes?.data?.value) {
-        try {
-          const val = sysConfigRes.data.value;
-          const parsed = typeof val === 'string' ? JSON.parse(val) : val;
-          if (parsed && typeof parsed === 'object') {
-            this.data.systemSettings = {
-              defaultMinStudentsToActivateBatch: 20,
-              defaultPricePerStudentPerMonthInr: 200,
-              ...parsed
-            };
-          }
-        } catch (e) {
-          console.warn('[InstituteStore Hydrate] Error parsing systemSettings from Supabase:', e);
-        }
-      }
+      this.applyHydratedSystemConfigs(sysConfigRes?.data);
 
       this.data.institutes = instRows.map((r: any) => this.mapSupabaseInstituteRow(r));
 
@@ -1593,9 +1673,12 @@ export class InstituteDataStore {
             console.log(`[InstituteStore Hydrate] Purged ${redundantIdsToDelete.length} redundant duplicate admin row(s) from Supabase:`, redundantIdsToDelete);
           }).catch(() => {});
         }
+        // Attach persisted biometric face profiles & attendance state after members hydrate
+        this.applyHydratedSystemConfigs(sysConfigRes?.data);
         // Reconcile studentIds (by userId) and effective active/forming status on batches
         this.reconcileBatchesAfterHydrate();
       } else {
+        this.applyHydratedSystemConfigs(sysConfigRes?.data);
         this.reconcileBatchesAfterHydrate();
       }
 
@@ -1817,24 +1900,12 @@ export class InstituteDataStore {
       ] = await Promise.all([
         client.from('institute_batches').select('*'),
         client.from('institute_members').select('*'),
-        client.from('system_configs').select('*').eq('key', 'institute_system_settings').maybeSingle()
+        client.from('system_configs').select('*').in('key', [
+          'institute_system_settings',
+          'institute_face_profiles',
+          'institute_attendance_state'
+        ])
       ]);
-
-      if (sysConfigRes?.data?.value) {
-        try {
-          const val = sysConfigRes.data.value;
-          const parsed = typeof val === 'string' ? JSON.parse(val) : val;
-          if (parsed && typeof parsed === 'object') {
-            this.data.systemSettings = {
-              defaultMinStudentsToActivateBatch: 20,
-              defaultPricePerStudentPerMonthInr: 200,
-              ...parsed
-            };
-          }
-        } catch (e) {
-          console.warn('[InstituteStore Refresh] Error parsing systemSettings:', e);
-        }
-      }
 
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
       const dbInstIds = new Set(dbInstitutes.map((r: any) => r.id));
@@ -1899,6 +1970,7 @@ export class InstituteDataStore {
         this.data.batches = (this.data.batches || []).filter(b => dbInstIds.has(b.instituteId));
       }
 
+      this.applyHydratedSystemConfigs(sysConfigRes?.data, dbInstIds);
       this.reconcileBatchesAfterHydrate();
 
       // Reconcile and prune orphan sub-records whose institute no longer exists in Supabase
@@ -2025,6 +2097,20 @@ export class InstituteDataStore {
     member.registeredFacePhoto = facePhotoBase64;
     member.faceEnrolled = true;
     member.faceEnrolledAt = new Date().toISOString();
+    member.updatedAt = new Date().toISOString();
+    this.save();
+    return member;
+  }
+
+  public resetMemberFaceProfile(memberIdOrUserId: string): InstituteMember | null {
+    this.reloadIfChanged();
+    const member = (this.data.members || []).find(
+      m => (m.id === memberIdOrUserId || m.userId === memberIdOrUserId) && m.status !== 'deleted'
+    );
+    if (!member) return null;
+    member.registeredFacePhoto = undefined;
+    member.faceEnrolled = false;
+    member.faceEnrolledAt = undefined;
     member.updatedAt = new Date().toISOString();
     this.save();
     return member;

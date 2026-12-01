@@ -151,21 +151,27 @@ export default function InstituteAttendanceTeacherModal({
     // Fetch immediately
     fetchLiveQr(session.id);
 
-    // Poll every 2 seconds
+    // Poll every 1.5 seconds
     pollIntervalRef.current = setInterval(() => {
       fetchLiveQr(session.id);
-    }, 2000);
+    }, 1500);
 
     return () => {
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
     };
   }, [session?.id]);
 
-  // Local seconds countdown tick
+  // Local seconds countdown tick + immediate refresh on window rollover
   useEffect(() => {
     if (!session?.id) return;
     const tickTimer = setInterval(() => {
-      setRemainingSec(prev => (prev > 1 ? prev - 1 : rotationSec));
+      setRemainingSec(prev => {
+        if (prev <= 1) {
+          setTimeout(() => fetchLiveQr(session.id), 150);
+          return rotationSec;
+        }
+        return prev - 1;
+      });
     }, 1000);
     return () => clearInterval(tickTimer);
   }, [session?.id, rotationSec]);

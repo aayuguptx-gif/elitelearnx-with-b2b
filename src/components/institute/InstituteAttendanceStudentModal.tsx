@@ -47,14 +47,24 @@ export default function InstituteAttendanceStudentModal({
   const [isFaceEnrolled, setIsFaceEnrolled] = useState<boolean>(true);
   const [isEnrollingFace, setIsEnrollingFace] = useState<boolean>(false);
 
-  // Camera states
+  // Camera & Anti-Proxy Liveness states
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
   const [qrFacingMode, setQrFacingMode] = useState<'environment' | 'user'>('environment');
   const [useMobileCodeMode, setUseMobileCodeMode] = useState<boolean>(false);
   const [activeStep, setActiveStep] = useState<'enroll_face' | 'scan_qr' | 'snap_face' | 'verifying' | 'success'>('scan_qr');
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [scannedQrData, setScannedQrData] = useState<any | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [capturedFacePhoto, setCapturedFacePhoto] = useState<string | null>(null);
+  const [neutralFacePhoto, setNeutralFacePhoto] = useState<string | null>(null);
+  const [livenessSubStep, setLivenessSubStep] = useState<'neutral' | 'challenge'>('neutral');
+  const [challengeData, setChallengeData] = useState<{
+    challengeToken: string;
+    instruction: string;
+    expiresAt: number;
+    method: string;
+  } | null>(null);
+  const [challengeRemainingSec, setChallengeRemainingSec] = useState<number>(35);
+  const [isRequestingChallenge, setIsRequestingChallenge] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [verificationResult, setVerificationResult] = useState<any | null>(null);
   const [laptopPasscodeInput, setLaptopPasscodeInput] = useState<string>('');
@@ -73,6 +83,7 @@ export default function InstituteAttendanceStudentModal({
   const enrollStreamRef = useRef<MediaStream | null>(null);
   const scanIntervalRef = useRef<any>(null);
   const qrHandledRef = useRef<boolean>(false);
+  const neutralSamplePixelsRef = useRef<Uint8ClampedArray | null>(null);
 
   const getAuthHeaders = (): Record<string, string> => {
     const token = (typeof window !== 'undefined' ? localStorage.getItem('token') : '') || '';
@@ -167,6 +178,28 @@ export default function InstituteAttendanceStudentModal({
       stopAllCameras();
     };
   }, [instituteId, batchId]);
+
+  const retryGpsLocation = () => {
+    if (!navigator.geolocation) {
+      setGpsError('Geolocation is not supported by your browser.');
+      setGpsLoading(false);
+      return;
+    }
+    setGpsLoading(true);
+    setGpsError(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        setGpsLoading(false);
+      },
+      (err) => {
+        console.warn('GPS error:', err);
+        setGpsError('GPS Location permission denied. Allow location access to verify physical presence.');
+        setGpsLoading(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
 
   // Check geofence once GPS and activeSession are ready
   useEffect(() => {
@@ -281,15 +314,16 @@ export default function InstituteAttendanceStudentModal({
   // Capture & Submit One-Time Face ID Enrollment
   const handleCaptureFaceEnrollment = async () => {
     if (!enrollVideoRef.current) return;
-    const photoData = captureFaceFromVideo(enrollVideoRef.current);
-    if (!photoData) return;
+    const capture = captureFaceFromVideo(enrollVideoRef.current);
+    if (!capture) return;
 
+    setErrorBanner(null);
     setIsEnrollingFace(true);
     try {
       const res = await fetch(`/api/institute/${instituteId}/attendance/student/enroll-face`, {
         method: 'POST',
         headers: getAuthHeaders(),
-        body: JSON.stringify({ facePhotoBase64: photoData })
+        body: JSON.stringify({ facePhotoBase64: capture.dataUrl })
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -303,7 +337,7 @@ export default function InstituteAttendanceStudentModal({
         initCameras(qrFacingMode, useMobileCodeMode);
       }, 250);
     } catch (err: any) {
-      alert(err.message || 'Error registering Face ID');
+      setErrorBanner(err.message || 'Error registering Face ID');
     } finally {
       setIsEnrollingFace(false);
     }
@@ -402,14 +436,77 @@ export default function InstituteAttendanceStudentModal({
     }, 250);
   };
 
-  // Handle successful QR detection -> release back cam -> open front cam
+  // Step 1: Strictly validate live QR/code + GPS on server and receive randomized liveness challenge
+  const requestLivenessChallenge = async (
+    payload: { sid?: string; tok?: string; passcode?: string },
+    method: 'sequential_camera' | 'laptop_webcam'
+  ) => {
+    if (!gpsCoords) {
+      setErrorBanner('Real GPS location is required before verifying attendance. Please allow location access and tap Retry GPS.');
+      qrHandledRef.current = false;
+      return;
+    }
+
+    setErrorBanner(null);
+    setIsRequestingChallenge(true);
+    try {
+      const res = await fetch(`/api/institute/${instituteId}/attendance/student/challenge`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          sessionId: payload.sid || activeSession?.id,
+          token: payload.tok,
+          passcode: payload.passcode,
+          studentLat: gpsCoords.lat,
+          studentLng: gpsCoords.lng
+        })
+      });
+      const data = await res.json();
+      if (data.alreadyMarked) {
+        stopAllCameras();
+        setVerificationResult(data.record);
+        setActiveStep('success');
+        return;
+      }
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Invalid or expired live code.');
+      }
+
+      setChallengeData({
+        challengeToken: data.challengeToken,
+        instruction: data.challenge?.instruction || 'Hold up 2 fingers clearly next to your face',
+        expiresAt: data.expiresAt || Date.now() + 35_000,
+        method
+      });
+      setChallengeRemainingSec(data.expiresInSeconds || 35);
+      setNeutralFacePhoto(null);
+      neutralSamplePixelsRef.current = null;
+      setLivenessSubStep('neutral');
+      setActiveStep('snap_face');
+
+      // On mobile back-cam QR scan, release rear lens and switch to front cam
+      if (method === 'sequential_camera' && isMobileDevice && !useMobileCodeMode) {
+        openFrontCameraForSnap();
+      }
+    } catch (err: any) {
+      setErrorBanner(err.message || 'Live code verification failed. Please scan or enter the current live code.');
+      if (payload.passcode) {
+        setLaptopPasscodeInput('');
+      }
+      qrHandledRef.current = false;
+    } finally {
+      setIsRequestingChallenge(false);
+    }
+  };
+
+  // Handle successful QR detection -> verify strictly on server -> open front cam for liveness
   const handleQrCodeDetected = (parsedPayload: any) => {
     if (qrHandledRef.current) return;
     qrHandledRef.current = true;
-    stopAllCameras();
-    setScannedQrData(parsedPayload);
-    setActiveStep('snap_face');
-    openFrontCameraForSnap();
+    requestLivenessChallenge(
+      { sid: parsedPayload?.sid || activeSession?.id, tok: parsedPayload?.tok },
+      'sequential_camera'
+    );
   };
 
   const handleFlipQrCamera = () => {
@@ -420,36 +517,57 @@ export default function InstituteAttendanceStudentModal({
 
   const handleToggleMobileCodeMode = () => {
     const nextMode = !useMobileCodeMode;
+    setErrorBanner(null);
     setUseMobileCodeMode(nextMode);
     initCameras(qrFacingMode, nextMode);
   };
 
-  // Capture face snapshot with real-time biometric liveness & presence analysis
-  const captureFaceFromVideo = (videoEl: HTMLVideoElement): string | null => {
+  const computeFrameDifferencePct = (a: Uint8ClampedArray, b: Uint8ClampedArray): number => {
+    if (!a || !b || a.length !== b.length || a.length === 0) return 100;
+    let changed = 0;
+    const step = 4;
+    let total = 0;
+    for (let i = 0; i < a.length; i += step) {
+      const diff = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+      if (diff > 36) changed++;
+      total++;
+    }
+    return total > 0 ? (changed / total) * 100 : 100;
+  };
+
+  // Capture resized face snapshot (max 384px) with real-time presence & motion buffer
+  const captureFaceFromVideo = (
+    videoEl: HTMLVideoElement
+  ): { dataUrl: string; samplePixels: Uint8ClampedArray } | null => {
+    const rawW = videoEl.videoWidth || 480;
+    const rawH = videoEl.videoHeight || 480;
+    const maxDim = 384;
+    const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+    const width = Math.max(160, Math.round(rawW * scale));
+    const height = Math.max(160, Math.round(rawH * scale));
+
     const canvas = document.createElement('canvas');
-    const width = videoEl.videoWidth || 480;
-    const height = videoEl.videoHeight || 480;
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     ctx.drawImage(videoEl, 0, 0, width, height);
 
-    // Analyze central face region (center 50% box)
+    let imgData: ImageData;
     try {
-      const imgData = ctx.getImageData(0, 0, width, height);
+      imgData = ctx.getImageData(0, 0, width, height);
       const data = imgData.data;
       let totalLuminance = 0;
       let skinTonePixels = 0;
       let sampledCount = 0;
 
-      const startX = Math.floor(width * 0.25);
-      const endX = Math.floor(width * 0.75);
-      const startY = Math.floor(height * 0.2);
-      const endY = Math.floor(height * 0.8);
+      const startX = Math.floor(width * 0.2);
+      const endX = Math.floor(width * 0.8);
+      const startY = Math.floor(height * 0.15);
+      const endY = Math.floor(height * 0.85);
 
-      for (let y = startY; y < endY; y += 3) {
-        for (let x = startX; x < endX; x += 3) {
+      for (let y = startY; y < endY; y += 2) {
+        for (let x = startX; x < endX; x += 2) {
           const idx = (y * width + x) * 4;
           const r = data[idx];
           const g = data[idx + 1];
@@ -458,8 +576,6 @@ export default function InstituteAttendanceStudentModal({
           totalLuminance += lum;
           sampledCount++;
 
-          // Human Skin Tone Chrominance filter:
-          // R > 50, G > 35, B > 20, R > G, R - G > 8, R - B > 8
           if (r > 50 && g > 35 && b > 20 && r > g && (r - g) > 8 && (r - b) > 8) {
             skinTonePixels++;
           }
@@ -469,71 +585,95 @@ export default function InstituteAttendanceStudentModal({
       const avgLuminance = totalLuminance / (sampledCount || 1);
       const skinRatio = skinTonePixels / (sampledCount || 1);
 
-      // Check 1: Camera is covered with finger or pitch dark room
       if (avgLuminance < 18) {
-        alert('Camera lens is covered or the room is pitch dark! Please ensure your face is well-lit in front of the camera.');
+        setErrorBanner('Camera lens is covered or the room is pitch dark! Please ensure clear lighting.');
         return null;
       }
 
-      // Check 2: No human face detected (pointing at floor, ceiling, wall, or dark screen)
       if (skinRatio < 0.08) {
-        alert('No human face detected in camera view! Please sit upright and center your face inside the oval frame.');
+        setErrorBanner('No human face detected in camera view! Center your live face inside the oval frame.');
         return null;
       }
     } catch (e) {
       console.warn('Canvas pixel inspection error:', e);
+      setErrorBanner('Unable to read camera frame. Please retry.');
+      return null;
     }
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
     setCapturedFacePhoto(dataUrl);
-    return dataUrl;
+    return { dataUrl, samplePixels: imgData.data };
   };
 
-  // Student taps "Verify Face & Submit"
-  const handleFaceSnapAndSubmit = () => {
+  // Sub-step A: Capture Frame 1 (Neutral straight face) -> advance to randomized liveness action
+  const handleCaptureNeutralFrame = () => {
     if (!frontVideoRef.current) return;
-    const facePhoto = captureFaceFromVideo(frontVideoRef.current);
-    if (!facePhoto) return;
-    submitAttendanceVerification(scannedQrData, facePhoto);
+    setErrorBanner(null);
+    const capture = captureFaceFromVideo(frontVideoRef.current);
+    if (!capture) return;
+    setNeutralFacePhoto(capture.dataUrl);
+    neutralSamplePixelsRef.current = capture.samplePixels;
+    setLivenessSubStep('challenge');
   };
 
-  // Student on Laptop/Mac submits Webcam Face + 6-character Teacher Screen Code
+  // Sub-step B: Capture Frame 2 (Challenge action) -> verify motion + submit 2-frame AI verification
+  const handleChallengeSnapAndSubmit = () => {
+    if (!frontVideoRef.current || !challengeData || !neutralFacePhoto) return;
+    setErrorBanner(null);
+    const capture = captureFaceFromVideo(frontVideoRef.current);
+    if (!capture) return;
+
+    if (neutralSamplePixelsRef.current) {
+      const diffPct = computeFrameDifferencePct(neutralSamplePixelsRef.current, capture.samplePixels);
+      if (diffPct < 2.2) {
+        setErrorBanner(`Static image detected! Please visibly perform "${challengeData.instruction}" in front of the live camera.`);
+        return;
+      }
+    }
+
+    submitAttendanceVerification(challengeData.challengeToken, neutralFacePhoto, capture.dataUrl, challengeData.method);
+  };
+
+  // Code mode submit (Laptop / Mobile fallback) -> requests Step-1 Challenge first
   const handleLaptopSubmit = () => {
-    if (!laptopPasscodeInput.trim()) {
-      alert('Please enter the 6-character Laptop Code shown on the teacher screen.');
+    const cleanCode = laptopPasscodeInput.trim().replace(/[\s-]/g, '');
+    if (!cleanCode) {
+      setErrorBanner('Please enter the 6-character live code shown on the teacher screen.');
       return;
     }
-    if (!frontVideoRef.current) return;
-    const facePhoto = captureFaceFromVideo(frontVideoRef.current);
-    if (!facePhoto) return;
-    submitAttendanceVerification(
-      { sid: activeSession?.id, passcode: laptopPasscodeInput.trim().replace(/[\s-]/g, '') },
-      facePhoto,
-      'laptop_webcam'
+    requestLivenessChallenge(
+      { sid: activeSession?.id, passcode: cleanCode },
+      isMobileDevice ? 'sequential_camera' : 'laptop_webcam'
     );
   };
 
-  // Submit to Backend API (QR Token / Passcode + GPS + Face Photo)
-  const submitAttendanceVerification = async (qrData: any, faceBase64?: string, forcedMethod?: string) => {
-    setIsSubmitting(true);
-    setActiveStep('verifying');
+  // Submit Step 2 to Backend API (Single-use Challenge Token + GPS + Dual Liveness Frames)
+  const submitAttendanceVerification = async (
+    challengeToken: string,
+    neutralBase64: string,
+    challengeBase64: string,
+    forcedMethod?: string
+  ) => {
+    if (!gpsCoords) {
+      setErrorBanner('Real GPS location is required to verify attendance.');
+      return;
+    }
 
-    const photoToUse = faceBase64 || capturedFacePhoto || 'data:image/jpeg;base64,sample_student_face_capture';
-    const currentLat = gpsCoords?.lat || activeSession?.instituteLat || 28.6139;
-    const currentLng = gpsCoords?.lng || activeSession?.instituteLng || 77.2090;
+    setIsSubmitting(true);
+    setErrorBanner(null);
+    setActiveStep('verifying');
 
     try {
       const res = await fetch(`/api/institute/${instituteId}/attendance/student/verify`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({
-          sessionId: qrData.sid || activeSession?.id,
-          token: qrData.tok,
-          passcode: qrData.passcode,
-          windowIndex: qrData.w,
-          studentLat: currentLat,
-          studentLng: currentLng,
-          capturedFaceBase64: photoToUse,
+          sessionId: activeSession?.id,
+          challengeToken,
+          studentLat: gpsCoords.lat,
+          studentLng: gpsCoords.lng,
+          neutralFaceBase64: neutralBase64,
+          challengeFaceBase64: challengeBase64,
           verificationMethod: forcedMethod || 'sequential_camera',
           deviceInfo: navigator.userAgent
         })
@@ -545,6 +685,7 @@ export default function InstituteAttendanceStudentModal({
       }
 
       setVerificationResult(data.record);
+      setChallengeData(null);
       setActiveStep('success');
       stopAllCameras();
 
@@ -552,13 +693,36 @@ export default function InstituteAttendanceStudentModal({
         onAttendanceSuccess(data.record);
       }
     } catch (err: any) {
-      alert(err.message || 'Verification Error');
+      setErrorBanner(err.message || 'Biometric Verification Failed. Please scan the current live QR/code again.');
+      setChallengeData(null);
+      setNeutralFacePhoto(null);
+      neutralSamplePixelsRef.current = null;
+      setLaptopPasscodeInput('');
       setActiveStep('scan_qr');
       initCameras(qrFacingMode, useMobileCodeMode);
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  // Countdown timer for the 35s randomized liveness challenge
+  useEffect(() => {
+    if (!challengeData || activeStep !== 'snap_face') return;
+    const timer = setInterval(() => {
+      const secsLeft = Math.max(0, Math.ceil((challengeData.expiresAt - Date.now()) / 1000));
+      setChallengeRemainingSec(secsLeft);
+      if (secsLeft <= 0) {
+        clearInterval(timer);
+        setChallengeData(null);
+        setNeutralFacePhoto(null);
+        neutralSamplePixelsRef.current = null;
+        setErrorBanner('Liveness challenge expired (35s). Please scan the current live QR/code again.');
+        setActiveStep('scan_qr');
+        initCameras(qrFacingMode, useMobileCodeMode);
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [challengeData, activeStep]);
 
   // Trigger camera once session & geofence are confirmed and face is enrolled
   useEffect(() => {
@@ -645,12 +809,36 @@ export default function InstituteAttendanceStudentModal({
                 )}
               </div>
             </div>
-            {isInsideGeofence === true && (
+            {isInsideGeofence === true ? (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400 shrink-0">
                 PASS
               </span>
-            )}
+            ) : (!gpsLoading && (!gpsCoords || gpsError)) ? (
+              <button
+                type="button"
+                onClick={retryGpsLocation}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+              >
+                Retry GPS
+              </button>
+            ) : null}
           </div>
+
+          {errorBanner && (
+            <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span className="font-medium leading-snug">{errorBanner}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                className="text-rose-500 hover:text-rose-700 font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Mobile 2-Step Indicator */}
           {isMobileDevice && activeSession && isInsideGeofence !== false && isFaceEnrolled && !useMobileCodeMode && (activeStep === 'scan_qr' || activeStep === 'snap_face') && (
@@ -778,11 +966,15 @@ export default function InstituteAttendanceStudentModal({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Classroom Distance:</span>
-                  <span className="text-slate-800 dark:text-slate-200">{distanceMeters || 12} meters</span>
+                  <span className="text-slate-800 dark:text-slate-200">
+                    {verificationResult?.distanceMeters ?? distanceMeters ?? 0} meters
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Biometric Match:</span>
-                  <span className="text-emerald-600 font-bold">Face Verified (98.2%)</span>
+                  <span className="text-emerald-600 font-bold">
+                    Face &amp; Liveness Verified ({verificationResult?.faceConfidenceScore ?? 95}%)
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Timestamp:</span>
@@ -894,11 +1086,11 @@ export default function InstituteAttendanceStudentModal({
                     <button
                       type="button"
                       onClick={handleLaptopSubmit}
-                      disabled={isSubmitting || !laptopPasscodeInput.trim()}
+                      disabled={isSubmitting || isRequestingChallenge || !laptopPasscodeInput.trim() || !gpsCoords}
                       className="w-full py-3 sm:py-3.5 px-5 rounded-xl font-bold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-lg shadow-indigo-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
                     >
-                      <Camera className="w-4 h-4" />
-                      {isSubmitting ? 'Verifying Face & Code...' : 'Verify Face & Confirm Attendance'}
+                      <ShieldCheck className="w-4 h-4" />
+                      {isRequestingChallenge ? 'Validating Live Code...' : 'Verify Code & Start Live Liveness Check'}
                     </button>
                   </div>
                 </div>
@@ -988,9 +1180,29 @@ export default function InstituteAttendanceStudentModal({
             </div>
           )}
 
-          {/* ================= STEP: SNAP FACE (FRONT CAMERA SEQUENTIAL) ================= */}
+          {/* ================= STEP: SNAP FACE & ACTIVE LIVENESS CHALLENGE ================= */}
           {activeStep === 'snap_face' && (
             <div className="space-y-3.5 animate-fade-in">
+              {/* Server-Assigned Active Liveness Banner */}
+              <div className="p-3 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
+                  <span className="flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {livenessSubStep === 'neutral'
+                      ? 'Liveness Step 1 of 2: Straight Face Capture'
+                      : 'Liveness Step 2 of 2: Perform Random Action'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-mono">
+                    {challengeRemainingSec}s
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  {livenessSubStep === 'neutral'
+                    ? 'First, look straight at the front camera without moving.'
+                    : `Now perform live: ${challengeData?.instruction || 'Hold up 2 fingers clearly'}`}
+                </p>
+              </div>
+
               <div className="relative rounded-2xl overflow-hidden bg-slate-950 border-2 border-emerald-500 shadow-inner aspect-[3/4] sm:aspect-[4/3] max-h-[46dvh] sm:max-h-none flex items-center justify-center">
                 <video
                   ref={frontVideoRef}
@@ -1003,7 +1215,7 @@ export default function InstituteAttendanceStudentModal({
                 {cameraStatus === 'starting' && (
                   <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center gap-2 text-white text-xs z-10">
                     <RefreshCw className="w-6 h-6 animate-spin text-emerald-400" />
-                    <span>Switching to front camera...</span>
+                    <span>Starting front camera...</span>
                   </div>
                 )}
 
@@ -1014,7 +1226,9 @@ export default function InstituteAttendanceStudentModal({
 
                 <div className="absolute bottom-3 inset-x-3 flex justify-center pointer-events-none">
                   <span className="inline-block max-w-[92%] px-3 py-1 rounded-full bg-black/75 backdrop-blur-sm text-emerald-300 text-[11px] font-semibold border border-emerald-500/20 leading-tight text-center">
-                    Step 2: Center your face inside the oval frame
+                    {livenessSubStep === 'neutral'
+                      ? 'Look straight at camera (Frame 1/2)'
+                      : challengeData?.instruction || 'Perform liveness action (Frame 2/2)'}
                   </span>
                 </div>
               </div>
@@ -1032,15 +1246,27 @@ export default function InstituteAttendanceStudentModal({
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={handleFaceSnapAndSubmit}
-                disabled={isSubmitting}
-                className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
-              >
-                <Eye className="w-4 h-4" />
-                {isSubmitting ? 'Verifying Face Match...' : 'Verify Face & Confirm Attendance'}
-              </button>
+              {livenessSubStep === 'neutral' ? (
+                <button
+                  type="button"
+                  onClick={handleCaptureNeutralFrame}
+                  disabled={isSubmitting || cameraStatus === 'starting'}
+                  className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-lg shadow-indigo-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  Step 1: Capture Straight Face
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleChallengeSnapAndSubmit}
+                  disabled={isSubmitting}
+                  className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-2 transition-all disabled:opacity-50 text-sm cursor-pointer"
+                >
+                  <Eye className="w-4 h-4" />
+                  {isSubmitting ? 'Running AI Anti-Spoof & Face Match...' : 'Step 2: Verify Liveness & Mark Present'}
+                </button>
+              )}
             </div>
           )}
 
