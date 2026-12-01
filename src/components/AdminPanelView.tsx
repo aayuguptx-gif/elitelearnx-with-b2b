@@ -117,7 +117,7 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
   const [editPriceRate, setEditPriceRate] = useState<number>(200);
   const [editBillingBasis, setEditBillingBasis] = useState<'active_enrolled' | 'all_enrolled'>('active_enrolled');
   const [editOverdraftLimit, setEditOverdraftLimit] = useState<number>(0);
-  const [editMinBatchThreshold, setEditMinBatchThreshold] = useState<number>(20);
+  const [editMinBatchThreshold, setEditMinBatchThreshold] = useState<number | ''>('');
   const [editAllowStudentB2c, setEditAllowStudentB2c] = useState<boolean>(false);
   const [editFeatureFlags, setEditFeatureFlags] = useState<any>({
     enableAiNotes: true,
@@ -330,6 +330,7 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       fetchInstitutesList();
     } else if (adminTab === 'institutes') {
       fetchInstitutesList();
+      fetchBatchSettingsAndInstitutes();
     } else if (adminTab === 'users') {
       fetchUsersList();
     } else if (adminTab === 'content') {
@@ -349,6 +350,9 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       });
       if (response.ok) {
         const data = await response.json();
+        if (typeof data.defaultMinStudentsToActivateBatch === 'number') {
+          setGlobalBatchMinStudents(data.defaultMinStudentsToActivateBatch);
+        }
         if (data.metrics) setB2bMetrics(data.metrics);
         if (data.institutes) setInstitutesList(data.institutes);
       }
@@ -381,7 +385,11 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
     setEditPriceRate(inst.pricing?.pricePerStudentPerMonthInr ?? 200);
     setEditBillingBasis(inst.pricing?.billingBasis || 'active_enrolled');
     setEditOverdraftLimit(inst.overdraftLimitInr ?? 0);
-    setEditMinBatchThreshold(inst.minStudentsToActivateBatch ?? 20);
+    setEditMinBatchThreshold(
+      inst.customMinStudentsToActivateBatch !== null && inst.customMinStudentsToActivateBatch !== undefined
+        ? Number(inst.customMinStudentsToActivateBatch)
+        : ''
+    );
     setEditAllowStudentB2c(Boolean(inst.pricing?.allowStudentB2cGeneration));
     setEditFeatureFlags({
       enableAiNotes: inst.featureFlags?.enableAiNotes ?? true,
@@ -418,7 +426,8 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
           pricePerStudentPerMonthInr: editPriceRate,
           billingBasis: editBillingBasis,
           overdraftLimitInr: editOverdraftLimit,
-          minStudentsToActivateBatch: editMinBatchThreshold,
+          minStudentsToActivateBatch: editMinBatchThreshold === '' ? null : Math.max(1, Number(editMinBatchThreshold)),
+          applyToExistingBatches: true,
           allowStudentB2cGeneration: editAllowStudentB2c,
           featureFlags: editFeatureFlags
         })
@@ -427,10 +436,12 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       if (data.success) {
         alert('✓ Institute configuration successfully saved!');
         fetchInstitutesList();
+        fetchBatchSettingsAndInstitutes();
         if (data.institute) {
           setSelectedInstitute((prev: any) => ({
             ...prev,
             ...data.institute,
+            customMinStudentsToActivateBatch: data.institute.minStudentsToActivateBatch ?? null,
             pricing: data.institute.pricing || prev?.pricing,
             featureFlags: data.institute.featureFlags || editFeatureFlags
           }));
@@ -692,15 +703,20 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
     }
   };
 
-  const handleRemoveMember = async (memberId: string) => {
+  const handleRemoveMember = async (member: any) => {
     if (isReadOnly) {
       alert("Permission Denied: Your Super Admin account has Read-Only (Audit) access. Member deletion is disabled.");
       return;
     }
-    if (!selectedInstitute) return;
-    if (!window.confirm('Are you sure you want to remove this member from the institute?')) return;
+    if (!selectedInstitute || !member?.id) return;
+    if (member.role === 'institute_admin') {
+      alert('To delete the Institute Director & entire institute, use the "Delete Institute" button.');
+      return;
+    }
+    const roleLabel = member.role === 'teacher' ? 'Teacher' : 'Student';
+    if (!window.confirm(`Permanently delete ${roleLabel} "${member.name}" (${member.loginId || member.email})?\n\nThey will be removed from all batches and their login will be revoked.`)) return;
     try {
-      const res = await fetch(`/api/platform/institutes/${selectedInstitute.id}/members/${memberId}`, {
+      const res = await fetch(`/api/platform/institutes/${selectedInstitute.id}/members/${member.id}`, {
         method: 'DELETE',
         headers: {
           'Authorization': `Bearer ${localStorage.getItem('token') || (user ? user.id : '')}`
@@ -710,9 +726,11 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       if (data.success) {
         fetchInstituteMembers(selectedInstitute.id);
         fetchInstitutesList();
+      } else {
+        alert('Error: ' + (data.error || 'Failed to delete member'));
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      alert('Error deleting member: ' + e.message);
     }
   };
 
@@ -954,8 +972,8 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       if (response.ok) {
         const data = await response.json();
         setGlobalBatchMinStudents(data.defaultMinStudentsToActivateBatch);
-        setActionMsg('Global batch threshold updated! All forming batches dynamically synced.');
-        await fetchBatchSettingsAndInstitutes();
+        setActionMsg(`✓ Global default batch threshold set to ${data.defaultMinStudentsToActivateBatch} student(s)! All inheriting institutes & batches synced.`);
+        await Promise.all([fetchBatchSettingsAndInstitutes(), fetchInstitutesList()]);
         setTimeout(() => setActionMsg(''), 4000);
       } else {
         const err = await response.json().catch(() => ({}));
@@ -2123,40 +2141,75 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
                     </div>
                   )}
 
-                  {/* Global Default Rate Configuration Banner */}
-                  <div className="mb-4 p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333] shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <h4 className="font-bold text-xs uppercase tracking-wider text-[#171613] dark:text-white flex items-center gap-1.5 font-mono">
-                        <Wallet className="h-4 w-4 text-[#7C4DEF]" />
-                        Global Default Per-Student Rate
-                      </h4>
-                      <p className="text-[11px] text-[#625F58] dark:text-[#A19D95] mt-0.5">
-                        Standard platform billing rate applied dynamically to all institutes that do not have a custom override.
-                      </p>
+                  {/* Global Default Rate & Batch Activation Threshold Banners */}
+                  <div className="mb-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333] shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <h4 className="font-bold text-xs uppercase tracking-wider text-[#171613] dark:text-white flex items-center gap-1.5 font-mono">
+                          <Wallet className="h-4 w-4 text-[#7C4DEF]" />
+                          Global Default Per-Student Rate
+                        </h4>
+                        <p className="text-[11px] text-[#625F58] dark:text-[#A19D95] mt-0.5">
+                          Standard platform billing rate applied dynamically to all institutes without a custom override.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="relative">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono font-bold text-xs text-[#8A867D]">₹</span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="10"
+                            value={globalStudentRate}
+                            onChange={e => setGlobalStudentRate(Math.max(0, parseInt(e.target.value) || 0))}
+                            className="w-24 pl-7 pr-2 py-2 rounded-xl bg-[#FFFFFF] dark:bg-[#181818] border border-[#E5DACE] dark:border-[#333] text-xs font-mono font-bold text-[#171613] dark:text-white outline-none focus:border-[#7C4DEF]"
+                          />
+                        </div>
+                        <span className="text-[11px] text-[#8A867D] font-mono">/ mo</span>
+                        <button
+                          onClick={handleSaveGlobalStudentRate}
+                          disabled={savingPricingSettings || isReadOnly}
+                          className={`px-3.5 py-2 rounded-xl text-white font-bold text-xs shadow-xs transition flex items-center gap-1.5 ${
+                            isReadOnly ? 'bg-zinc-400 cursor-not-allowed opacity-60' : 'bg-[#7C4DEF] hover:bg-[#6337D6] cursor-pointer disabled:opacity-60'
+                          }`}
+                        >
+                          {savingPricingSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                          <span>Save</span>
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <div className="relative">
-                        <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono font-bold text-xs text-[#8A867D]">₹</span>
+
+                    <div className="p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333] shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <h4 className="font-bold text-xs uppercase tracking-wider text-[#171613] dark:text-white flex items-center gap-1.5 font-mono">
+                          <Building2 className="h-4 w-4 text-[#7C4DEF]" />
+                          Global Batch Activation Threshold
+                        </h4>
+                        <p className="text-[11px] text-[#625F58] dark:text-[#A19D95] mt-0.5">
+                          Default min students to activate a batch across all institutes (unless overridden per institute).
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
                         <input
                           type="number"
-                          min="0"
-                          step="10"
-                          value={globalStudentRate}
-                          onChange={e => setGlobalStudentRate(Math.max(0, parseInt(e.target.value) || 0))}
-                          className="w-28 pl-7 pr-3 py-2 rounded-xl bg-[#FFFFFF] dark:bg-[#181818] border border-[#E5DACE] dark:border-[#333] text-xs font-mono font-bold text-[#171613] dark:text-white outline-none focus:border-[#7C4DEF]"
+                          min="1"
+                          max="1000"
+                          value={globalBatchMinStudents}
+                          onChange={e => setGlobalBatchMinStudents(Math.max(1, parseInt(e.target.value) || 1))}
+                          className="w-20 px-2.5 py-2 rounded-xl bg-[#FFFFFF] dark:bg-[#181818] border border-[#E5DACE] dark:border-[#333] text-xs font-mono font-bold text-center text-[#171613] dark:text-white outline-none focus:border-[#7C4DEF]"
                         />
+                        <span className="text-[11px] text-[#8A867D] font-mono">students</span>
+                        <button
+                          onClick={handleSaveGlobalBatchThreshold}
+                          disabled={savingBatchSettings || isReadOnly}
+                          className={`px-3.5 py-2 rounded-xl text-white font-bold text-xs shadow-xs transition flex items-center gap-1.5 ${
+                            isReadOnly ? 'bg-zinc-400 cursor-not-allowed opacity-60' : 'bg-[#7C4DEF] hover:bg-[#6337D6] cursor-pointer disabled:opacity-60'
+                          }`}
+                        >
+                          {savingBatchSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                          <span>Save Default</span>
+                        </button>
                       </div>
-                      <span className="text-xs text-[#8A867D] font-mono">/ student / mo</span>
-                      <button
-                        onClick={handleSaveGlobalStudentRate}
-                        disabled={savingPricingSettings || isReadOnly}
-                        className={`px-4 py-2 rounded-xl text-white font-bold text-xs shadow-xs transition flex items-center gap-1.5 ${
-                          isReadOnly ? 'bg-zinc-400 cursor-not-allowed opacity-60' : 'bg-[#7C4DEF] hover:bg-[#6337D6] cursor-pointer disabled:opacity-60'
-                        }`}
-                      >
-                        {savingPricingSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                        <span>Save Default</span>
-                      </button>
                     </div>
                   </div>
 
@@ -2565,19 +2618,40 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
                             </div>
 
                             <div>
-                              <label className="block text-[10px] font-bold uppercase text-[#8A867D] mb-1">
-                                Batch Activation Threshold
-                              </label>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="block text-[10px] font-bold uppercase text-[#8A867D]">
+                                  Batch Activation Threshold
+                                </label>
+                                {editMinBatchThreshold !== '' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditMinBatchThreshold('')}
+                                    className="text-[10px] font-semibold text-[#7C4DEF] hover:underline cursor-pointer"
+                                  >
+                                    Use Global Default ({globalBatchMinStudents})
+                                  </button>
+                                ) : (
+                                  <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
+                                    Inheriting Global ({globalBatchMinStudents})
+                                  </span>
+                                )}
+                              </div>
                               <input
                                 type="number"
                                 min={1}
-                                max={100}
+                                max={1000}
+                                placeholder={`Global Default (${globalBatchMinStudents})`}
                                 value={editMinBatchThreshold}
-                                onChange={e => setEditMinBatchThreshold(Number(e.target.value))}
+                                onChange={e => {
+                                  const val = e.target.value.trim();
+                                  setEditMinBatchThreshold(val === '' ? '' : Math.max(1, Number(val) || 1));
+                                }}
                                 className="w-full rounded-xl border border-[#E5DACE] dark:border-[#333] bg-[#FFFCF7] dark:bg-[#252525] px-3 py-2 text-xs font-mono outline-none"
                               />
                               <span className="text-[10px] text-[#8A867D]">
-                                Minimum enrolled students to activate batch (Platform Default: 20)
+                                {editMinBatchThreshold === ''
+                                  ? `Using Platform Global Default (${globalBatchMinStudents} students). Enter a number to set an individual override.`
+                                  : `Custom institute override: ${editMinBatchThreshold} student(s) (Platform Default: ${globalBatchMinStudents})`}
                               </span>
                             </div>
                           </div>
@@ -2918,17 +2992,22 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
                                         {new Date(m.joinedAt).toLocaleDateString()}
                                       </td>
                                       <td className="py-2.5 px-3 text-right">
-                                        <button
-                                          type="button"
-                                          disabled={isReadOnly}
-                                          onClick={() => handleRemoveMember(m.id)}
-                                          className={`p-1 rounded text-rose-600 transition-colors ${
-                                            isReadOnly ? 'opacity-40 cursor-not-allowed' : 'hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer'
-                                          }`}
-                                          title={isReadOnly ? "Audit Mode: Member deletion disabled" : "Remove Member from Institute"}
-                                        >
-                                          <Trash2 className="w-3.5 h-3.5" />
-                                        </button>
+                                        {m.role === 'institute_admin' ? (
+                                          <span className="text-[10px] font-mono text-[#8A867D]">Director</span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            disabled={isReadOnly}
+                                            onClick={() => handleRemoveMember(m)}
+                                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold text-rose-600 border border-rose-200 dark:border-rose-900/50 transition-colors ${
+                                              isReadOnly ? 'opacity-40 cursor-not-allowed' : 'hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer'
+                                            }`}
+                                            title={isReadOnly ? "Audit Mode: Member deletion disabled" : `Permanently delete ${m.role === 'teacher' ? 'teacher' : 'student'}`}
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                            <span>Delete</span>
+                                          </button>
+                                        )}
                                       </td>
                                     </tr>
                                   ))

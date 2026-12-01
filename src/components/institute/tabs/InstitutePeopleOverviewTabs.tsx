@@ -8,7 +8,8 @@ import {
   Target,
   Folder as FolderIcon,
   Users,
-  ClipboardList
+  ClipboardList,
+  Trash2
 } from 'lucide-react';
 import { type InstitutePortalContext } from '../portalTypes';
 import { EmptyStateCard } from '../EmptyStateCard';
@@ -61,7 +62,9 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
     handleBulkPreview,
     handleBulkCommit,
     handleStudentLifecycle,
+    handleDeleteStudent,
     handleAddTeacher,
+    handleDeleteTeacher,
     handleCreateBatch,
     handleToggleBatchStatus,
     handleLoadExamReport
@@ -727,6 +730,15 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
                           >
                             Reset Pass
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteStudent(s)}
+                            className="px-2.5 py-1 rounded bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-[#B42318] dark:text-rose-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1"
+                            title="Permanently Delete Student"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Delete</span>
+                          </button>
                         </div>
                       ) : (
                         <p className="text-[11px] font-semibold text-[#7C4DEF]">
@@ -812,6 +824,15 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
                               className="px-2 py-1 rounded bg-[#F0EFEC] dark:bg-[#2A2A2A] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-[#171613] dark:text-white text-[10px] font-semibold cursor-pointer transition-colors"
                             >
                               Reset Pass
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteStudent(s)}
+                              className="px-2 py-1 rounded bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-[#B42318] dark:text-rose-300 text-[10px] font-semibold cursor-pointer transition-colors inline-flex items-center gap-1"
+                              title="Permanently Delete Student"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>Delete</span>
                             </button>
                           </td>
                         ) : (
@@ -1064,6 +1085,17 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
                         >
                           Reset Pass
                         </button>
+                        {effectiveRole !== 'teacher' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTeacher(t)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 border border-rose-200 dark:border-rose-900/60 text-[#B42318] dark:text-rose-300 text-[11px] font-semibold cursor-pointer transition-colors shadow-2xs inline-flex items-center gap-1"
+                            title="Permanently Delete Teacher"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}

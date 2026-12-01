@@ -3717,41 +3717,46 @@ var InstituteDataStore = class {
   async _executeFlushSupabaseSync(client) {
     if (Array.isArray(this.data.institutes) && this.data.institutes.length > 0) {
       try {
-        const rows = this.data.institutes.map((i) => ({
-          id: String(i.id),
-          name: String(i.name || ""),
-          code: String(i.code || "").toUpperCase(),
-          type: i.type || "coaching",
-          status: i.status || "pending",
-          is_verified: Boolean(i.isVerified),
-          owner_user_id: String(i.ownerUserId || ""),
-          owner_name: i.ownerName || "",
-          contact_email: String(i.contactEmail || ""),
-          contact_phone: i.contactPhone || "",
-          city: i.city || "",
-          state: i.state || "",
-          branding: i.branding || {},
-          pricing: {
-            ...i.pricing || {},
-            minStudentsToActivateBatch: i.minStudentsToActivateBatch !== void 0 ? i.minStudentsToActivateBatch : i.pricing?.minStudentsToActivateBatch
-          },
-          onboarding: i.onboarding || {},
-          onboarding_completed: Boolean(i.onboardingCompleted),
-          feature_flags: i.featureFlags || {},
-          default_student_password: i.defaultStudentPassword || "",
-          default_teacher_password: i.defaultTeacherPassword || "",
-          wallet_balance_inr: Number(i.walletBalanceInr || 0),
-          seat_limit: Number(i.seatLimit || 500),
-          allow_student_b2c_generation: Boolean(i.pricing?.allowStudentB2cGeneration),
-          rejection_reason: i.rejectionReason || null,
-          approved_at: i.approvedAt || null,
-          approved_by: i.approvedBy || null,
-          rejected_at: i.rejectedAt || null,
-          rejected_by: i.rejectedBy || null,
-          submitted_at: i.submittedAt || i.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-          created_at: i.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-          updated_at: i.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
+        const rows = this.data.institutes.map((i) => {
+          const cleanedPricing = { ...i.pricing || {} };
+          if (typeof i.minStudentsToActivateBatch === "number" && i.minStudentsToActivateBatch > 0) {
+            cleanedPricing.minStudentsToActivateBatch = Math.floor(i.minStudentsToActivateBatch);
+          } else {
+            delete cleanedPricing.minStudentsToActivateBatch;
+          }
+          return {
+            id: String(i.id),
+            name: String(i.name || ""),
+            code: String(i.code || "").toUpperCase(),
+            type: i.type || "coaching",
+            status: i.status || "pending",
+            is_verified: Boolean(i.isVerified),
+            owner_user_id: String(i.ownerUserId || ""),
+            owner_name: i.ownerName || "",
+            contact_email: String(i.contactEmail || ""),
+            contact_phone: i.contactPhone || "",
+            city: i.city || "",
+            state: i.state || "",
+            branding: i.branding || {},
+            pricing: cleanedPricing,
+            onboarding: i.onboarding || {},
+            onboarding_completed: Boolean(i.onboardingCompleted),
+            feature_flags: i.featureFlags || {},
+            default_student_password: i.defaultStudentPassword || "",
+            default_teacher_password: i.defaultTeacherPassword || "",
+            wallet_balance_inr: Number(i.walletBalanceInr || 0),
+            seat_limit: Number(i.seatLimit || 500),
+            allow_student_b2c_generation: Boolean(i.pricing?.allowStudentB2cGeneration),
+            rejection_reason: i.rejectionReason || null,
+            approved_at: i.approvedAt || null,
+            approved_by: i.approvedBy || null,
+            rejected_at: i.rejectedAt || null,
+            rejected_by: i.rejectedBy || null,
+            submitted_at: i.submittedAt || i.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+            created_at: i.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+            updated_at: i.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+          };
+        });
         await client.from("institutes").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing institutes:", e?.message || e);
@@ -3765,13 +3770,14 @@ var InstituteDataStore = class {
           name: String(b.name || ""),
           code: b.code || "",
           grade_or_course: b.gradeOrCourse || "",
-          subject: b.subject || "",
+          subject: b.subject || b.courseOrSubject || "",
           academic_year: b.academicYear || "2026-27",
           schedule_summary: b.scheduleSummary || "",
           teacher_ids: Array.isArray(b.teacherIds) ? b.teacherIds : [],
-          student_count: Number(b.studentCount || 0),
-          min_students_to_activate: Number(b.minStudentsToActivate || 20),
-          archived: Boolean(b.archived),
+          student_count: Array.isArray(b.studentIds) ? b.studentIds.length : Number(b.studentCount || 0),
+          // 0 acts as explicit sentinel for "inherit institute/global threshold" under NOT NULL schemas
+          min_students_to_activate: typeof b.minStudentsToActivate === "number" && b.minStudentsToActivate > 0 ? Math.floor(b.minStudentsToActivate) : 0,
+          archived: b.status === "archived" || Boolean(b.archived),
           created_at: b.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
           updated_at: b.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
         }));
@@ -4164,57 +4170,68 @@ var InstituteDataStore = class {
     this.data.institutes = list;
     this.save();
   }
-  deleteInstitute(instituteId) {
+  writeLocalDiskCache() {
+    if (process.env.DISABLE_LOCAL_DISK_DB === "true") return;
+    try {
+      this.ensureDir();
+      import_fs3.default.writeFileSync(INSTITUTE_DB_PATH, JSON.stringify(this.data, null, 2), "utf-8");
+      const stat = import_fs3.default.statSync(INSTITUTE_DB_PATH);
+      this.lastMtime = stat.mtimeMs;
+    } catch (_) {
+    }
+  }
+  async deleteInstitute(instituteId) {
     this.reloadIfChanged();
+    const targetInst = (this.data.institutes || []).find((i) => i.id === instituteId);
+    const affectedUserIds = /* @__PURE__ */ new Set();
+    if (targetInst?.ownerUserId) {
+      affectedUserIds.add(targetInst.ownerUserId);
+    }
+    for (const m of this.data.members || []) {
+      if (m.instituteId === instituteId && m.userId) {
+        affectedUserIds.add(m.userId);
+      }
+    }
     this.data.institutes = (this.data.institutes || []).filter((i) => i.id !== instituteId);
     this.data.members = (this.data.members || []).filter((m) => m.instituteId !== instituteId);
     this.data.batches = (this.data.batches || []).filter((b) => b.instituteId !== instituteId);
+    this.data.folders = (this.data.folders || []).filter((f) => f.instituteId !== instituteId);
+    this.data.masterContents = (this.data.masterContents || []).filter((mc) => mc.instituteId !== instituteId);
     this.data.assignments = (this.data.assignments || []).filter((a) => a.instituteId !== instituteId);
+    this.data.studentProgress = (this.data.studentProgress || []).filter((p) => p.instituteId !== instituteId);
     this.data.notices = (this.data.notices || []).filter((n) => n.instituteId !== instituteId);
     this.data.timetable = (this.data.timetable || []).filter((t) => t.instituteId !== instituteId);
     this.data.walletTransactions = (this.data.walletTransactions || []).filter((w) => w.instituteId !== instituteId);
     this.data.exams = (this.data.exams || []).filter((e) => e.instituteId !== instituteId);
     this.data.examAttempts = (this.data.examAttempts || []).filter((ea) => ea.instituteId !== instituteId);
-    this.save();
+    this.data.attendanceSessions = (this.data.attendanceSessions || []).filter((s) => s.instituteId !== instituteId);
+    this.data.attendanceRecords = (this.data.attendanceRecords || []).filter((r) => r.instituteId !== instituteId);
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer);
+      this.syncDebounceTimer = null;
+    }
+    this.writeLocalDiskCache();
     const client = this.getSupabaseClient();
     if (client) {
-      client.from("institutes").delete().eq("id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_members").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_batches").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_folders").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_master_contents").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_assignments").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_student_progress").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_scheduled_exams").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_exam_attempts").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_notices").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_timetable").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
-      client.from("institute_wallet_transactions").delete().eq("institute_id", instituteId).then(() => {
-      }).catch(() => {
-      });
+      await Promise.allSettled([
+        client.from("institute_exam_attempts").delete().eq("institute_id", instituteId),
+        client.from("institute_scheduled_exams").delete().eq("institute_id", instituteId),
+        client.from("institute_student_progress").delete().eq("institute_id", instituteId),
+        client.from("institute_assignments").delete().eq("institute_id", instituteId),
+        client.from("institute_master_contents").delete().eq("institute_id", instituteId),
+        client.from("institute_folders").delete().eq("institute_id", instituteId),
+        client.from("institute_notices").delete().eq("institute_id", instituteId),
+        client.from("institute_timetable").delete().eq("institute_id", instituteId),
+        client.from("institute_wallet_transactions").delete().eq("institute_id", instituteId),
+        client.from("institute_batches").delete().eq("institute_id", instituteId),
+        client.from("institute_members").delete().eq("institute_id", instituteId)
+      ]);
+      try {
+        await client.from("institutes").delete().eq("id", instituteId);
+      } catch (_) {
+      }
     }
+    return Array.from(affectedUserIds);
   }
   getMembers() {
     this.reloadIfChanged();
@@ -4765,6 +4782,95 @@ var InstituteDataStore = class {
     }
     return autoSubmittedCount;
   }
+  mapSupabaseInstituteRow(r) {
+    const rawThreshold = r.pricing?.minStudentsToActivateBatch !== void 0 ? Number(r.pricing.minStudentsToActivateBatch) : r.min_students_to_activate_batch !== void 0 ? Number(r.min_students_to_activate_batch) : void 0;
+    const minStudentsToActivateBatch = rawThreshold !== void 0 && !isNaN(rawThreshold) && rawThreshold > 0 ? Math.floor(rawThreshold) : void 0;
+    return {
+      id: r.id,
+      name: r.name,
+      code: r.code,
+      type: r.type || "coaching",
+      status: r.status || "pending",
+      isVerified: Boolean(r.is_verified),
+      ownerUserId: r.owner_user_id,
+      ownerName: r.owner_name || "",
+      contactEmail: r.contact_email || "",
+      contactPhone: r.contact_phone || "",
+      city: r.city || "",
+      state: r.state || "",
+      branding: r.branding || {},
+      pricing: r.pricing || {},
+      minStudentsToActivateBatch,
+      onboarding: r.onboarding || {},
+      onboardingCompleted: Boolean(r.onboarding_completed),
+      featureFlags: r.feature_flags || {},
+      defaultStudentPassword: r.default_student_password || "",
+      defaultTeacherPassword: r.default_teacher_password || "",
+      walletBalanceInr: Number(r.wallet_balance_inr || 0),
+      seatLimit: Number(r.seat_limit || 500),
+      rejectionReason: r.rejection_reason || void 0,
+      approvedAt: r.approved_at || void 0,
+      approvedBy: r.approved_by || void 0,
+      rejectedAt: r.rejected_at || void 0,
+      rejectedBy: r.rejected_by || void 0,
+      submittedAt: r.submitted_at || r.created_at,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at
+    };
+  }
+  mapSupabaseBatchRow(b) {
+    const rawBatchMin = b.min_students_to_activate !== null && b.min_students_to_activate !== void 0 ? Number(b.min_students_to_activate) : void 0;
+    const minStudentsToActivate = rawBatchMin !== void 0 && !isNaN(rawBatchMin) && rawBatchMin > 0 ? Math.floor(rawBatchMin) : void 0;
+    const isArchived = Boolean(b.archived);
+    const subjectOrCourse = b.subject || b.grade_or_course || "General Science & Academics";
+    return {
+      id: b.id,
+      instituteId: b.institute_id,
+      name: b.name,
+      code: b.code || "",
+      gradeOrCourse: b.grade_or_course || "",
+      subject: b.subject || "",
+      academicYear: b.academic_year || "2026-27",
+      scheduleSummary: b.schedule_summary || "",
+      description: "",
+      courseOrSubject: subjectOrCourse,
+      teacherIds: Array.isArray(b.teacher_ids) ? b.teacher_ids : [],
+      studentIds: [],
+      studentCount: Number(b.student_count || 0),
+      minStudentsToActivate,
+      archived: isArchived,
+      status: isArchived ? "archived" : "forming",
+      createdByUserId: b.created_by_user_id || "",
+      createdAt: b.created_at,
+      updatedAt: b.updated_at
+    };
+  }
+  reconcileBatchesAfterHydrate() {
+    const defaultThreshold = this.getDefaultMinStudentsToActivateBatch();
+    const instById = /* @__PURE__ */ new Map();
+    for (const inst of this.data.institutes || []) {
+      instById.set(inst.id, inst);
+    }
+    for (const batch of this.data.batches || []) {
+      const enrolledUserIds = Array.from(new Set(
+        (this.data.members || []).filter(
+          (m) => m.instituteId === batch.instituteId && m.role === "institute_student" && m.status !== "deleted" && (m.batchIds || []).includes(batch.id)
+        ).map((m) => m.userId || m.id).filter(Boolean)
+      ));
+      batch.studentIds = enrolledUserIds;
+      batch.studentCount = enrolledUserIds.length;
+      batch.courseOrSubject = batch.courseOrSubject || batch.subject || "General Science & Academics";
+      batch.description = batch.description || "";
+      const inst = instById.get(batch.instituteId);
+      const effectiveThreshold = typeof batch.minStudentsToActivate === "number" && batch.minStudentsToActivate > 0 ? batch.minStudentsToActivate : inst && typeof inst.minStudentsToActivateBatch === "number" && inst.minStudentsToActivateBatch > 0 ? inst.minStudentsToActivateBatch : defaultThreshold;
+      if (batch.archived === true || batch.status === "archived") {
+        batch.status = "archived";
+        batch.archived = true;
+      } else {
+        batch.status = enrolledUserIds.length >= effectiveThreshold ? "active" : "forming";
+      }
+    }
+  }
   /**
    * Ephemeral Disk Safety & Supabase Primary Source of Truth (Issue #1):
    * On startup, always treat Supabase as primary whenever cloud records exist;
@@ -4831,56 +4937,9 @@ var InstituteDataStore = class {
           console.warn("[InstituteStore Hydrate] Error parsing systemSettings from Supabase:", e);
         }
       }
-      this.data.institutes = instRows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        code: r.code,
-        type: r.type || "coaching",
-        status: r.status || "pending",
-        isVerified: Boolean(r.is_verified),
-        ownerUserId: r.owner_user_id,
-        ownerName: r.owner_name || "",
-        contactEmail: r.contact_email || "",
-        contactPhone: r.contact_phone || "",
-        city: r.city || "",
-        state: r.state || "",
-        branding: r.branding || {},
-        pricing: r.pricing || {},
-        minStudentsToActivateBatch: r.pricing?.minStudentsToActivateBatch !== void 0 ? Number(r.pricing.minStudentsToActivateBatch) : r.min_students_to_activate_batch !== void 0 ? Number(r.min_students_to_activate_batch) : void 0,
-        onboarding: r.onboarding || {},
-        onboardingCompleted: Boolean(r.onboarding_completed),
-        featureFlags: r.feature_flags || {},
-        defaultStudentPassword: r.default_student_password || "",
-        defaultTeacherPassword: r.default_teacher_password || "",
-        walletBalanceInr: Number(r.wallet_balance_inr || 0),
-        seatLimit: Number(r.seat_limit || 500),
-        rejectionReason: r.rejection_reason || void 0,
-        approvedAt: r.approved_at || void 0,
-        approvedBy: r.approved_by || void 0,
-        rejectedAt: r.rejected_at || void 0,
-        rejectedBy: r.rejected_by || void 0,
-        submittedAt: r.submitted_at || r.created_at,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at
-      }));
+      this.data.institutes = instRows.map((r) => this.mapSupabaseInstituteRow(r));
       if (Array.isArray(batchesRes.data)) {
-        this.data.batches = batchesRes.data.map((b) => ({
-          id: b.id,
-          instituteId: b.institute_id,
-          name: b.name,
-          code: b.code || "",
-          gradeOrCourse: b.grade_or_course || "",
-          subject: b.subject || "",
-          academicYear: b.academic_year || "2026-27",
-          scheduleSummary: b.schedule_summary || "",
-          teacherIds: Array.isArray(b.teacher_ids) ? b.teacher_ids : [],
-          studentIds: [],
-          studentCount: Number(b.student_count || 0),
-          minStudentsToActivate: Number(b.min_students_to_activate || 20),
-          archived: Boolean(b.archived),
-          createdAt: b.created_at,
-          updatedAt: b.updated_at
-        }));
+        this.data.batches = batchesRes.data.map((b) => this.mapSupabaseBatchRow(b));
       }
       if (Array.isArray(membersRes.data)) {
         const rawMembers = membersRes.data.map((m) => ({
@@ -4928,9 +4987,9 @@ var InstituteDataStore = class {
           }).catch(() => {
           });
         }
-        for (const batch of this.data.batches) {
-          batch.studentIds = this.data.members.filter((m) => m.role === "institute_student" && m.status !== "deleted" && (m.batchIds || []).includes(batch.id)).map((m) => m.id);
-        }
+        this.reconcileBatchesAfterHydrate();
+      } else {
+        this.reconcileBatchesAfterHydrate();
       }
       if (Array.isArray(foldersRes.data)) {
         this.data.folders = foldersRes.data.map((f) => ({
@@ -5153,38 +5212,7 @@ var InstituteDataStore = class {
       }
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
       const dbInstIds = new Set(dbInstitutes.map((r) => r.id));
-      this.data.institutes = dbInstitutes.map((r) => ({
-        id: r.id,
-        name: r.name,
-        code: r.code,
-        type: r.type || "coaching",
-        status: r.status || "pending",
-        isVerified: Boolean(r.is_verified),
-        ownerUserId: r.owner_user_id,
-        ownerName: r.owner_name || "",
-        contactEmail: r.contact_email || "",
-        contactPhone: r.contact_phone || "",
-        city: r.city || "",
-        state: r.state || "",
-        branding: r.branding || {},
-        pricing: r.pricing || {},
-        minStudentsToActivateBatch: r.pricing?.minStudentsToActivateBatch !== void 0 ? Number(r.pricing.minStudentsToActivateBatch) : r.min_students_to_activate_batch !== void 0 ? Number(r.min_students_to_activate_batch) : void 0,
-        onboarding: r.onboarding || {},
-        onboardingCompleted: Boolean(r.onboarding_completed),
-        featureFlags: r.feature_flags || {},
-        defaultStudentPassword: r.default_student_password || "",
-        defaultTeacherPassword: r.default_teacher_password || "",
-        walletBalanceInr: Number(r.wallet_balance_inr || 0),
-        seatLimit: Number(r.seat_limit || 500),
-        rejectionReason: r.rejection_reason || void 0,
-        approvedAt: r.approved_at || void 0,
-        approvedBy: r.approved_by || void 0,
-        rejectedAt: r.rejected_at || void 0,
-        rejectedBy: r.rejected_by || void 0,
-        submittedAt: r.submitted_at || r.created_at,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at
-      }));
+      this.data.institutes = dbInstitutes.map((r) => this.mapSupabaseInstituteRow(r));
       if (Array.isArray(membersRes.data)) {
         const rawMembers = membersRes.data.filter((m) => dbInstIds.has(m.institute_id)).map((m) => ({
           id: m.id,
@@ -5233,26 +5261,11 @@ var InstituteDataStore = class {
         this.data.members = (this.data.members || []).filter((m) => dbInstIds.has(m.instituteId));
       }
       if (Array.isArray(batchesRes.data)) {
-        this.data.batches = batchesRes.data.filter((b) => dbInstIds.has(b.institute_id)).map((b) => ({
-          id: b.id,
-          instituteId: b.institute_id,
-          name: b.name,
-          code: b.code || "",
-          gradeOrCourse: b.grade_or_course || "",
-          subject: b.subject || "",
-          academicYear: b.academic_year || "2026-27",
-          scheduleSummary: b.schedule_summary || "",
-          teacherIds: Array.isArray(b.teacher_ids) ? b.teacher_ids : [],
-          studentIds: [],
-          studentCount: Number(b.student_count || 0),
-          minStudentsToActivate: Number(b.min_students_to_activate || 20),
-          archived: Boolean(b.archived),
-          createdAt: b.created_at,
-          updatedAt: b.updated_at
-        }));
+        this.data.batches = batchesRes.data.filter((b) => dbInstIds.has(b.institute_id)).map((b) => this.mapSupabaseBatchRow(b));
       } else {
         this.data.batches = (this.data.batches || []).filter((b) => dbInstIds.has(b.instituteId));
       }
+      this.reconcileBatchesAfterHydrate();
       this.data.folders = (this.data.folders || []).filter((f) => dbInstIds.has(f.instituteId));
       this.data.assignments = (this.data.assignments || []).filter((a) => dbInstIds.has(a.instituteId));
       this.data.exams = (this.data.exams || []).filter((e) => dbInstIds.has(e.instituteId));
@@ -6970,7 +6983,8 @@ function registerInstituteRoutes(app2, deps) {
     if (!ctx) return;
     const { institute, effectiveRole, userId, member } = ctx;
     const allMembers = instituteStore.getMembers().filter((m) => m.instituteId === institute.id && m.status !== "deleted");
-    const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === institute.id);
+    const globalBatches = instituteStore.getBatches();
+    const allBatches = globalBatches.filter((b) => b.instituteId === institute.id);
     const allMasterContents = instituteStore.getMasterContents().filter((c) => c.instituteId === institute.id && c.status !== "archived");
     const allFolders = instituteStore.getFolders().filter((f) => f.instituteId === institute.id && f.status !== "archived").map((folder) => ({
       ...folder,
@@ -6983,23 +6997,8 @@ function registerInstituteRoutes(app2, deps) {
     const allNotices = instituteStore.getNotices().filter((n) => n.instituteId === institute.id);
     const allTimetable = instituteStore.getTimetable().filter((t) => t.instituteId === institute.id);
     const walletTransactions = instituteStore.getWalletTransactions().filter((w) => w.instituteId === institute.id);
-    let batchesChanged = false;
-    for (const b of allBatches) {
-      if (b.status === "archived") continue;
-      const threshold = getEffectiveBatchThreshold(b, institute);
-      const studentCount = (b.studentIds || []).length;
-      if (studentCount >= threshold && b.status === "forming") {
-        b.status = "active";
-        b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        batchesChanged = true;
-      } else if (studentCount < threshold && b.status === "active") {
-        b.status = "forming";
-        b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        batchesChanged = true;
-      }
-    }
-    if (batchesChanged) {
-      instituteStore.setBatches(allBatches);
+    if (syncInstituteBatchStatuses(allBatches, institute)) {
+      instituteStore.setBatches(globalBatches);
     }
     const studentBatchIds = new Set(
       effectiveRole === "institute_student" && member?.batchIds ? member.batchIds : []
@@ -7205,6 +7204,39 @@ function registerInstituteRoutes(app2, deps) {
       return institute.minStudentsToActivateBatch;
     }
     return instituteStore.getDefaultMinStudentsToActivateBatch();
+  }
+  function syncInstituteBatchStatuses(batches, institute, options) {
+    let modified = false;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    for (const b of batches) {
+      if (b.instituteId !== institute.id) continue;
+      if (b.status === "archived" || b.archived) {
+        if (b.status !== "archived") {
+          b.status = "archived";
+          b.archived = true;
+          b.updatedAt = nowIso;
+          modified = true;
+        }
+        continue;
+      }
+      if (options?.resetAllBatchOverrides && b.minStudentsToActivate !== void 0) {
+        b.minStudentsToActivate = void 0;
+        modified = true;
+      } else if (options?.clearLegacyDefault && (b.minStudentsToActivate === 20 || options.prevDefault !== void 0 && b.minStudentsToActivate === options.prevDefault)) {
+        b.minStudentsToActivate = void 0;
+        modified = true;
+      }
+      const threshold = getEffectiveBatchThreshold(b, institute);
+      const studentCount = (b.studentIds || []).length;
+      const nextStatus = studentCount >= threshold ? "active" : "forming";
+      if (b.status !== nextStatus || b.studentCount !== studentCount) {
+        b.status = nextStatus;
+        b.studentCount = studentCount;
+        b.updatedAt = nowIso;
+        modified = true;
+      }
+    }
+    return modified;
   }
   const instituteEnrollmentLocks = /* @__PURE__ */ new Map();
   async function withInstituteEnrollmentLock(instituteId, task) {
@@ -7708,10 +7740,12 @@ function registerInstituteRoutes(app2, deps) {
       const batches = instituteStore.getBatches();
       for (const b of batches) {
         if (b.instituteId === ctx.institute.id) {
-          b.studentIds = b.studentIds.filter((id) => id !== member.userId);
+          b.studentIds = (b.studentIds || []).filter((id) => id !== member.userId && id !== member.id);
         }
       }
+      syncInstituteBatchStatuses(batches, ctx.institute);
       instituteStore.setBatches(batches);
+      await instituteStore.flushCriticalSync();
       return res.json({
         success: true,
         message: "Student enrollment permanently closed and removed from active batches with audit trail."
@@ -7880,6 +7914,7 @@ function registerInstituteRoutes(app2, deps) {
     }
     member.updatedAt = nowIso;
     instituteStore.setMembers(members);
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       message: `Updated assignments for teacher ${member.name}.`,
@@ -7919,6 +7954,51 @@ function registerInstituteRoutes(app2, deps) {
       message: `Password for teacher ${member.name} (${member.loginId}) reset to: ${nextPass}`,
       password: nextPass,
       teacher: member
+    });
+  });
+  app2.delete("/api/institute/:instituteId/teachers/:memberId", async (req, res) => {
+    const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+      "platform_admin",
+      "institute_admin"
+    ]);
+    if (!ctx) return;
+    const { memberId } = req.params;
+    const members = instituteStore.getMembers();
+    const member = members.find(
+      (m) => (m.id === memberId || m.loginId === memberId || m.userId === memberId) && m.instituteId === ctx.institute.id && m.role === "teacher" && m.status !== "deleted"
+    );
+    if (!member) {
+      return res.status(404).json({ success: false, error: "Teacher record not found." });
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    member.status = "deleted";
+    member.deletedAt = nowIso;
+    member.deletedByUserId = ctx.userId;
+    member.deletionReason = String(req.body?.reason || "Deleted by Institute Admin");
+    member.batchIds = [];
+    member.folderIds = [];
+    member.updatedAt = nowIso;
+    instituteStore.setMembers(members);
+    const batches = instituteStore.getBatches();
+    let batchesModified = false;
+    for (const b of batches) {
+      if (b.instituteId === ctx.institute.id && Array.isArray(b.teacherIds)) {
+        const nextTeachers = b.teacherIds.filter((id) => id !== member.userId && id !== member.id);
+        if (nextTeachers.length !== b.teacherIds.length) {
+          b.teacherIds = nextTeachers;
+          b.updatedAt = nowIso;
+          batchesModified = true;
+        }
+      }
+    }
+    if (batchesModified) {
+      instituteStore.setBatches(batches);
+    }
+    serverDb2.revokeUserSessions(member.userId);
+    await instituteStore.flushCriticalSync();
+    return res.json({
+      success: true,
+      message: `Teacher "${member.name}" removed from institute successfully.`
     });
   });
   app2.post("/api/institute/:instituteId/batches", async (req, res) => {
@@ -7981,6 +8061,7 @@ function registerInstituteRoutes(app2, deps) {
       }
     }
     instituteStore.setMembers(members);
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       batch: {
@@ -8038,6 +8119,7 @@ function registerInstituteRoutes(app2, deps) {
     }
     batch.updatedAt = nowIso;
     instituteStore.setBatches(batches);
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       batch: {
@@ -10679,7 +10761,7 @@ ${combinedContent}
       }
       if (req.body.minStudentsToActivateBatch !== void 0 && ctx.effectiveRole === "platform_admin") {
         const parsed = Number(req.body.minStudentsToActivateBatch);
-        inst.minStudentsToActivateBatch = parsed > 0 ? parsed : void 0;
+        inst.minStudentsToActivateBatch = parsed > 0 ? Math.floor(parsed) : void 0;
         if (!inst.pricing) {
           inst.pricing = {
             pricePerStudentPerMonthInr: 200,
@@ -10688,30 +10770,19 @@ ${combinedContent}
             lowBalanceThresholdInr: 2e3
           };
         }
-        inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
-        const batches = instituteStore.getBatches();
-        let batchesModified = false;
-        for (const b of batches) {
-          if (b.instituteId === inst.id && b.status !== "archived") {
-            const threshold = getEffectiveBatchThreshold(b, inst);
-            const count = (b.studentIds || []).length;
-            if (count >= threshold && b.status === "forming") {
-              b.status = "active";
-              b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-              batchesModified = true;
-            } else if (count < threshold && b.status === "active") {
-              b.status = "forming";
-              b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-              batchesModified = true;
-            }
-          }
+        if (inst.minStudentsToActivateBatch !== void 0) {
+          inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+        } else {
+          delete inst.pricing.minStudentsToActivateBatch;
         }
-        if (batchesModified) {
+        const batches = instituteStore.getBatches();
+        if (syncInstituteBatchStatuses(batches, inst, { clearLegacyDefault: true })) {
           instituteStore.setBatches(batches);
         }
       }
       inst.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       instituteStore.setInstitutes(institutes);
+      await instituteStore.flushCriticalSync();
       return res.json({ success: true, institute: inst });
     } catch (err) {
       return res.status(400).json({ success: false, error: err.message || "Branding update failed." });
@@ -10905,6 +10976,7 @@ ${combinedContent}
       return res.status(400).json({ success: false, error: "Default per-student rate must be a non-negative number." });
     }
     instituteStore.setSystemSettings({ defaultPricePerStudentPerMonthInr: num });
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       defaultPricePerStudentPerMonthInr: num
@@ -10919,32 +10991,24 @@ ${combinedContent}
       return res.status(403).json({ success: false, error: "Permission Denied: Read-Only Audit accounts cannot modify platform settings." });
     }
     const { defaultMinStudentsToActivateBatch } = req.body;
-    const num = Number(defaultMinStudentsToActivateBatch);
+    const num = Math.floor(Number(defaultMinStudentsToActivateBatch));
     if (!num || num < 1) {
       return res.status(400).json({ success: false, error: "Default minimum student count must be at least 1." });
     }
+    const prevDefault = instituteStore.getDefaultMinStudentsToActivateBatch();
     instituteStore.setSystemSettings({ defaultMinStudentsToActivateBatch: num });
     const batches = instituteStore.getBatches();
     const institutes = instituteStore.getInstitutes();
     let batchesModified = false;
-    for (const b of batches) {
-      if (b.status === "archived") continue;
-      const inst = institutes.find((i) => i.id === b.instituteId);
-      const threshold = getEffectiveBatchThreshold(b, inst);
-      const count = (b.studentIds || []).length;
-      if (count >= threshold && b.status === "forming") {
-        b.status = "active";
-        b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        batchesModified = true;
-      } else if (count < threshold && b.status === "active") {
-        b.status = "forming";
-        b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    for (const inst of institutes) {
+      if (syncInstituteBatchStatuses(batches, inst, { clearLegacyDefault: true, prevDefault })) {
         batchesModified = true;
       }
     }
     if (batchesModified) {
       instituteStore.setBatches(batches);
     }
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       defaultMinStudentsToActivateBatch: num
@@ -10959,14 +11023,14 @@ ${combinedContent}
       return res.status(403).json({ success: false, error: "Permission Denied: Read-Only Audit accounts cannot modify institutes." });
     }
     const { instituteId } = req.params;
-    const { minStudentsToActivate } = req.body;
+    const { minStudentsToActivate, resetBatchOverrides } = req.body;
     const institutes = instituteStore.getInstitutes();
     const inst = institutes.find((i) => i.id === instituteId);
     if (!inst) {
       return res.status(404).json({ success: false, error: "Institute not found." });
     }
     const num = Number(minStudentsToActivate);
-    inst.minStudentsToActivateBatch = num > 0 ? num : void 0;
+    inst.minStudentsToActivateBatch = num > 0 ? Math.floor(num) : void 0;
     if (!inst.pricing) {
       inst.pricing = {
         pricePerStudentPerMonthInr: 200,
@@ -10975,29 +11039,21 @@ ${combinedContent}
         lowBalanceThresholdInr: 2e3
       };
     }
-    inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+    if (inst.minStudentsToActivateBatch !== void 0) {
+      inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+    } else {
+      delete inst.pricing.minStudentsToActivateBatch;
+    }
     inst.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     instituteStore.setInstitutes(institutes);
     const batches = instituteStore.getBatches();
-    let batchesModified = false;
-    for (const b of batches) {
-      if (b.instituteId === inst.id && b.status !== "archived") {
-        const threshold = getEffectiveBatchThreshold(b, inst);
-        const count = (b.studentIds || []).length;
-        if (count >= threshold && b.status === "forming") {
-          b.status = "active";
-          b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-          batchesModified = true;
-        } else if (count < threshold && b.status === "active") {
-          b.status = "forming";
-          b.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-          batchesModified = true;
-        }
-      }
-    }
-    if (batchesModified) {
+    if (syncInstituteBatchStatuses(batches, inst, {
+      clearLegacyDefault: true,
+      resetAllBatchOverrides: resetBatchOverrides !== false
+    })) {
       instituteStore.setBatches(batches);
     }
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       instituteId: inst.id,
@@ -11026,16 +11082,15 @@ ${combinedContent}
       return res.status(404).json({ success: false, error: "Batch not found." });
     }
     const num = Number(minStudentsToActivate);
-    batch.minStudentsToActivate = num > 0 ? num : void 0;
+    batch.minStudentsToActivate = num > 0 ? Math.floor(num) : void 0;
     batch.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     const threshold = getEffectiveBatchThreshold(batch, inst);
     const count = (batch.studentIds || []).length;
-    if (count >= threshold && batch.status === "forming") {
-      batch.status = "active";
-    } else if (count < threshold && batch.status === "active") {
-      batch.status = "forming";
+    if (batch.status !== "archived" && !batch.archived) {
+      batch.status = count >= threshold ? "active" : "forming";
     }
     instituteStore.setBatches(batches);
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       batchId: batch.id,
@@ -11062,6 +11117,7 @@ ${combinedContent}
     const totalTeachers = activeMembers.filter((m) => m.role === "teacher").length;
     const totalWalletPoolInr = institutes.reduce((sum, inst) => sum + (inst.walletBalanceInr || 0), 0);
     const totalRevenueCollectedInr = txns.filter((t) => t.type === "topup" && t.amountInr > 0).reduce((sum, t) => sum + t.amountInr, 0);
+    const defaultBatchThreshold = instituteStore.getDefaultMinStudentsToActivateBatch();
     const detailedInstitutes = institutes.map((inst) => {
       const instMembers = activeMembers.filter((m) => m.instituteId === inst.id);
       const studentCount = instMembers.filter((m) => m.role === "institute_student").length;
@@ -11090,7 +11146,8 @@ ${combinedContent}
           allowStudentB2cGeneration: Boolean(inst.pricing?.allowStudentB2cGeneration)
         },
         overdraftLimitInr: inst.overdraftLimitInr ?? 0,
-        minStudentsToActivateBatch: inst.minStudentsToActivateBatch ?? instituteStore.getDefaultMinStudentsToActivateBatch(),
+        minStudentsToActivateBatch: inst.minStudentsToActivateBatch ?? defaultBatchThreshold,
+        customMinStudentsToActivateBatch: inst.minStudentsToActivateBatch ?? null,
         featureFlags: {
           enableAiNotes: inst.featureFlags?.enableAiNotes ?? true,
           enableHandwrittenNotes: inst.featureFlags?.enableHandwrittenNotes ?? true,
@@ -11111,6 +11168,7 @@ ${combinedContent}
     });
     return res.json({
       success: true,
+      defaultMinStudentsToActivateBatch: defaultBatchThreshold,
       metrics: {
         totalInstitutes: institutes.length,
         activeInstitutes: institutes.filter((i) => i.status === "approved").length,
@@ -11180,7 +11238,20 @@ ${combinedContent}
       inst.overdraftLimitInr = Math.max(0, Number(overdraftLimitInr));
     }
     if (minStudentsToActivateBatch !== void 0) {
-      inst.minStudentsToActivateBatch = Math.max(1, Number(minStudentsToActivateBatch));
+      if (minStudentsToActivateBatch === null || minStudentsToActivateBatch === "" || Number(minStudentsToActivateBatch) <= 0) {
+        inst.minStudentsToActivateBatch = void 0;
+        delete inst.pricing.minStudentsToActivateBatch;
+      } else {
+        inst.minStudentsToActivateBatch = Math.max(1, Math.floor(Number(minStudentsToActivateBatch)));
+        inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+      }
+      const batches = instituteStore.getBatches();
+      if (syncInstituteBatchStatuses(batches, inst, {
+        clearLegacyDefault: true,
+        resetAllBatchOverrides: req.body.applyToExistingBatches !== false
+      })) {
+        instituteStore.setBatches(batches);
+      }
     }
     if (featureFlags && typeof featureFlags === "object") {
       inst.featureFlags = {
@@ -11190,6 +11261,7 @@ ${combinedContent}
     }
     inst.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     instituteStore.setInstitutes(institutes);
+    await instituteStore.flushCriticalSync();
     return res.json({
       success: true,
       message: "Institute configuration updated successfully.",
@@ -11399,15 +11471,45 @@ ${combinedContent}
       return res.status(403).json({ success: false, error: "Permission Denied: Read-Only Audit accounts cannot remove members." });
     }
     const { instituteId, memberId } = req.params;
+    const institutes = instituteStore.getInstitutes();
+    const inst = institutes.find((i) => i.id === instituteId);
     const members = instituteStore.getMembers();
-    const memIdx = members.findIndex((m) => m.id === memberId && m.instituteId === instituteId);
+    const memIdx = members.findIndex((m) => m.id === memberId && m.instituteId === instituteId && m.status !== "deleted");
     if (memIdx === -1) {
       return res.status(404).json({ success: false, error: "Member not found." });
     }
-    members[memIdx].status = "deleted";
-    members[memIdx].updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const member = members[memIdx];
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    member.status = "deleted";
+    member.deletedAt = nowIso;
+    member.deletedByUserId = auth.userId;
+    member.deletionReason = "Removed by Super Admin";
+    member.batchIds = [];
+    member.folderIds = [];
+    member.updatedAt = nowIso;
     instituteStore.setMembers(members);
-    serverDb2.revokeUserSessions(members[memIdx].userId);
+    const batches = instituteStore.getBatches();
+    let batchesModified = false;
+    for (const b of batches) {
+      if (b.instituteId === instituteId) {
+        const nextStudents = (b.studentIds || []).filter((id) => id !== member.userId && id !== member.id);
+        const nextTeachers = (b.teacherIds || []).filter((id) => id !== member.userId && id !== member.id);
+        if (nextStudents.length !== (b.studentIds || []).length || nextTeachers.length !== (b.teacherIds || []).length) {
+          b.studentIds = nextStudents;
+          b.teacherIds = nextTeachers;
+          b.updatedAt = nowIso;
+          batchesModified = true;
+        }
+      }
+    }
+    if (inst && syncInstituteBatchStatuses(batches, inst)) {
+      batchesModified = true;
+    }
+    if (batchesModified) {
+      instituteStore.setBatches(batches);
+    }
+    serverDb2.revokeUserSessions(member.userId);
+    await instituteStore.flushCriticalSync();
     return res.json({ success: true, message: "Member removed from institute successfully." });
   });
   app2.post("/api/platform/sync-supabase", async (req, res) => {
@@ -11435,7 +11537,10 @@ ${combinedContent}
     if (!inst) {
       return res.status(404).json({ success: false, error: "Institute not found." });
     }
-    instituteStore.deleteInstitute(instituteId);
+    const affectedUserIds = await instituteStore.deleteInstitute(instituteId);
+    for (const uid of affectedUserIds) {
+      serverDb2.revokeUserSessions(uid);
+    }
     return res.json({ success: true, message: `Institute "${inst.name}" and all cloud data deleted successfully.` });
   });
   app2.delete("/api/institute/:instituteId", async (req, res) => {
@@ -11467,7 +11572,10 @@ ${combinedContent}
           error: "Permission Denied: Read-Only Audit accounts cannot delete institutes."
         });
       }
-      instituteStore.deleteInstitute(instituteId);
+      const affectedUserIds = await instituteStore.deleteInstitute(instituteId);
+      for (const uid of affectedUserIds) {
+        serverDb2.revokeUserSessions(uid);
+      }
       return res.json({
         success: true,
         message: `Institute "${institute.name}" and all associated data have been permanently deleted.`

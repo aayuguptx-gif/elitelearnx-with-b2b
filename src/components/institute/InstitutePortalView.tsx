@@ -1544,6 +1544,41 @@ export default function InstitutePortalView({
     }
   };
 
+  const handleDeleteStudent = async (student: any) => {
+    if (!selectedInstituteId || !student?.id) return;
+    if (
+      !window.confirm(
+        `Permanently delete student "${student.name}" (${student.loginId})? They will be removed from all batches and their login will be revoked.`
+      )
+    ) {
+      return;
+    }
+    await handleStudentLifecycle(student.id, 'permanent_delete', {
+      confirmPermanentDelete: 'CONFIRM_DELETE',
+      reason: 'Deleted by Institute Admin'
+    });
+  };
+
+  const handleDeleteTeacher = async (teacher: any) => {
+    if (!selectedInstituteId || !teacher?.id) return;
+    if (
+      !window.confirm(
+        `Permanently delete teacher "${teacher.name}" (${teacher.loginId})? They will be unassigned from all batches and their login will be revoked.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/institute/${selectedInstituteId}/teachers/${teacher.id}`, {
+        method: 'DELETE'
+      });
+      notifySuccess(res.message || `Teacher "${teacher.name}" deleted.`);
+      await loadInstituteDashboard(selectedInstituteId);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to delete teacher.');
+    }
+  };
+
 
 
   const handleCreateBatch = async (e: React.FormEvent) => {
@@ -3619,8 +3654,10 @@ export default function InstitutePortalView({
     handleBulkPreview,
     handleBulkCommit,
     handleStudentLifecycle,
+    handleDeleteStudent,
     handleAddTeacher,
     handleSaveTeacherAssignments,
+    handleDeleteTeacher,
     handleCreateBatch,
     handleToggleBatchStatus,
     handleCreateFolder,

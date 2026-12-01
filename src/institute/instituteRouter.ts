@@ -1652,7 +1652,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     const allMembers = instituteStore
       .getMembers()
       .filter(m => m.instituteId === institute.id && m.status !== 'deleted');
-    const allBatches = instituteStore.getBatches().filter(b => b.instituteId === institute.id);
+    const globalBatches = instituteStore.getBatches();
+    const allBatches = globalBatches.filter(b => b.instituteId === institute.id);
     const allMasterContents = instituteStore
       .getMasterContents()
       .filter(c => c.instituteId === institute.id && c.status !== 'archived');
@@ -1687,23 +1688,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
 
     // Scope batches/students/folders for teacher role
     // Ensure batch statuses stay strictly synchronized with the activation threshold
-    let batchesChanged = false;
-    for (const b of allBatches) {
-      if (b.status === 'archived') continue;
-      const threshold = getEffectiveBatchThreshold(b, institute);
-      const studentCount = (b.studentIds || []).length;
-      if (studentCount >= threshold && b.status === 'forming') {
-        b.status = 'active';
-        b.updatedAt = new Date().toISOString();
-        batchesChanged = true;
-      } else if (studentCount < threshold && b.status === 'active') {
-        b.status = 'forming';
-        b.updatedAt = new Date().toISOString();
-        batchesChanged = true;
-      }
-    }
-    if (batchesChanged) {
-      instituteStore.setBatches(allBatches);
+    if (syncInstituteBatchStatuses(allBatches, institute)) {
+      instituteStore.setBatches(globalBatches);
     }
 
     const studentBatchIds = new Set(
@@ -2042,6 +2028,52 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       return institute.minStudentsToActivateBatch;
     }
     return instituteStore.getDefaultMinStudentsToActivateBatch();
+  }
+
+  /**
+   * Synchronizes status/studentCount/legacy poisoned threshold overrides on all batches
+   * belonging to the provided institute. Returns true if any batch was modified.
+   */
+  function syncInstituteBatchStatuses(
+    batches: InstituteBatch[],
+    institute: Institute,
+    options?: { clearLegacyDefault?: boolean; prevDefault?: number; resetAllBatchOverrides?: boolean }
+  ): boolean {
+    let modified = false;
+    const nowIso = new Date().toISOString();
+    for (const b of batches) {
+      if (b.instituteId !== institute.id) continue;
+      if (b.status === 'archived' || b.archived) {
+        if (b.status !== 'archived') {
+          b.status = 'archived';
+          b.archived = true;
+          b.updatedAt = nowIso;
+          modified = true;
+        }
+        continue;
+      }
+      if (options?.resetAllBatchOverrides && b.minStudentsToActivate !== undefined) {
+        b.minStudentsToActivate = undefined;
+        modified = true;
+      } else if (
+        options?.clearLegacyDefault &&
+        (b.minStudentsToActivate === 20 ||
+          (options.prevDefault !== undefined && b.minStudentsToActivate === options.prevDefault))
+      ) {
+        b.minStudentsToActivate = undefined;
+        modified = true;
+      }
+      const threshold = getEffectiveBatchThreshold(b, institute);
+      const studentCount = (b.studentIds || []).length;
+      const nextStatus: 'active' | 'forming' = studentCount >= threshold ? 'active' : 'forming';
+      if (b.status !== nextStatus || b.studentCount !== studentCount) {
+        b.status = nextStatus;
+        b.studentCount = studentCount;
+        b.updatedAt = nowIso;
+        modified = true;
+      }
+    }
+    return modified;
   }
 
   const instituteEnrollmentLocks = new Map<string, Promise<void>>();
@@ -2672,10 +2704,12 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       const batches = instituteStore.getBatches();
       for (const b of batches) {
         if (b.instituteId === ctx.institute.id) {
-          b.studentIds = b.studentIds.filter(id => id !== member.userId);
+          b.studentIds = (b.studentIds || []).filter(id => id !== member.userId && id !== member.id);
         }
       }
+      syncInstituteBatchStatuses(batches, ctx.institute);
       instituteStore.setBatches(batches);
+      await instituteStore.flushCriticalSync();
 
       return res.json({
         success: true,
@@ -2883,6 +2917,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
 
     member.updatedAt = nowIso;
     instituteStore.setMembers(members);
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -2935,6 +2970,62 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       message: `Password for teacher ${member.name} (${member.loginId}) reset to: ${nextPass}`,
       password: nextPass,
       teacher: member
+    });
+  });
+
+  // Delete / Remove an Institute Teacher (Director / Institute Admin or Platform Admin)
+  app.delete('/api/institute/:instituteId/teachers/:memberId', async (req, res) => {
+    const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+      'platform_admin',
+      'institute_admin'
+    ]);
+    if (!ctx) return;
+
+    const { memberId } = req.params;
+    const members = instituteStore.getMembers();
+    const member = members.find(
+      m =>
+        (m.id === memberId || m.loginId === memberId || m.userId === memberId) &&
+        m.instituteId === ctx.institute.id &&
+        m.role === 'teacher' &&
+        m.status !== 'deleted'
+    );
+    if (!member) {
+      return res.status(404).json({ success: false, error: 'Teacher record not found.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    member.status = 'deleted';
+    member.deletedAt = nowIso;
+    member.deletedByUserId = ctx.userId;
+    member.deletionReason = String(req.body?.reason || 'Deleted by Institute Admin');
+    member.batchIds = [];
+    member.folderIds = [];
+    member.updatedAt = nowIso;
+    instituteStore.setMembers(members);
+
+    const batches = instituteStore.getBatches();
+    let batchesModified = false;
+    for (const b of batches) {
+      if (b.instituteId === ctx.institute.id && Array.isArray(b.teacherIds)) {
+        const nextTeachers = b.teacherIds.filter(id => id !== member.userId && id !== member.id);
+        if (nextTeachers.length !== b.teacherIds.length) {
+          b.teacherIds = nextTeachers;
+          b.updatedAt = nowIso;
+          batchesModified = true;
+        }
+      }
+    }
+    if (batchesModified) {
+      instituteStore.setBatches(batches);
+    }
+
+    serverDb.revokeUserSessions(member.userId);
+    await instituteStore.flushCriticalSync();
+
+    return res.json({
+      success: true,
+      message: `Teacher "${member.name}" removed from institute successfully.`
     });
   });
 
@@ -3020,6 +3111,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       }
     }
     instituteStore.setMembers(members);
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -3088,6 +3180,7 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
 
     batch.updatedAt = nowIso;
     instituteStore.setBatches(batches);
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -6478,7 +6571,7 @@ ${combinedContent}
       // Institute threshold setting is strictly restricted to platform/super admin
       if (req.body.minStudentsToActivateBatch !== undefined && ctx.effectiveRole === 'platform_admin') {
         const parsed = Number(req.body.minStudentsToActivateBatch);
-        inst.minStudentsToActivateBatch = parsed > 0 ? parsed : undefined;
+        inst.minStudentsToActivateBatch = parsed > 0 ? Math.floor(parsed) : undefined;
         if (!inst.pricing) {
           inst.pricing = {
             pricePerStudentPerMonthInr: 200,
@@ -6487,33 +6580,22 @@ ${combinedContent}
             lowBalanceThresholdInr: 2000
           };
         }
-        inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+        if (inst.minStudentsToActivateBatch !== undefined) {
+          inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+        } else {
+          delete (inst.pricing as any).minStudentsToActivateBatch;
+        }
 
         // Auto-activate or adjust forming batches in this institute
         const batches = instituteStore.getBatches();
-        let batchesModified = false;
-        for (const b of batches) {
-          if (b.instituteId === inst.id && b.status !== 'archived') {
-            const threshold = getEffectiveBatchThreshold(b, inst);
-            const count = (b.studentIds || []).length;
-            if (count >= threshold && b.status === 'forming') {
-              b.status = 'active';
-              b.updatedAt = new Date().toISOString();
-              batchesModified = true;
-            } else if (count < threshold && b.status === 'active') {
-              b.status = 'forming';
-              b.updatedAt = new Date().toISOString();
-              batchesModified = true;
-            }
-          }
-        }
-        if (batchesModified) {
+        if (syncInstituteBatchStatuses(batches, inst, { clearLegacyDefault: true })) {
           instituteStore.setBatches(batches);
         }
       }
 
       inst.updatedAt = new Date().toISOString();
       instituteStore.setInstitutes(institutes);
+      await instituteStore.flushCriticalSync();
 
       return res.json({ success: true, institute: inst });
     } catch (err: any) {
@@ -6747,6 +6829,7 @@ ${combinedContent}
     }
 
     instituteStore.setSystemSettings({ defaultPricePerStudentPerMonthInr: num });
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -6764,35 +6847,27 @@ ${combinedContent}
     }
 
     const { defaultMinStudentsToActivateBatch } = req.body;
-    const num = Number(defaultMinStudentsToActivateBatch);
+    const num = Math.floor(Number(defaultMinStudentsToActivateBatch));
     if (!num || num < 1) {
       return res.status(400).json({ success: false, error: 'Default minimum student count must be at least 1.' });
     }
 
+    const prevDefault = instituteStore.getDefaultMinStudentsToActivateBatch();
     instituteStore.setSystemSettings({ defaultMinStudentsToActivateBatch: num });
 
     // Auto-sync existing batches across institutes using global default
     const batches = instituteStore.getBatches();
     const institutes = instituteStore.getInstitutes();
     let batchesModified = false;
-    for (const b of batches) {
-      if (b.status === 'archived') continue;
-      const inst = institutes.find(i => i.id === b.instituteId);
-      const threshold = getEffectiveBatchThreshold(b, inst);
-      const count = (b.studentIds || []).length;
-      if (count >= threshold && b.status === 'forming') {
-        b.status = 'active';
-        b.updatedAt = new Date().toISOString();
-        batchesModified = true;
-      } else if (count < threshold && b.status === 'active') {
-        b.status = 'forming';
-        b.updatedAt = new Date().toISOString();
+    for (const inst of institutes) {
+      if (syncInstituteBatchStatuses(batches, inst, { clearLegacyDefault: true, prevDefault })) {
         batchesModified = true;
       }
     }
     if (batchesModified) {
       instituteStore.setBatches(batches);
     }
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -6811,7 +6886,7 @@ ${combinedContent}
     }
 
     const { instituteId } = req.params;
-    const { minStudentsToActivate } = req.body;
+    const { minStudentsToActivate, resetBatchOverrides } = req.body;
     const institutes = instituteStore.getInstitutes();
     const inst = institutes.find(i => i.id === instituteId);
     if (!inst) {
@@ -6819,7 +6894,7 @@ ${combinedContent}
     }
 
     const num = Number(minStudentsToActivate);
-    inst.minStudentsToActivateBatch = num > 0 ? num : undefined;
+    inst.minStudentsToActivateBatch = num > 0 ? Math.floor(num) : undefined;
     if (!inst.pricing) {
       inst.pricing = {
         pricePerStudentPerMonthInr: 200,
@@ -6828,31 +6903,23 @@ ${combinedContent}
         lowBalanceThresholdInr: 2000
       };
     }
-    inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+    if (inst.minStudentsToActivateBatch !== undefined) {
+      inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+    } else {
+      delete (inst.pricing as any).minStudentsToActivateBatch;
+    }
     inst.updatedAt = new Date().toISOString();
     instituteStore.setInstitutes(institutes);
 
     // Auto-sync all batches in this institute
     const batches = instituteStore.getBatches();
-    let batchesModified = false;
-    for (const b of batches) {
-      if (b.instituteId === inst.id && b.status !== 'archived') {
-        const threshold = getEffectiveBatchThreshold(b, inst);
-        const count = (b.studentIds || []).length;
-        if (count >= threshold && b.status === 'forming') {
-          b.status = 'active';
-          b.updatedAt = new Date().toISOString();
-          batchesModified = true;
-        } else if (count < threshold && b.status === 'active') {
-          b.status = 'forming';
-          b.updatedAt = new Date().toISOString();
-          batchesModified = true;
-        }
-      }
-    }
-    if (batchesModified) {
+    if (syncInstituteBatchStatuses(batches, inst, {
+      clearLegacyDefault: true,
+      resetAllBatchOverrides: resetBatchOverrides !== false
+    })) {
       instituteStore.setBatches(batches);
     }
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -6887,18 +6954,17 @@ ${combinedContent}
     }
 
     const num = Number(minStudentsToActivate);
-    batch.minStudentsToActivate = num > 0 ? num : undefined;
+    batch.minStudentsToActivate = num > 0 ? Math.floor(num) : undefined;
     batch.updatedAt = new Date().toISOString();
 
     const threshold = getEffectiveBatchThreshold(batch, inst);
     const count = (batch.studentIds || []).length;
-    if (count >= threshold && batch.status === 'forming') {
-      batch.status = 'active';
-    } else if (count < threshold && batch.status === 'active') {
-      batch.status = 'forming';
+    if (batch.status !== 'archived' && !batch.archived) {
+      batch.status = count >= threshold ? 'active' : 'forming';
     }
 
     instituteStore.setBatches(batches);
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -6938,6 +7004,7 @@ ${combinedContent}
       .filter(t => t.type === 'topup' && t.amountInr > 0)
       .reduce((sum, t) => sum + t.amountInr, 0);
 
+    const defaultBatchThreshold = instituteStore.getDefaultMinStudentsToActivateBatch();
     const detailedInstitutes = institutes.map(inst => {
       const instMembers = activeMembers.filter(m => m.instituteId === inst.id);
       const studentCount = instMembers.filter(m => m.role === 'institute_student').length;
@@ -6967,7 +7034,8 @@ ${combinedContent}
           allowStudentB2cGeneration: Boolean(inst.pricing?.allowStudentB2cGeneration)
         },
         overdraftLimitInr: inst.overdraftLimitInr ?? 0,
-        minStudentsToActivateBatch: inst.minStudentsToActivateBatch ?? instituteStore.getDefaultMinStudentsToActivateBatch(),
+        minStudentsToActivateBatch: inst.minStudentsToActivateBatch ?? defaultBatchThreshold,
+        customMinStudentsToActivateBatch: inst.minStudentsToActivateBatch ?? null,
         featureFlags: {
           enableAiNotes: inst.featureFlags?.enableAiNotes ?? true,
           enableHandwrittenNotes: inst.featureFlags?.enableHandwrittenNotes ?? true,
@@ -6989,6 +7057,7 @@ ${combinedContent}
 
     return res.json({
       success: true,
+      defaultMinStudentsToActivateBatch: defaultBatchThreshold,
       metrics: {
         totalInstitutes: institutes.length,
         activeInstitutes: institutes.filter(i => i.status === 'approved').length,
@@ -7063,7 +7132,21 @@ ${combinedContent}
       inst.overdraftLimitInr = Math.max(0, Number(overdraftLimitInr));
     }
     if (minStudentsToActivateBatch !== undefined) {
-      inst.minStudentsToActivateBatch = Math.max(1, Number(minStudentsToActivateBatch));
+      if (minStudentsToActivateBatch === null || minStudentsToActivateBatch === '' || Number(minStudentsToActivateBatch) <= 0) {
+        inst.minStudentsToActivateBatch = undefined;
+        delete (inst.pricing as any).minStudentsToActivateBatch;
+      } else {
+        inst.minStudentsToActivateBatch = Math.max(1, Math.floor(Number(minStudentsToActivateBatch)));
+        inst.pricing.minStudentsToActivateBatch = inst.minStudentsToActivateBatch;
+      }
+
+      const batches = instituteStore.getBatches();
+      if (syncInstituteBatchStatuses(batches, inst, {
+        clearLegacyDefault: true,
+        resetAllBatchOverrides: req.body.applyToExistingBatches !== false
+      })) {
+        instituteStore.setBatches(batches);
+      }
     }
     if (featureFlags && typeof featureFlags === 'object') {
       inst.featureFlags = {
@@ -7074,6 +7157,7 @@ ${combinedContent}
 
     inst.updatedAt = new Date().toISOString();
     instituteStore.setInstitutes(institutes);
+    await instituteStore.flushCriticalSync();
 
     return res.json({
       success: true,
@@ -7324,16 +7408,48 @@ ${combinedContent}
     }
 
     const { instituteId, memberId } = req.params;
+    const institutes = instituteStore.getInstitutes();
+    const inst = institutes.find(i => i.id === instituteId);
     const members = instituteStore.getMembers();
-    const memIdx = members.findIndex(m => m.id === memberId && m.instituteId === instituteId);
+    const memIdx = members.findIndex(m => m.id === memberId && m.instituteId === instituteId && m.status !== 'deleted');
     if (memIdx === -1) {
       return res.status(404).json({ success: false, error: 'Member not found.' });
     }
 
-    members[memIdx].status = 'deleted';
-    members[memIdx].updatedAt = new Date().toISOString();
+    const member = members[memIdx];
+    const nowIso = new Date().toISOString();
+    member.status = 'deleted';
+    member.deletedAt = nowIso;
+    member.deletedByUserId = auth.userId;
+    member.deletionReason = 'Removed by Super Admin';
+    member.batchIds = [];
+    member.folderIds = [];
+    member.updatedAt = nowIso;
     instituteStore.setMembers(members);
-    serverDb.revokeUserSessions(members[memIdx].userId);
+
+    const batches = instituteStore.getBatches();
+    let batchesModified = false;
+    for (const b of batches) {
+      if (b.instituteId === instituteId) {
+        const nextStudents = (b.studentIds || []).filter(id => id !== member.userId && id !== member.id);
+        const nextTeachers = (b.teacherIds || []).filter(id => id !== member.userId && id !== member.id);
+        if (nextStudents.length !== (b.studentIds || []).length || nextTeachers.length !== (b.teacherIds || []).length) {
+          b.studentIds = nextStudents;
+          b.teacherIds = nextTeachers;
+          b.updatedAt = nowIso;
+          batchesModified = true;
+        }
+      }
+    }
+    if (inst && syncInstituteBatchStatuses(batches, inst)) {
+      batchesModified = true;
+    }
+    if (batchesModified) {
+      instituteStore.setBatches(batches);
+    }
+
+    serverDb.revokeUserSessions(member.userId);
+    await instituteStore.flushCriticalSync();
 
     return res.json({ success: true, message: 'Member removed from institute successfully.' });
   });
@@ -7366,7 +7482,10 @@ ${combinedContent}
     if (!inst) {
       return res.status(404).json({ success: false, error: 'Institute not found.' });
     }
-    instituteStore.deleteInstitute(instituteId);
+    const affectedUserIds = await instituteStore.deleteInstitute(instituteId);
+    for (const uid of affectedUserIds) {
+      serverDb.revokeUserSessions(uid);
+    }
     return res.json({ success: true, message: `Institute "${inst.name}" and all cloud data deleted successfully.` });
   });
 
@@ -7405,7 +7524,10 @@ ${combinedContent}
         });
       }
 
-      instituteStore.deleteInstitute(instituteId);
+      const affectedUserIds = await instituteStore.deleteInstitute(instituteId);
+      for (const uid of affectedUserIds) {
+        serverDb.revokeUserSessions(uid);
+      }
       return res.json({
         success: true,
         message: `Institute "${institute.name}" and all associated data have been permanently deleted.`

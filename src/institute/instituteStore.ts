@@ -131,41 +131,46 @@ export class InstituteDataStore {
       // 1. Sync Institutes
       if (Array.isArray(this.data.institutes) && this.data.institutes.length > 0) {
         try {
-          const rows = this.data.institutes.map(i => ({
-            id: String(i.id),
-            name: String(i.name || ''),
-            code: String(i.code || '').toUpperCase(),
-            type: i.type || 'coaching',
-            status: i.status || 'pending',
-            is_verified: Boolean(i.isVerified),
-            owner_user_id: String(i.ownerUserId || ''),
-            owner_name: i.ownerName || '',
-            contact_email: String(i.contactEmail || ''),
-            contact_phone: i.contactPhone || '',
-            city: i.city || '',
-            state: i.state || '',
-            branding: i.branding || {},
-            pricing: {
-              ...(i.pricing || {}),
-              minStudentsToActivateBatch: i.minStudentsToActivateBatch !== undefined ? i.minStudentsToActivateBatch : (i.pricing as any)?.minStudentsToActivateBatch
-            },
-            onboarding: i.onboarding || {},
-            onboarding_completed: Boolean(i.onboardingCompleted),
-            feature_flags: i.featureFlags || {},
-            default_student_password: i.defaultStudentPassword || '',
-            default_teacher_password: i.defaultTeacherPassword || '',
-            wallet_balance_inr: Number(i.walletBalanceInr || 0),
-            seat_limit: Number(i.seatLimit || 500),
-            allow_student_b2c_generation: Boolean(i.pricing?.allowStudentB2cGeneration),
-            rejection_reason: i.rejectionReason || null,
-            approved_at: i.approvedAt || null,
-            approved_by: i.approvedBy || null,
-            rejected_at: i.rejectedAt || null,
-            rejected_by: i.rejectedBy || null,
-            submitted_at: i.submittedAt || i.createdAt || new Date().toISOString(),
-            created_at: i.createdAt || new Date().toISOString(),
-            updated_at: i.updatedAt || new Date().toISOString()
-          }));
+          const rows = this.data.institutes.map(i => {
+            const cleanedPricing: any = { ...(i.pricing || {}) };
+            if (typeof i.minStudentsToActivateBatch === 'number' && i.minStudentsToActivateBatch > 0) {
+              cleanedPricing.minStudentsToActivateBatch = Math.floor(i.minStudentsToActivateBatch);
+            } else {
+              delete cleanedPricing.minStudentsToActivateBatch;
+            }
+            return {
+              id: String(i.id),
+              name: String(i.name || ''),
+              code: String(i.code || '').toUpperCase(),
+              type: i.type || 'coaching',
+              status: i.status || 'pending',
+              is_verified: Boolean(i.isVerified),
+              owner_user_id: String(i.ownerUserId || ''),
+              owner_name: i.ownerName || '',
+              contact_email: String(i.contactEmail || ''),
+              contact_phone: i.contactPhone || '',
+              city: i.city || '',
+              state: i.state || '',
+              branding: i.branding || {},
+              pricing: cleanedPricing,
+              onboarding: i.onboarding || {},
+              onboarding_completed: Boolean(i.onboardingCompleted),
+              feature_flags: i.featureFlags || {},
+              default_student_password: i.defaultStudentPassword || '',
+              default_teacher_password: i.defaultTeacherPassword || '',
+              wallet_balance_inr: Number(i.walletBalanceInr || 0),
+              seat_limit: Number(i.seatLimit || 500),
+              allow_student_b2c_generation: Boolean(i.pricing?.allowStudentB2cGeneration),
+              rejection_reason: i.rejectionReason || null,
+              approved_at: i.approvedAt || null,
+              approved_by: i.approvedBy || null,
+              rejected_at: i.rejectedAt || null,
+              rejected_by: i.rejectedBy || null,
+              submitted_at: i.submittedAt || i.createdAt || new Date().toISOString(),
+              created_at: i.createdAt || new Date().toISOString(),
+              updated_at: i.updatedAt || new Date().toISOString()
+            };
+          });
           await client.from('institutes').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing institutes:', (e as any)?.message || e);
@@ -181,13 +186,16 @@ export class InstituteDataStore {
             name: String(b.name || ''),
             code: b.code || '',
             grade_or_course: b.gradeOrCourse || '',
-            subject: b.subject || '',
+            subject: b.subject || b.courseOrSubject || '',
             academic_year: b.academicYear || '2026-27',
             schedule_summary: b.scheduleSummary || '',
             teacher_ids: Array.isArray(b.teacherIds) ? b.teacherIds : [],
-            student_count: Number(b.studentCount || 0),
-            min_students_to_activate: Number(b.minStudentsToActivate || 20),
-            archived: Boolean(b.archived),
+            student_count: Array.isArray(b.studentIds) ? b.studentIds.length : Number(b.studentCount || 0),
+            // 0 acts as explicit sentinel for "inherit institute/global threshold" under NOT NULL schemas
+            min_students_to_activate: (typeof b.minStudentsToActivate === 'number' && b.minStudentsToActivate > 0)
+              ? Math.floor(b.minStudentsToActivate)
+              : 0,
+            archived: b.status === 'archived' || Boolean(b.archived),
             created_at: b.createdAt || new Date().toISOString(),
             updated_at: b.updatedAt || new Date().toISOString()
           }));
@@ -622,33 +630,71 @@ export class InstituteDataStore {
     this.save();
   }
 
-  public deleteInstitute(instituteId: string) {
+  private writeLocalDiskCache() {
+    if (process.env.DISABLE_LOCAL_DISK_DB === 'true') return;
+    try {
+      this.ensureDir();
+      fs.writeFileSync(INSTITUTE_DB_PATH, JSON.stringify(this.data, null, 2), 'utf-8');
+      const stat = fs.statSync(INSTITUTE_DB_PATH);
+      this.lastMtime = stat.mtimeMs;
+    } catch (_) {}
+  }
+
+  public async deleteInstitute(instituteId: string): Promise<string[]> {
     this.reloadIfChanged();
+    const targetInst = (this.data.institutes || []).find(i => i.id === instituteId);
+    const affectedUserIds = new Set<string>();
+    if (targetInst?.ownerUserId) {
+      affectedUserIds.add(targetInst.ownerUserId);
+    }
+    for (const m of (this.data.members || [])) {
+      if (m.instituteId === instituteId && m.userId) {
+        affectedUserIds.add(m.userId);
+      }
+    }
+
     this.data.institutes = (this.data.institutes || []).filter(i => i.id !== instituteId);
     this.data.members = (this.data.members || []).filter(m => m.instituteId !== instituteId);
     this.data.batches = (this.data.batches || []).filter(b => b.instituteId !== instituteId);
+    this.data.folders = (this.data.folders || []).filter(f => f.instituteId !== instituteId);
+    this.data.masterContents = (this.data.masterContents || []).filter(mc => mc.instituteId !== instituteId);
     this.data.assignments = (this.data.assignments || []).filter(a => a.instituteId !== instituteId);
+    this.data.studentProgress = (this.data.studentProgress || []).filter(p => p.instituteId !== instituteId);
     this.data.notices = (this.data.notices || []).filter(n => n.instituteId !== instituteId);
     this.data.timetable = (this.data.timetable || []).filter(t => t.instituteId !== instituteId);
     this.data.walletTransactions = (this.data.walletTransactions || []).filter(w => w.instituteId !== instituteId);
     this.data.exams = (this.data.exams || []).filter(e => e.instituteId !== instituteId);
     this.data.examAttempts = (this.data.examAttempts || []).filter(ea => ea.instituteId !== instituteId);
-    this.save();
+    this.data.attendanceSessions = (this.data.attendanceSessions || []).filter(s => s.instituteId !== instituteId);
+    this.data.attendanceRecords = (this.data.attendanceRecords || []).filter(r => r.instituteId !== instituteId);
+
+    // Cancel any pending debounced upsert so deleted rows aren't re-upserted
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer);
+      this.syncDebounceTimer = null;
+    }
+    this.writeLocalDiskCache();
+
     const client = this.getSupabaseClient();
     if (client) {
-      client.from('institutes').delete().eq('id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_members').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_batches').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_folders').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_master_contents').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_assignments').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_student_progress').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_scheduled_exams').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_exam_attempts').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_notices').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_timetable').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
-      client.from('institute_wallet_transactions').delete().eq('institute_id', instituteId).then(() => {}).catch(() => {});
+      await Promise.allSettled([
+        client.from('institute_exam_attempts').delete().eq('institute_id', instituteId),
+        client.from('institute_scheduled_exams').delete().eq('institute_id', instituteId),
+        client.from('institute_student_progress').delete().eq('institute_id', instituteId),
+        client.from('institute_assignments').delete().eq('institute_id', instituteId),
+        client.from('institute_master_contents').delete().eq('institute_id', instituteId),
+        client.from('institute_folders').delete().eq('institute_id', instituteId),
+        client.from('institute_notices').delete().eq('institute_id', instituteId),
+        client.from('institute_timetable').delete().eq('institute_id', instituteId),
+        client.from('institute_wallet_transactions').delete().eq('institute_id', instituteId),
+        client.from('institute_batches').delete().eq('institute_id', instituteId),
+        client.from('institute_members').delete().eq('institute_id', instituteId)
+      ]);
+      try {
+        await client.from('institutes').delete().eq('id', instituteId);
+      } catch (_) {}
     }
+    return Array.from(affectedUserIds);
   }
 
   public getMembers(): InstituteMember[] {
@@ -1306,6 +1352,122 @@ export class InstituteDataStore {
     return autoSubmittedCount;
   }
 
+  private mapSupabaseInstituteRow(r: any): Institute {
+    const rawThreshold = r.pricing?.minStudentsToActivateBatch !== undefined
+      ? Number(r.pricing.minStudentsToActivateBatch)
+      : (r.min_students_to_activate_batch !== undefined ? Number(r.min_students_to_activate_batch) : undefined);
+    const minStudentsToActivateBatch = (rawThreshold !== undefined && !isNaN(rawThreshold) && rawThreshold > 0)
+      ? Math.floor(rawThreshold)
+      : undefined;
+
+    return {
+      id: r.id,
+      name: r.name,
+      code: r.code,
+      type: r.type || 'coaching',
+      status: r.status || 'pending',
+      isVerified: Boolean(r.is_verified),
+      ownerUserId: r.owner_user_id,
+      ownerName: r.owner_name || '',
+      contactEmail: r.contact_email || '',
+      contactPhone: r.contact_phone || '',
+      city: r.city || '',
+      state: r.state || '',
+      branding: r.branding || {},
+      pricing: r.pricing || {},
+      minStudentsToActivateBatch,
+      onboarding: r.onboarding || {},
+      onboardingCompleted: Boolean(r.onboarding_completed),
+      featureFlags: r.feature_flags || {},
+      defaultStudentPassword: r.default_student_password || '',
+      defaultTeacherPassword: r.default_teacher_password || '',
+      walletBalanceInr: Number(r.wallet_balance_inr || 0),
+      seatLimit: Number(r.seat_limit || 500),
+      rejectionReason: r.rejection_reason || undefined,
+      approvedAt: r.approved_at || undefined,
+      approvedBy: r.approved_by || undefined,
+      rejectedAt: r.rejected_at || undefined,
+      rejectedBy: r.rejected_by || undefined,
+      submittedAt: r.submitted_at || r.created_at,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at
+    };
+  }
+
+  private mapSupabaseBatchRow(b: any): InstituteBatch {
+    const rawBatchMin = b.min_students_to_activate !== null && b.min_students_to_activate !== undefined
+      ? Number(b.min_students_to_activate)
+      : undefined;
+    const minStudentsToActivate = (rawBatchMin !== undefined && !isNaN(rawBatchMin) && rawBatchMin > 0)
+      ? Math.floor(rawBatchMin)
+      : undefined;
+    const isArchived = Boolean(b.archived);
+    const subjectOrCourse = b.subject || b.grade_or_course || 'General Science & Academics';
+
+    return {
+      id: b.id,
+      instituteId: b.institute_id,
+      name: b.name,
+      code: b.code || '',
+      gradeOrCourse: b.grade_or_course || '',
+      subject: b.subject || '',
+      academicYear: b.academic_year || '2026-27',
+      scheduleSummary: b.schedule_summary || '',
+      description: '',
+      courseOrSubject: subjectOrCourse,
+      teacherIds: Array.isArray(b.teacher_ids) ? b.teacher_ids : [],
+      studentIds: [],
+      studentCount: Number(b.student_count || 0),
+      minStudentsToActivate,
+      archived: isArchived,
+      status: isArchived ? 'archived' : 'forming',
+      createdByUserId: b.created_by_user_id || '',
+      createdAt: b.created_at,
+      updatedAt: b.updated_at
+    };
+  }
+
+  public reconcileBatchesAfterHydrate(): void {
+    const defaultThreshold = this.getDefaultMinStudentsToActivateBatch();
+    const instById = new Map<string, Institute>();
+    for (const inst of (this.data.institutes || [])) {
+      instById.set(inst.id, inst);
+    }
+
+    for (const batch of (this.data.batches || [])) {
+      const enrolledUserIds = Array.from(new Set(
+        (this.data.members || [])
+          .filter((m) =>
+            m.instituteId === batch.instituteId &&
+            m.role === 'institute_student' &&
+            m.status !== 'deleted' &&
+            (m.batchIds || []).includes(batch.id)
+          )
+          .map((m) => m.userId || m.id)
+          .filter(Boolean)
+      ));
+      batch.studentIds = enrolledUserIds;
+      batch.studentCount = enrolledUserIds.length;
+      batch.courseOrSubject = batch.courseOrSubject || batch.subject || 'General Science & Academics';
+      batch.description = batch.description || '';
+
+      const inst = instById.get(batch.instituteId);
+      const effectiveThreshold =
+        (typeof batch.minStudentsToActivate === 'number' && batch.minStudentsToActivate > 0)
+          ? batch.minStudentsToActivate
+          : (inst && typeof inst.minStudentsToActivateBatch === 'number' && inst.minStudentsToActivateBatch > 0)
+          ? inst.minStudentsToActivateBatch
+          : defaultThreshold;
+
+      if (batch.archived === true || batch.status === 'archived') {
+        batch.status = 'archived';
+        batch.archived = true;
+      } else {
+        batch.status = enrolledUserIds.length >= effectiveThreshold ? 'active' : 'forming';
+      }
+    }
+  }
+
   /**
    * Ephemeral Disk Safety & Supabase Primary Source of Truth (Issue #1):
    * On startup, always treat Supabase as primary whenever cloud records exist;
@@ -1378,59 +1540,10 @@ export class InstituteDataStore {
         }
       }
 
-      this.data.institutes = instRows.map((r: any) => ({
-        id: r.id,
-        name: r.name,
-        code: r.code,
-        type: r.type || 'coaching',
-        status: r.status || 'pending',
-        isVerified: Boolean(r.is_verified),
-        ownerUserId: r.owner_user_id,
-        ownerName: r.owner_name || '',
-        contactEmail: r.contact_email || '',
-        contactPhone: r.contact_phone || '',
-        city: r.city || '',
-        state: r.state || '',
-        branding: r.branding || {},
-        pricing: r.pricing || {},
-        minStudentsToActivateBatch: r.pricing?.minStudentsToActivateBatch !== undefined
-          ? Number(r.pricing.minStudentsToActivateBatch)
-          : (r.min_students_to_activate_batch !== undefined ? Number(r.min_students_to_activate_batch) : undefined),
-        onboarding: r.onboarding || {},
-        onboardingCompleted: Boolean(r.onboarding_completed),
-        featureFlags: r.feature_flags || {},
-        defaultStudentPassword: r.default_student_password || '',
-        defaultTeacherPassword: r.default_teacher_password || '',
-        walletBalanceInr: Number(r.wallet_balance_inr || 0),
-        seatLimit: Number(r.seat_limit || 500),
-        rejectionReason: r.rejection_reason || undefined,
-        approvedAt: r.approved_at || undefined,
-        approvedBy: r.approved_by || undefined,
-        rejectedAt: r.rejected_at || undefined,
-        rejectedBy: r.rejected_by || undefined,
-        submittedAt: r.submitted_at || r.created_at,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at
-      }));
+      this.data.institutes = instRows.map((r: any) => this.mapSupabaseInstituteRow(r));
 
       if (Array.isArray(batchesRes.data)) {
-        this.data.batches = batchesRes.data.map((b: any) => ({
-          id: b.id,
-          instituteId: b.institute_id,
-          name: b.name,
-          code: b.code || '',
-          gradeOrCourse: b.grade_or_course || '',
-          subject: b.subject || '',
-          academicYear: b.academic_year || '2026-27',
-          scheduleSummary: b.schedule_summary || '',
-          teacherIds: Array.isArray(b.teacher_ids) ? b.teacher_ids : [],
-          studentIds: [],
-          studentCount: Number(b.student_count || 0),
-          minStudentsToActivate: Number(b.min_students_to_activate || 20),
-          archived: Boolean(b.archived),
-          createdAt: b.created_at,
-          updatedAt: b.updated_at
-        }));
+        this.data.batches = batchesRes.data.map((b: any) => this.mapSupabaseBatchRow(b));
       }
 
       if (Array.isArray(membersRes.data)) {
@@ -1480,12 +1593,10 @@ export class InstituteDataStore {
             console.log(`[InstituteStore Hydrate] Purged ${redundantIdsToDelete.length} redundant duplicate admin row(s) from Supabase:`, redundantIdsToDelete);
           }).catch(() => {});
         }
-        // Reconcile studentIds on batches from members.batchIds
-        for (const batch of this.data.batches) {
-          batch.studentIds = this.data.members
-            .filter((m) => m.role === 'institute_student' && m.status !== 'deleted' && (m.batchIds || []).includes(batch.id))
-            .map((m) => m.id);
-        }
+        // Reconcile studentIds (by userId) and effective active/forming status on batches
+        this.reconcileBatchesAfterHydrate();
+      } else {
+        this.reconcileBatchesAfterHydrate();
       }
 
       if (Array.isArray(foldersRes.data)) {
@@ -1728,40 +1839,7 @@ export class InstituteDataStore {
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
       const dbInstIds = new Set(dbInstitutes.map((r: any) => r.id));
 
-      this.data.institutes = dbInstitutes.map((r: any) => ({
-        id: r.id,
-        name: r.name,
-        code: r.code,
-        type: r.type || 'coaching',
-        status: r.status || 'pending',
-        isVerified: Boolean(r.is_verified),
-        ownerUserId: r.owner_user_id,
-        ownerName: r.owner_name || '',
-        contactEmail: r.contact_email || '',
-        contactPhone: r.contact_phone || '',
-        city: r.city || '',
-        state: r.state || '',
-        branding: r.branding || {},
-        pricing: r.pricing || {},
-        minStudentsToActivateBatch: r.pricing?.minStudentsToActivateBatch !== undefined
-          ? Number(r.pricing.minStudentsToActivateBatch)
-          : (r.min_students_to_activate_batch !== undefined ? Number(r.min_students_to_activate_batch) : undefined),
-        onboarding: r.onboarding || {},
-        onboardingCompleted: Boolean(r.onboarding_completed),
-        featureFlags: r.feature_flags || {},
-        defaultStudentPassword: r.default_student_password || '',
-        defaultTeacherPassword: r.default_teacher_password || '',
-        walletBalanceInr: Number(r.wallet_balance_inr || 0),
-        seatLimit: Number(r.seat_limit || 500),
-        rejectionReason: r.rejection_reason || undefined,
-        approvedAt: r.approved_at || undefined,
-        approvedBy: r.approved_by || undefined,
-        rejectedAt: r.rejected_at || undefined,
-        rejectedBy: r.rejected_by || undefined,
-        submittedAt: r.submitted_at || r.created_at,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at
-      }));
+      this.data.institutes = dbInstitutes.map((r: any) => this.mapSupabaseInstituteRow(r));
 
       if (Array.isArray(membersRes.data)) {
         const rawMembers: InstituteMember[] = membersRes.data
@@ -1816,26 +1894,12 @@ export class InstituteDataStore {
       if (Array.isArray(batchesRes.data)) {
         this.data.batches = batchesRes.data
           .filter((b: any) => dbInstIds.has(b.institute_id))
-          .map((b: any) => ({
-            id: b.id,
-            instituteId: b.institute_id,
-            name: b.name,
-            code: b.code || '',
-            gradeOrCourse: b.grade_or_course || '',
-            subject: b.subject || '',
-            academicYear: b.academic_year || '2026-27',
-            scheduleSummary: b.schedule_summary || '',
-            teacherIds: Array.isArray(b.teacher_ids) ? b.teacher_ids : [],
-            studentIds: [],
-            studentCount: Number(b.student_count || 0),
-            minStudentsToActivate: Number(b.min_students_to_activate || 20),
-            archived: Boolean(b.archived),
-            createdAt: b.created_at,
-            updatedAt: b.updated_at
-          }));
+          .map((b: any) => this.mapSupabaseBatchRow(b));
       } else {
         this.data.batches = (this.data.batches || []).filter(b => dbInstIds.has(b.instituteId));
       }
+
+      this.reconcileBatchesAfterHydrate();
 
       // Reconcile and prune orphan sub-records whose institute no longer exists in Supabase
       this.data.folders = (this.data.folders || []).filter(f => dbInstIds.has(f.instituteId));
