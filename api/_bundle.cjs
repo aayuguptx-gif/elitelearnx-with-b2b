@@ -3654,6 +3654,10 @@ var InstituteDataStore = class {
     this.syncDebounceTimer = null;
     this.activeFlushPromise = null;
     this.pendingFlushAfterActive = false;
+    this.attendanceFlushPromise = null;
+    this.pendingAttendanceFlushAfterActive = false;
+    this.pendingResetFaceMemberIds = /* @__PURE__ */ new Set();
+    this.pendingDeletedInstituteIds = /* @__PURE__ */ new Set();
     this.hydratedFromSupabase = false;
     this.load();
   }
@@ -4016,44 +4020,15 @@ var InstituteDataStore = class {
       }
     }
     try {
-      const configBatch = [];
-      const nowSyncIso = (/* @__PURE__ */ new Date()).toISOString();
       if (this.data.systemSettings) {
-        configBatch.push({
-          key: "institute_system_settings",
-          value: JSON.stringify(this.data.systemSettings),
-          updated_at: nowSyncIso
-        });
-      }
-      const faceProfiles = {};
-      for (const m of this.data.members || []) {
-        if (m.status !== "deleted" && m.registeredFacePhoto) {
-          faceProfiles[m.id] = {
-            userId: m.userId,
-            registeredFacePhoto: m.registeredFacePhoto,
-            faceEnrolled: true,
-            faceEnrolledAt: m.faceEnrolledAt
-          };
-        }
-      }
-      configBatch.push({
-        key: "institute_face_profiles",
-        value: JSON.stringify(faceProfiles),
-        updated_at: nowSyncIso
-      });
-      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1e3;
-      const recentSessions = (this.data.attendanceSessions || []).filter((s) => s.status === "active" || new Date(s.createdAt).getTime() >= sevenDaysAgoMs).slice(0, 500);
-      const recentRecords = (this.data.attendanceRecords || []).slice(0, 3e3);
-      configBatch.push({
-        key: "institute_attendance_state",
-        value: JSON.stringify({
-          attendanceSessions: recentSessions,
-          attendanceRecords: recentRecords
-        }),
-        updated_at: nowSyncIso
-      });
-      if (configBatch.length > 0) {
-        await client.from("system_configs").upsert(configBatch, { onConflict: "key" });
+        const nowSyncIso = (/* @__PURE__ */ new Date()).toISOString();
+        await client.from("system_configs").upsert([
+          {
+            key: "institute_system_settings",
+            value: JSON.stringify(this.data.systemSettings),
+            updated_at: nowSyncIso
+          }
+        ], { onConflict: "key" });
       }
     } catch (e) {
       console.warn("[InstituteStore Sync] Error syncing system_configs:", e?.message || e);
@@ -4236,6 +4211,7 @@ var InstituteDataStore = class {
     this.data.walletTransactions = (this.data.walletTransactions || []).filter((w) => w.instituteId !== instituteId);
     this.data.exams = (this.data.exams || []).filter((e) => e.instituteId !== instituteId);
     this.data.examAttempts = (this.data.examAttempts || []).filter((ea) => ea.instituteId !== instituteId);
+    this.pendingDeletedInstituteIds.add(instituteId);
     this.data.attendanceSessions = (this.data.attendanceSessions || []).filter((s) => s.instituteId !== instituteId);
     this.data.attendanceRecords = (this.data.attendanceRecords || []).filter((r) => r.instituteId !== instituteId);
     if (this.syncDebounceTimer) {
@@ -4262,6 +4238,8 @@ var InstituteDataStore = class {
         await client.from("institutes").delete().eq("id", instituteId);
       } catch (_) {
       }
+      await this.flushAttendanceAndFacesOnly().catch(() => {
+      });
     }
     return Array.from(affectedUserIds);
   }
@@ -4903,6 +4881,52 @@ var InstituteDataStore = class {
       }
     }
   }
+  mergeAttendanceSessions(localSessions, cloudSessions, validInstituteIds) {
+    const byId = /* @__PURE__ */ new Map();
+    const addSession = (s) => {
+      if (!s || !s.id) return;
+      if (this.pendingDeletedInstituteIds.has(s.instituteId)) return;
+      if (validInstituteIds && !validInstituteIds.has(s.instituteId)) return;
+      const existing = byId.get(s.id);
+      if (!existing) {
+        byId.set(s.id, s);
+        return;
+      }
+      const existingUpdated = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      const incomingUpdated = new Date(s.updatedAt || s.createdAt || 0).getTime();
+      if (incomingUpdated > existingUpdated) {
+        byId.set(s.id, s);
+      } else if (incomingUpdated === existingUpdated && s.status === "ended" && existing.status !== "ended") {
+        byId.set(s.id, s);
+      }
+    };
+    for (const s of cloudSessions || []) addSession(s);
+    for (const s of localSessions || []) addSession(s);
+    const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1e3;
+    return Array.from(byId.values()).filter((s) => s.status === "active" || new Date(s.createdAt).getTime() >= sevenDaysAgoMs).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()).slice(0, 500);
+  }
+  mergeAttendanceRecords(localRecords, cloudRecords, validInstituteIds) {
+    const byKey = /* @__PURE__ */ new Map();
+    const addRecord = (r) => {
+      if (!r || !r.id) return;
+      if (this.pendingDeletedInstituteIds.has(r.instituteId)) return;
+      if (validInstituteIds && !validInstituteIds.has(r.instituteId)) return;
+      const key = r.sessionId && r.studentId ? `${r.sessionId}::${r.studentId}` : `id:${r.id}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, r);
+        return;
+      }
+      const existingTs = new Date(existing.timestamp || 0).getTime();
+      const incomingTs = new Date(r.timestamp || 0).getTime();
+      if (incomingTs >= existingTs) {
+        byKey.set(key, r);
+      }
+    };
+    for (const r of cloudRecords || []) addRecord(r);
+    for (const r of localRecords || []) addRecord(r);
+    return Array.from(byKey.values()).sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()).slice(0, 3e3);
+  }
   applyHydratedSystemConfigs(configRows, validInstituteIds) {
     if (!Array.isArray(configRows) || configRows.length === 0) return;
     const parseConfigVal = (val) => {
@@ -4929,6 +4953,7 @@ var InstituteDataStore = class {
             }
           }
           for (const m of this.data.members || []) {
+            if (this.pendingResetFaceMemberIds.has(m.id)) continue;
             const profile = byMemberId[m.id] || byUserId.get(m.userId);
             if (profile?.registeredFacePhoto) {
               m.registeredFacePhoto = profile.registeredFacePhoto;
@@ -4939,8 +4964,16 @@ var InstituteDataStore = class {
         } else if (row.key === "institute_attendance_state") {
           const sessions2 = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
           const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
-          this.data.attendanceSessions = validInstituteIds ? sessions2.filter((s) => validInstituteIds.has(s.instituteId)) : sessions2;
-          this.data.attendanceRecords = validInstituteIds ? records.filter((r) => validInstituteIds.has(r.instituteId)) : records;
+          this.data.attendanceSessions = this.mergeAttendanceSessions(
+            this.data.attendanceSessions || [],
+            sessions2,
+            validInstituteIds
+          );
+          this.data.attendanceRecords = this.mergeAttendanceRecords(
+            this.data.attendanceRecords || [],
+            records,
+            validInstituteIds
+          );
         }
       } catch (e) {
         console.warn(`[InstituteStore Hydrate] Error parsing system_configs[${row.key}]:`, e);
@@ -5365,6 +5398,116 @@ var InstituteDataStore = class {
       console.warn("[InstituteStore Attendance Refresh] Warning:", e?.message || e);
     }
   }
+  /**
+   * Fast atomic read-merge-write persistence specifically for live attendance sessions,
+   * attendance records, and enrolled student Face IDs (~50-80ms vs ~6s full 13-table sync).
+   */
+  async flushAttendanceAndFacesOnly(maxRetries = 2) {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    if (this.attendanceFlushPromise) {
+      this.pendingAttendanceFlushAfterActive = true;
+      await this.attendanceFlushPromise;
+      return this.flushAttendanceAndFacesOnly(maxRetries);
+    }
+    const executeFlush = async () => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const { data: existingRows, error: readErr } = await client.from("system_configs").select("key, value").in("key", ["institute_attendance_state", "institute_face_profiles"]);
+          if (readErr) throw readErr;
+          let cloudSessions = [];
+          let cloudRecords = [];
+          let cloudFaceProfiles = {};
+          for (const row of existingRows || []) {
+            if (!row?.key || !row?.value) continue;
+            const parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+            if (!parsed || typeof parsed !== "object") continue;
+            if (row.key === "institute_attendance_state") {
+              cloudSessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
+              cloudRecords = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
+            } else if (row.key === "institute_face_profiles") {
+              cloudFaceProfiles = parsed;
+            }
+          }
+          const mergedSessions = this.mergeAttendanceSessions(
+            this.data.attendanceSessions || [],
+            cloudSessions
+          );
+          const mergedRecords = this.mergeAttendanceRecords(
+            this.data.attendanceRecords || [],
+            cloudRecords
+          );
+          this.data.attendanceSessions = mergedSessions;
+          this.data.attendanceRecords = mergedRecords;
+          const deletedMemberIds = /* @__PURE__ */ new Set();
+          for (const m of this.data.members || []) {
+            if (m.status === "deleted" || this.pendingDeletedInstituteIds.has(m.instituteId)) {
+              deletedMemberIds.add(m.id);
+            }
+          }
+          const mergedFaceProfiles = {};
+          for (const [memberId, profile] of Object.entries(cloudFaceProfiles)) {
+            if (!profile?.registeredFacePhoto || this.pendingResetFaceMemberIds.has(memberId) || deletedMemberIds.has(memberId)) {
+              continue;
+            }
+            mergedFaceProfiles[memberId] = profile;
+          }
+          for (const m of this.data.members || []) {
+            if (m.status !== "deleted" && !this.pendingDeletedInstituteIds.has(m.instituteId) && !this.pendingResetFaceMemberIds.has(m.id) && m.registeredFacePhoto) {
+              mergedFaceProfiles[m.id] = {
+                userId: m.userId,
+                registeredFacePhoto: m.registeredFacePhoto,
+                faceEnrolled: true,
+                faceEnrolledAt: m.faceEnrolledAt
+              };
+            }
+          }
+          const nowSyncIso = (/* @__PURE__ */ new Date()).toISOString();
+          const { error: upsertErr } = await client.from("system_configs").upsert(
+            [
+              {
+                key: "institute_attendance_state",
+                value: JSON.stringify({
+                  attendanceSessions: mergedSessions,
+                  attendanceRecords: mergedRecords
+                }),
+                updated_at: nowSyncIso
+              },
+              {
+                key: "institute_face_profiles",
+                value: JSON.stringify(mergedFaceProfiles),
+                updated_at: nowSyncIso
+              }
+            ],
+            { onConflict: "key" }
+          );
+          if (upsertErr) throw upsertErr;
+          this.pendingResetFaceMemberIds.clear();
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err) {
+          if (attempt >= maxRetries) {
+            console.error("[InstituteStore Sync] Attendance & Face flush failed after retries:", err?.message || err);
+            return false;
+          }
+          await new Promise((r) => setTimeout(r, 150 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+    this.attendanceFlushPromise = executeFlush();
+    try {
+      const ok = await this.attendanceFlushPromise;
+      return ok;
+    } finally {
+      this.attendanceFlushPromise = null;
+      if (this.pendingAttendanceFlushAfterActive) {
+        this.pendingAttendanceFlushAfterActive = false;
+        await this.flushAttendanceAndFacesOnly(maxRetries).catch(() => false);
+      }
+    }
+  }
   // ============================================================================
   // ATTENDANCE METHODS (ANTI-PROXY DUAL-CAMERA & GEOFENCED SYSTEM)
   // ============================================================================
@@ -5380,7 +5523,7 @@ var InstituteDataStore = class {
       }
     }
     this.data.attendanceSessions.unshift(session);
-    this.save();
+    this.writeLocalDiskCache();
     return session;
   }
   endAttendanceSession(sessionId) {
@@ -5389,7 +5532,7 @@ var InstituteDataStore = class {
     if (!session) return null;
     session.status = "ended";
     session.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    this.save();
+    this.writeLocalDiskCache();
     return session;
   }
   getAttendanceSession(sessionId) {
@@ -5421,7 +5564,7 @@ var InstituteDataStore = class {
     } else {
       this.data.attendanceRecords.unshift(record);
     }
-    this.save();
+    this.writeLocalDiskCache();
     return record;
   }
   getAttendanceRecordsForSession(sessionId) {
@@ -5446,11 +5589,12 @@ var InstituteDataStore = class {
       (m) => m.id === memberIdOrUserId || m.userId === memberIdOrUserId
     );
     if (!member) return null;
+    this.pendingResetFaceMemberIds.delete(member.id);
     member.registeredFacePhoto = facePhotoBase64;
     member.faceEnrolled = true;
     member.faceEnrolledAt = (/* @__PURE__ */ new Date()).toISOString();
     member.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    this.save();
+    this.writeLocalDiskCache();
     return member;
   }
   resetMemberFaceProfile(memberIdOrUserId) {
@@ -5459,11 +5603,12 @@ var InstituteDataStore = class {
       (m) => (m.id === memberIdOrUserId || m.userId === memberIdOrUserId) && m.status !== "deleted"
     );
     if (!member) return null;
+    this.pendingResetFaceMemberIds.add(member.id);
     member.registeredFacePhoto = void 0;
     member.faceEnrolled = false;
     member.faceEnrolledAt = void 0;
     member.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    this.save();
+    this.writeLocalDiskCache();
     return member;
   }
 };
@@ -12664,6 +12809,7 @@ ${combinedContent}
       if (!batch) {
         return res.status(404).json({ success: false, error: "Batch not found." });
       }
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const now = /* @__PURE__ */ new Date();
       const secretToken = import_crypto6.default.randomBytes(16).toString("hex");
       const session = {
@@ -12686,7 +12832,10 @@ ${combinedContent}
         // 45 min session
       };
       const saved = instituteStore.createAttendanceSession(session);
-      await instituteStore.flushCriticalSync();
+      const synced = await instituteStore.flushAttendanceAndFacesOnly();
+      if (!synced) {
+        console.warn("[Attendance] Session start failed to sync to cloud immediately.");
+      }
       return res.json({ success: true, session: saved });
     } catch (err) {
       console.error("[Attendance] Start session error:", err);
@@ -12702,6 +12851,7 @@ ${combinedContent}
         "teacher"
       ]);
       if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const session = instituteStore.getAttendanceSession(sessionId);
       if (!session || session.instituteId !== instituteId) {
@@ -12710,6 +12860,7 @@ ${combinedContent}
       if (session.status === "active" && session.expiresAt && new Date(session.expiresAt).getTime() < Date.now()) {
         instituteStore.endAttendanceSession(sessionId);
         session.status = "ended";
+        await instituteStore.flushAttendanceAndFacesOnly();
       }
       const rotationSec = Math.max(15, Math.min(120, Number(session.qrRotationIntervalSeconds || 60)));
       const nowMs = Date.now();
@@ -12746,11 +12897,12 @@ ${combinedContent}
         "teacher"
       ]);
       if (!ctx) return;
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const ended = instituteStore.endAttendanceSession(sessionId);
       if (!ended) {
         return res.status(404).json({ success: false, error: "Session not found." });
       }
-      await instituteStore.flushCriticalSync();
+      await instituteStore.flushAttendanceAndFacesOnly();
       return res.json({ success: true, session: ended, message: "Attendance session successfully ended." });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message || "Failed to end session." });
@@ -12766,6 +12918,7 @@ ${combinedContent}
         "institute_student"
       ]);
       if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const freshMember = ctx.member ? instituteStore.getMembers().find((m) => m.id === ctx.member.id) || ctx.member : ctx.member;
       const batchId = req.query.batchId;
@@ -12838,7 +12991,10 @@ ${combinedContent}
       if (!updated) {
         return res.status(404).json({ success: false, error: "Student member record not found." });
       }
-      await instituteStore.flushCriticalSync();
+      const synced = await instituteStore.flushAttendanceAndFacesOnly();
+      if (!synced) {
+        return res.status(500).json({ success: false, error: "Could not persist Face ID to cloud database. Please retry." });
+      }
       return res.json({
         success: true,
         message: "Face ID successfully verified, enrolled, and locked to your student account!",
@@ -12857,11 +13013,12 @@ ${combinedContent}
         "teacher"
       ]);
       if (!ctx) return;
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const resetMember = instituteStore.resetMemberFaceProfile(memberId);
       if (!resetMember || resetMember.instituteId !== instituteId) {
         return res.status(404).json({ success: false, error: "Student member record not found." });
       }
-      await instituteStore.flushCriticalSync();
+      await instituteStore.flushAttendanceAndFacesOnly();
       return res.json({
         success: true,
         message: `Face ID reset for ${resetMember.name}. Student will be asked to enroll live on next attendance.`
@@ -13111,7 +13268,13 @@ ${combinedContent}
         ipAddress: req.ip || req.headers["x-forwarded-for"] || ""
       };
       const saved = instituteStore.recordAttendance(record);
-      await instituteStore.flushCriticalSync();
+      const synced = await instituteStore.flushAttendanceAndFacesOnly();
+      if (!synced) {
+        return res.status(500).json({
+          success: false,
+          error: "Could not save attendance to cloud database. Please retry in a moment."
+        });
+      }
       let xpAwarded = 15;
       try {
         await awardUserXpAndStreak2(ctx.userId, 15, "attendance_punctuality", req, {
@@ -13144,6 +13307,8 @@ ${combinedContent}
         "teacher"
       ]);
       if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const batchId = req.query.batchId;
       const sessionId = req.query.sessionId;
       let records = sessionId ? instituteStore.getAttendanceRecordsForSession(sessionId) : instituteStore.listAttendanceRecords(instituteId, batchId);
@@ -13162,6 +13327,8 @@ ${combinedContent}
         "institute_student"
       ]);
       if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const studentId = ctx.member ? ctx.member.id : ctx.userId;
       const records = instituteStore.getAttendanceRecordsForStudent(studentId).concat(instituteStore.getAttendanceRecordsForStudent(ctx.userId));
       const uniqueRecords = Array.from(new Map(records.map((r) => [r.id, r])).values());

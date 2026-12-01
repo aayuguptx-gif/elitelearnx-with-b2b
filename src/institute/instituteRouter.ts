@@ -7698,6 +7698,8 @@ ${combinedContent}
         return res.status(404).json({ success: false, error: 'Batch not found.' });
       }
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
       const now = new Date();
       const secretToken = crypto.randomBytes(16).toString('hex');
       const session: AttendanceSession = {
@@ -7720,7 +7722,10 @@ ${combinedContent}
       };
 
       const saved = instituteStore.createAttendanceSession(session);
-      await instituteStore.flushCriticalSync();
+      const synced = await instituteStore.flushAttendanceAndFacesOnly();
+      if (!synced) {
+        console.warn('[Attendance] Session start failed to sync to cloud immediately.');
+      }
       return res.json({ success: true, session: saved });
     } catch (err: any) {
       console.error('[Attendance] Start session error:', err);
@@ -7739,6 +7744,7 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
 
       const session = instituteStore.getAttendanceSession(sessionId);
@@ -7750,6 +7756,7 @@ ${combinedContent}
       if (session.status === 'active' && session.expiresAt && new Date(session.expiresAt).getTime() < Date.now()) {
         instituteStore.endAttendanceSession(sessionId);
         session.status = 'ended';
+        await instituteStore.flushAttendanceAndFacesOnly();
       }
 
       const rotationSec = Math.max(15, Math.min(120, Number(session.qrRotationIntervalSeconds || 60)));
@@ -7799,11 +7806,12 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const ended = instituteStore.endAttendanceSession(sessionId);
       if (!ended) {
         return res.status(404).json({ success: false, error: 'Session not found.' });
       }
-      await instituteStore.flushCriticalSync();
+      await instituteStore.flushAttendanceAndFacesOnly();
 
       return res.json({ success: true, session: ended, message: 'Attendance session successfully ended.' });
     } catch (err: any) {
@@ -7823,6 +7831,7 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
 
       const freshMember = ctx.member
@@ -7917,7 +7926,10 @@ ${combinedContent}
       if (!updated) {
         return res.status(404).json({ success: false, error: 'Student member record not found.' });
       }
-      await instituteStore.flushCriticalSync();
+      const synced = await instituteStore.flushAttendanceAndFacesOnly();
+      if (!synced) {
+        return res.status(500).json({ success: false, error: 'Could not persist Face ID to cloud database. Please retry.' });
+      }
 
       return res.json({
         success: true,
@@ -7940,11 +7952,12 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const resetMember = instituteStore.resetMemberFaceProfile(memberId);
       if (!resetMember || resetMember.instituteId !== instituteId) {
         return res.status(404).json({ success: false, error: 'Student member record not found.' });
       }
-      await instituteStore.flushCriticalSync();
+      await instituteStore.flushAttendanceAndFacesOnly();
 
       return res.json({
         success: true,
@@ -8258,7 +8271,13 @@ ${combinedContent}
       };
 
       const saved = instituteStore.recordAttendance(record);
-      await instituteStore.flushCriticalSync();
+      const synced = await instituteStore.flushAttendanceAndFacesOnly();
+      if (!synced) {
+        return res.status(500).json({
+          success: false,
+          error: 'Could not save attendance to cloud database. Please retry in a moment.'
+        });
+      }
 
       // Award Punctuality XP (+15 XP)
       let xpAwarded = 15;
@@ -8297,6 +8316,9 @@ ${combinedContent}
       ]);
       if (!ctx) return;
 
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
       const batchId = req.query.batchId as string;
       const sessionId = req.query.sessionId as string;
 
@@ -8321,6 +8343,9 @@ ${combinedContent}
         'institute_student'
       ]);
       if (!ctx) return;
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
 
       const studentId = ctx.member ? ctx.member.id : ctx.userId;
       const records = instituteStore

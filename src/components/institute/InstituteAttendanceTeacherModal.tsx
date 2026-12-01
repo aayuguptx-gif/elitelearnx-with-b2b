@@ -143,14 +143,15 @@ export default function InstituteAttendanceTeacherModal({
   const fetchLiveQr = async (sessionId: string) => {
     try {
       const res = await fetch(`/api/institute/${instituteId}/attendance/session/${sessionId}/live-qr`, {
-        headers: getAuthHeaders()
+        headers: getAuthHeaders(),
+        cache: 'no-store'
       });
       const data = await res.json();
       if (data.success) {
         setQrPayload(data.qrPayload);
         setPasscode(data.passcode || '');
         setRemainingSec(data.remainingSeconds);
-        setRotationSec(data.rotationInterval || 15);
+        setRotationSec(data.rotationInterval || 60);
         setAttendees(data.attendees || []);
         setAttendeesCount(data.attendeesCount || 0);
         setTotalBatchStudents(data.totalBatchStudents || 0);

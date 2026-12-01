@@ -53,7 +53,7 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       const url = `/api/institute/${selectedInstituteId}/attendance/records${
         selectedBatchFilter !== 'all' ? `?batchId=${selectedBatchFilter}` : ''
       }`;
-      const res = await fetch(url, { headers: getAuthHeaders() });
+      const res = await fetch(url, { headers: getAuthHeaders(), cache: 'no-store' });
       const data = await res.json();
       if (data.success) {
         setRecords(data.records || []);
@@ -70,6 +70,14 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       loadAttendanceRecords();
     }
   }, [activeTab, selectedInstituteId, selectedBatchFilter]);
+
+  useEffect(() => {
+    if (activeTab !== 'attendance' || !selectedInstituteId || showTeacherModal) return;
+    const timer = setInterval(() => {
+      loadAttendanceRecords();
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [activeTab, selectedInstituteId, selectedBatchFilter, showTeacherModal]);
 
   if (activeTab !== 'attendance') return null;
 
