@@ -16,7 +16,8 @@ import {
   Mail,
   BookOpen,
   Award,
-  Activity
+  Activity,
+  Eye
 } from 'lucide-react';
 
 interface StudentCrmDrawerProps {
@@ -28,6 +29,7 @@ interface StudentCrmDrawerProps {
   apiFetch: (url: string, options?: RequestInit) => Promise<any>;
   onClose: () => void;
   onSaved?: () => void;
+  onOpenFullReport?: (examId: string, studentUserId?: string) => void;
 }
 
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -76,7 +78,8 @@ export default function StudentCrmDrawer({
   themePrimary = '#7C4DEF',
   apiFetch,
   onClose,
-  onSaved
+  onSaved,
+  onOpenFullReport
 }: StudentCrmDrawerProps) {
   const [subTab, setSubTab] = useState<'profile' | 'tests' | 'attendance' | 'usage'>('profile');
   const [loading, setLoading] = useState<boolean>(true);
@@ -218,7 +221,7 @@ export default function StudentCrmDrawer({
   const editableBatchIdsSet = new Set(allBatches.map((b: any) => b.id));
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs animate-fade-in">
+    <div className="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-xs animate-fade-in">
       <div className="w-full max-w-3xl bg-[#FCF8F5] dark:bg-[#141414] text-[#171613] dark:text-[#F3F1EC] h-full shadow-2xl border-l border-[#E5DACE] dark:border-[#2E2E2E] flex flex-col">
         {/* Drawer Header */}
         <div className="px-4 sm:px-6 py-4 bg-[#F7F2E9] dark:bg-[#1C1C1C] border-b border-[#E5DACE] dark:border-[#2E2E2E] flex items-center justify-between gap-3 shrink-0">
@@ -566,12 +569,13 @@ export default function StudentCrmDrawer({
                               </span>
                             </div>
                             <p className="text-[11px] text-[#625F58]">
-                              Score: <strong>{rep.score}/{rep.totalQuestions}</strong> • Submitted{' '}
+                              Score: <strong>{rep.marksObtained ?? rep.score}/{rep.totalMarks || rep.totalQuestions}</strong>
+                              {rep.correctCount !== undefined ? ` (${rep.correctCount}/${rep.totalQuestions} correct)` : ''} • Submitted{' '}
                               {rep.submittedAt ? new Date(rep.submittedAt).toLocaleString() : '-'}
                             </p>
                           </div>
-                          <div className="flex items-center gap-3 shrink-0">
-                            <div className="w-24 h-2 rounded-full bg-[#E5DACE] dark:bg-[#383838] overflow-hidden">
+                          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0 flex-wrap">
+                            <div className="w-20 sm:w-24 h-2 rounded-full bg-[#E5DACE] dark:bg-[#383838] overflow-hidden">
                               <div
                                 className={`h-full rounded-full ${
                                   rep.percentage >= 70
@@ -594,6 +598,18 @@ export default function StudentCrmDrawer({
                             >
                               {rep.percentage}%
                             </span>
+                            {onOpenFullReport && rep.examId && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenFullReport(rep.examId, student?.userId || student?.id)}
+                                className="px-3 py-1.5 rounded-xl text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shadow-xs hover:opacity-95 transition-opacity"
+                                style={{ backgroundColor: themePrimary }}
+                                title="View complete question-by-question scorecard, solutions & PDF"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>View Full Report</span>
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}

@@ -109,7 +109,8 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
     handleDeleteTeacher,
     handleCreateBatch,
     handleToggleBatchStatus,
-    handleLoadExamReport
+    handleLoadExamReport,
+    handleOpenStudentExamReport
   } = ctx;
 
   // CRM UI State
@@ -1645,6 +1646,9 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
             onClose={() => setCrmStudentMemberId(null)}
             onSaved={() => {
               loadInstituteDashboard(selectedInstituteId);
+            }}
+            onOpenFullReport={(examId, studentUserId) => {
+              handleOpenStudentExamReport(examId, studentUserId);
             }}
           />
         )}

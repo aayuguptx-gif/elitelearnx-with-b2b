@@ -48,7 +48,7 @@ export default function DetailedReportModal({
     if (!studentViewingReportExamId) return null;
 
     return (
-      <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
+      <div className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
         <div className="bg-white dark:bg-[#1E1E1E] text-[#171613] dark:text-[#F3F1EC] rounded-3xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-[#E5DACE] dark:border-[#2E2E2E] overflow-hidden">
           {/* Modal Header */}
           <div className="p-5 border-b border-[#E5DACE] dark:border-[#2E2E2E] flex items-center justify-between gap-4 bg-[#FCF8F5] dark:bg-[#252525]">
