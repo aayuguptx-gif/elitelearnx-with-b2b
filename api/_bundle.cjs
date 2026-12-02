@@ -3866,6 +3866,123 @@ var defaultInstituteState = {
 function sanitizeForPostgres2(val) {
   return sanitizeDeep(val);
 }
+function serializeAttemptToSupabaseRow(ea, exam) {
+  const exactMarks = Number(ea.marksObtained ?? ea.score ?? 0);
+  const roundedScore = Math.round(Number.isFinite(exactMarks) ? exactMarks : 0);
+  const exactPct = Number(ea.percentage ?? ea.accuracyPercent ?? 0);
+  const roundedPct = Math.round(Number.isFinite(exactPct) ? exactPct : 0);
+  const totalMarksVal = Math.round(
+    Number(ea.totalMarksPossible ?? ea.totalMarks ?? exam?.totalMarks ?? ea.totalQuestions ?? 100)
+  );
+  const wrongVal = Number(ea.incorrectCount ?? ea.wrongCount ?? 0);
+  const selectedAnswers = ea.selectedOptionKeyByQuestion && Object.keys(ea.selectedOptionKeyByQuestion).length > 0 ? ea.selectedOptionKeyByQuestion : ea.answers && typeof ea.answers === "object" && !ea.answers._v ? ea.answers : ea.selectedOptionKeyByQuestion || {};
+  const packedAnswers = {
+    _v: 2,
+    selectedAnswers,
+    questionOrder: Array.isArray(ea.questionOrder) ? ea.questionOrder : [],
+    optionPermutationByQuestion: ea.optionPermutationByQuestion || {},
+    timeSpentByQuestionSeconds: ea.timeSpentByQuestionSeconds || {},
+    questionResults: Array.isArray(ea.questionResults) ? ea.questionResults : [],
+    topicPerformance: ea.topicPerformance || {},
+    markedForReview: ea.markedForReview || {},
+    totalTimeSeconds: Number(ea.totalTimeSeconds || 0),
+    incorrectCount: wrongVal,
+    marksObtained: Number.isFinite(exactMarks) ? exactMarks : 0,
+    totalMarksPossible: Number(ea.totalMarksPossible ?? ea.totalMarks ?? exam?.totalMarks ?? ea.totalQuestions ?? 0),
+    totalQuestions: Number(ea.totalQuestions || exam?.actualQuestionCount || 0),
+    batchId: ea.batchId || null,
+    roomCode: ea.roomCode || exam?.roomCode || "",
+    admittedAt: ea.admittedAt || ea.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+    deadlineAt: ea.deadlineAt || "",
+    examVersion: Number(ea.examVersion || exam?.version || 1),
+    submissionIdempotencyKey: ea.submissionIdempotencyKey || "",
+    examTitle: ea.examTitle || exam?.title || "",
+    examSubject: ea.examSubject || exam?.subject || "",
+    examTopic: ea.examTopic || exam?.topic || "",
+    marksPerQuestion: ea.marksPerQuestion ?? exam?.marksPerQuestion ?? 1,
+    negativeMarksPerQuestion: ea.negativeMarksPerQuestion ?? exam?.negativeMarksPerQuestion ?? 0,
+    examScheduledStartAt: ea.examScheduledStartAt || exam?.scheduledStartAt || "",
+    resultsReleased: ea.resultsReleased ?? exam?.resultsReleased ?? true,
+    resultReleaseMode: ea.resultReleaseMode || exam?.resultReleaseMode || "immediate"
+  };
+  return {
+    id: String(ea.id),
+    exam_id: String(ea.examId),
+    institute_id: String(ea.instituteId),
+    student_user_id: String(ea.studentUserId),
+    student_name: ea.studentName || "",
+    login_id: ea.studentLoginId || ea.loginId || "",
+    score: roundedScore,
+    total_marks: Number.isFinite(totalMarksVal) ? totalMarksVal : 100,
+    accuracy_percent: roundedPct,
+    correct_count: Number(ea.correctCount || 0),
+    wrong_count: wrongVal,
+    unanswered_count: Number(ea.unansweredCount || 0),
+    answers: packedAnswers,
+    weak_topics: Array.isArray(ea.weakTopics) ? ea.weakTopics : [],
+    xp_awarded: Number(ea.xpAwarded || 0),
+    status: ea.status || "submitted",
+    submitted_at: ea.submittedAt || null,
+    created_at: ea.createdAt || ea.admittedAt || (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function deserializeAttemptFromSupabaseRow(att) {
+  const rawAns = att?.answers && typeof att.answers === "object" ? att.answers : {};
+  const isV2 = rawAns._v === 2;
+  const selectedAnswers = isV2 ? rawAns.selectedAnswers || {} : rawAns;
+  const wrongVal = isV2 ? Number(rawAns.incorrectCount ?? att.wrong_count ?? 0) : Number(att.wrong_count || 0);
+  const marksVal = isV2 ? Number(rawAns.marksObtained ?? att.score ?? 0) : Number(att.score || att.marks_obtained || 0);
+  const totalQ = isV2 ? Number(rawAns.totalQuestions ?? att.total_questions ?? 0) : Number(att.total_questions || Number(att.correct_count || 0) + wrongVal + Number(att.unanswered_count || 0));
+  const totalMarksVal = isV2 ? Number(rawAns.totalMarksPossible ?? att.total_marks ?? totalQ) : Number(att.total_marks || att.total_marks_possible || totalQ);
+  return {
+    id: String(att.id),
+    instituteId: String(att.institute_id),
+    examId: String(att.exam_id),
+    examVersion: isV2 ? Number(rawAns.examVersion || 1) : 1,
+    studentUserId: String(att.student_user_id || att.student_id || ""),
+    studentName: att.student_name || "",
+    studentLoginId: att.login_id || "",
+    loginId: att.login_id || "",
+    batchId: isV2 ? rawAns.batchId || att.batch_id || null : att.batch_id || null,
+    roomCode: isV2 ? rawAns.roomCode || "" : "",
+    admittedAt: isV2 ? rawAns.admittedAt || att.created_at : att.admitted_at || att.created_at,
+    deadlineAt: isV2 ? rawAns.deadlineAt || "" : "",
+    submittedAt: att.submitted_at || void 0,
+    status: att.status || "submitted",
+    questionOrder: isV2 && Array.isArray(rawAns.questionOrder) ? rawAns.questionOrder : [],
+    optionPermutationByQuestion: isV2 && rawAns.optionPermutationByQuestion && typeof rawAns.optionPermutationByQuestion === "object" ? rawAns.optionPermutationByQuestion : {},
+    selectedOptionKeyByQuestion: selectedAnswers && typeof selectedAnswers === "object" ? selectedAnswers : {},
+    timeSpentByQuestionSeconds: isV2 && rawAns.timeSpentByQuestionSeconds && typeof rawAns.timeSpentByQuestionSeconds === "object" ? rawAns.timeSpentByQuestionSeconds : {},
+    score: Number.isFinite(marksVal) ? marksVal : 0,
+    marksObtained: Number.isFinite(marksVal) ? marksVal : 0,
+    totalMarks: totalMarksVal,
+    totalMarksPossible: totalMarksVal,
+    totalQuestions: totalQ,
+    percentage: Number(att.accuracy_percent ?? att.percentage ?? 0),
+    accuracyPercent: Number(att.accuracy_percent ?? att.percentage ?? 0),
+    correctCount: Number(att.correct_count || 0),
+    incorrectCount: wrongVal,
+    wrongCount: wrongVal,
+    unansweredCount: Number(att.unanswered_count || 0),
+    answers: selectedAnswers && typeof selectedAnswers === "object" ? selectedAnswers : {},
+    weakTopics: Array.isArray(att.weak_topics) ? att.weak_topics : [],
+    markedForReview: isV2 && rawAns.markedForReview && typeof rawAns.markedForReview === "object" ? rawAns.markedForReview : {},
+    totalTimeSeconds: isV2 ? Number(rawAns.totalTimeSeconds || 0) : 0,
+    questionResults: isV2 && Array.isArray(rawAns.questionResults) ? rawAns.questionResults : [],
+    topicPerformance: isV2 && rawAns.topicPerformance && typeof rawAns.topicPerformance === "object" ? rawAns.topicPerformance : {},
+    xpAwarded: Number(att.xp_awarded || 0),
+    submissionIdempotencyKey: isV2 ? rawAns.submissionIdempotencyKey || void 0 : void 0,
+    createdAt: att.created_at,
+    examTitle: isV2 ? rawAns.examTitle || void 0 : void 0,
+    examSubject: isV2 ? rawAns.examSubject || void 0 : void 0,
+    examTopic: isV2 ? rawAns.examTopic || void 0 : void 0,
+    marksPerQuestion: isV2 ? rawAns.marksPerQuestion : void 0,
+    negativeMarksPerQuestion: isV2 ? rawAns.negativeMarksPerQuestion : void 0,
+    examScheduledStartAt: isV2 ? rawAns.examScheduledStartAt || void 0 : void 0,
+    resultsReleased: isV2 ? rawAns.resultsReleased : void 0,
+    resultReleaseMode: isV2 ? rawAns.resultReleaseMode : void 0
+  };
+}
 var InstituteDataStore = class {
   constructor() {
     this.data = JSON.parse(JSON.stringify(defaultInstituteState));
@@ -3877,8 +3994,12 @@ var InstituteDataStore = class {
     this.pendingAttendanceFlushAfterActive = false;
     this.crmMetaFlushPromise = null;
     this.pendingCrmMetaFlushAfterActive = false;
+    this.examReportsFlushPromise = null;
+    this.pendingExamReportsFlushAfterActive = false;
     this.pendingResetFaceMemberIds = /* @__PURE__ */ new Set();
     this.pendingDeletedInstituteIds = /* @__PURE__ */ new Set();
+    this.pendingDeletedAttemptIds = /* @__PURE__ */ new Set();
+    this.pendingDeletedExamIds = /* @__PURE__ */ new Set();
     this.hydratedFromSupabase = false;
     this.load();
   }
@@ -4162,27 +4283,14 @@ var InstituteDataStore = class {
     }
     if (Array.isArray(this.data.examAttempts) && this.data.examAttempts.length > 0) {
       try {
-        const rows = this.data.examAttempts.map((ea) => ({
-          id: String(ea.id),
-          exam_id: String(ea.examId),
-          institute_id: String(ea.instituteId),
-          student_user_id: String(ea.studentUserId),
-          student_name: ea.studentName || "",
-          login_id: ea.studentLoginId || ea.loginId || "",
-          score: Number(ea.marksObtained || ea.score || 0),
-          total_marks: Number(ea.totalMarks || 100),
-          accuracy_percent: Number(ea.percentage || ea.accuracyPercent || 0),
-          correct_count: Number(ea.correctCount || 0),
-          wrong_count: Number(ea.wrongCount || 0),
-          unanswered_count: Number(ea.unansweredCount || 0),
-          answers: ea.answers || {},
-          weak_topics: Array.isArray(ea.weakTopics) ? ea.weakTopics : [],
-          xp_awarded: Number(ea.xpAwarded || 0),
-          status: ea.status || "submitted",
-          submitted_at: ea.submittedAt || null,
-          created_at: ea.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
-        await client.from("institute_exam_attempts").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        const examLookup = new Map((this.data.exams || []).map((ex) => [ex.id, ex]));
+        const rows = this.data.examAttempts.map(
+          (ea) => serializeAttemptToSupabaseRow(ea, examLookup.get(ea.examId))
+        );
+        const { error } = await client.from("institute_exam_attempts").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        if (error) {
+          console.warn("[InstituteStore Sync] Supabase upsert warning (examAttempts):", error.message);
+        }
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing exam attempts:", e?.message || e);
       }
@@ -4773,6 +4881,7 @@ var InstituteDataStore = class {
   deleteExam(instituteId, examId) {
     this.reloadIfChanged();
     const initExams = (this.data.exams || []).length;
+    const removedAttemptIds = (this.data.examAttempts || []).filter((a) => a.examId === examId && a.instituteId === instituteId).map((a) => a.id);
     this.data.exams = (this.data.exams || []).filter(
       (e) => !(e.id === examId && e.instituteId === instituteId)
     );
@@ -4780,6 +4889,8 @@ var InstituteDataStore = class {
       (a) => !(a.examId === examId && a.instituteId === instituteId)
     );
     if (this.data.exams.length !== initExams) {
+      this.pendingDeletedExamIds.add(examId);
+      for (const id of removedAttemptIds) this.pendingDeletedAttemptIds.add(id);
       this.save();
       const client = this.getSupabaseClient();
       if (client) {
@@ -4809,6 +4920,7 @@ var InstituteDataStore = class {
       (a) => !(a.id === attemptId && a.instituteId === instituteId)
     );
     if (this.data.examAttempts.length !== initAttempts) {
+      this.pendingDeletedAttemptIds.add(attemptId);
       this.save();
       const client = this.getSupabaseClient();
       if (client) {
@@ -5184,6 +5296,8 @@ var InstituteDataStore = class {
           }
         } else if (row.key === "institute_member_crm_meta") {
           this.mergeCrmMetaMapIntoMembers(parsed);
+        } else if (row.key === "institute_exam_reports_archive") {
+          this.mergeExamReportsArchive(parsed, validInstituteIds);
         } else if (row.key === "institute_attendance_state") {
           const sessions2 = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
           const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
@@ -5256,7 +5370,8 @@ var InstituteDataStore = class {
           "institute_system_settings",
           "institute_face_profiles",
           "institute_attendance_state",
-          "institute_member_crm_meta"
+          "institute_member_crm_meta",
+          "institute_exam_reports_archive"
         ])
       ]);
       this.applyHydratedSystemConfigs(sysConfigRes?.data);
@@ -5390,48 +5505,51 @@ var InstituteDataStore = class {
           id: e.id,
           instituteId: e.institute_id,
           title: e.title,
+          instructions: e.instructions || "",
           subject: e.subject || "",
+          topic: e.topic || "",
           roomType: e.room_type || "scheduled",
+          roomCode: e.room_code || "",
           batchIds: Array.isArray(e.batch_ids) ? e.batch_ids : [],
           studentUserIds: Array.isArray(e.student_user_ids) ? e.student_user_ids : Array.isArray(e.student_ids) ? e.student_ids : [],
           questions: Array.isArray(e.questions) ? e.questions : [],
+          requestedQuestionCount: Array.isArray(e.questions) ? e.questions.length : Number(e.total_marks || 25),
+          actualQuestionCount: Array.isArray(e.questions) ? e.questions.length : 0,
+          version: Number(e.version || 1),
           totalMarks: Number(e.total_marks || 100),
           durationMinutes: Number(e.duration_minutes || 60),
+          entryWindowMinutes: Number(e.entry_window_minutes || 10),
+          marksPerQuestion: Number(e.marks_per_question || 1),
+          negativeMarksPerQuestion: Number(e.negative_marks_per_question || 0),
+          allowLateEntryPolicy: Boolean(e.allow_late_entry_policy),
+          lateEntryExceptionStudentIds: Array.isArray(e.late_entry_exception_student_ids) ? e.late_entry_exception_student_ids : [],
+          resultReleaseMode: e.result_release_mode || "immediate",
+          resultsReleased: e.results_released !== void 0 ? Boolean(e.results_released) : true,
+          allowRetake: Boolean(e.allow_retake),
           deadlineAt: e.deadline_at || void 0,
-          scheduledStartAt: e.scheduled_start_at || void 0,
+          scheduledStartAt: e.scheduled_start_at || e.deadline_at || e.created_at || (/* @__PURE__ */ new Date()).toISOString(),
           startedAt: e.started_at || void 0,
           completedAt: e.completed_at || void 0,
           status: e.status || "scheduled",
           createdByUserId: e.created_by || e.created_by_user_id || "",
           createdByName: e.created_by_name || "",
-          createdAt: e.created_at
+          createdAt: e.created_at,
+          updatedAt: e.updated_at || e.created_at
         }));
       }
       if (Array.isArray(attemptsRes.data)) {
-        this.data.examAttempts = attemptsRes.data.map((att) => ({
-          id: att.id,
-          instituteId: att.institute_id,
-          examId: att.exam_id,
-          studentUserId: att.student_user_id || att.student_id,
-          studentName: att.student_name || "",
-          studentLoginId: att.login_id || "",
-          batchId: att.batch_id || "",
-          status: att.status || "submitted",
-          admittedAt: att.admitted_at || att.created_at,
-          submittedAt: att.submitted_at || void 0,
-          score: Number(att.score || 0),
-          marksObtained: Number(att.score || att.marks_obtained || 0),
-          totalMarks: Number(att.total_marks || att.total_marks_possible || 0),
-          totalQuestions: Number(att.total_questions || 0),
-          percentage: Number(att.accuracy_percent || att.percentage || 0),
-          correctCount: Number(att.correct_count || 0),
-          wrongCount: Number(att.wrong_count || 0),
-          unansweredCount: Number(att.unanswered_count || 0),
-          answers: att.answers || {},
-          weakTopics: Array.isArray(att.weak_topics) ? att.weak_topics : [],
-          xpAwarded: Number(att.xp_awarded || 0),
-          createdAt: att.created_at
-        }));
+        this.data.examAttempts = attemptsRes.data.map(
+          (att) => deserializeAttemptFromSupabaseRow(att)
+        );
+      }
+      if (Array.isArray(sysConfigRes?.data)) {
+        const archiveRow = sysConfigRes.data.find((r) => r.key === "institute_exam_reports_archive");
+        if (archiveRow?.value) {
+          const parsedArchive = typeof archiveRow.value === "string" ? JSON.parse(archiveRow.value) : archiveRow.value;
+          if (parsedArchive && typeof parsedArchive === "object") {
+            this.mergeExamReportsArchive(parsedArchive);
+          }
+        }
       }
       if (Array.isArray(noticesRes.data)) {
         this.data.notices = noticesRes.data.map((n) => {
@@ -5522,7 +5640,8 @@ var InstituteDataStore = class {
           "institute_system_settings",
           "institute_face_profiles",
           "institute_attendance_state",
-          "institute_member_crm_meta"
+          "institute_member_crm_meta",
+          "institute_exam_reports_archive"
         ])
       ]);
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
@@ -6015,6 +6134,243 @@ var InstituteDataStore = class {
       if (this.pendingCrmMetaFlushAfterActive) {
         this.pendingCrmMetaFlushAfterActive = false;
         await this.flushMemberCrmMetaOnly(maxRetries).catch(() => false);
+      }
+    }
+  }
+  pickRicherAttempt(existing, incoming) {
+    if (!existing) return incoming;
+    const rankStatus = (s) => s === "submitted" ? 3 : s === "auto_submitted" ? 2 : 1;
+    const eRank = rankStatus(existing.status);
+    const iRank = rankStatus(incoming.status);
+    const base = iRank > eRank ? incoming : eRank > iRank ? existing : (incoming.questionResults?.length || 0) >= (existing.questionResults?.length || 0) ? incoming : existing;
+    const alt = base === incoming ? existing : incoming;
+    return {
+      ...alt,
+      ...base,
+      questionResults: Array.isArray(base.questionResults) && base.questionResults.length > 0 ? base.questionResults : Array.isArray(alt.questionResults) ? alt.questionResults : [],
+      topicPerformance: base.topicPerformance && Object.keys(base.topicPerformance).length > 0 ? base.topicPerformance : alt.topicPerformance || {},
+      questionOrder: Array.isArray(base.questionOrder) && base.questionOrder.length > 0 ? base.questionOrder : Array.isArray(alt.questionOrder) ? alt.questionOrder : [],
+      optionPermutationByQuestion: base.optionPermutationByQuestion && Object.keys(base.optionPermutationByQuestion).length > 0 ? base.optionPermutationByQuestion : alt.optionPermutationByQuestion || {},
+      selectedOptionKeyByQuestion: base.selectedOptionKeyByQuestion && Object.keys(base.selectedOptionKeyByQuestion).length > 0 ? base.selectedOptionKeyByQuestion : alt.selectedOptionKeyByQuestion || {},
+      examTitle: base.examTitle || alt.examTitle,
+      examSubject: base.examSubject || alt.examSubject,
+      examTopic: base.examTopic || alt.examTopic,
+      roomCode: base.roomCode || alt.roomCode,
+      studentLoginId: base.studentLoginId || alt.studentLoginId || base.loginId || alt.loginId
+    };
+  }
+  mergeExamReportsArchive(archive, validInstituteIds) {
+    if (!archive || typeof archive !== "object") return;
+    const cloudExams = Array.isArray(archive.exams) ? archive.exams : [];
+    const cloudAttempts = Array.isArray(archive.attempts) ? archive.attempts : [];
+    const examMap = /* @__PURE__ */ new Map();
+    for (const ex of this.data.exams || []) {
+      if (this.pendingDeletedExamIds.has(ex.id) || this.pendingDeletedInstituteIds.has(ex.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(ex.instituteId)) continue;
+      examMap.set(ex.id, ex);
+    }
+    for (const cx of cloudExams) {
+      if (!cx?.id || !cx?.instituteId) continue;
+      if (this.pendingDeletedExamIds.has(cx.id) || this.pendingDeletedInstituteIds.has(cx.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(cx.instituteId)) continue;
+      const existing = examMap.get(cx.id);
+      if (!existing) {
+        examMap.set(cx.id, cx);
+      } else {
+        examMap.set(cx.id, {
+          ...cx,
+          ...existing,
+          roomCode: existing.roomCode || cx.roomCode || "",
+          topic: existing.topic || cx.topic || "",
+          roomType: existing.roomType || cx.roomType || "scheduled",
+          actualQuestionCount: existing.actualQuestionCount || cx.actualQuestionCount || existing.questions?.length || 0,
+          marksPerQuestion: existing.marksPerQuestion ?? cx.marksPerQuestion ?? 1,
+          negativeMarksPerQuestion: existing.negativeMarksPerQuestion ?? cx.negativeMarksPerQuestion ?? 0,
+          totalMarks: existing.totalMarks ?? cx.totalMarks,
+          resultsReleased: existing.resultsReleased ?? cx.resultsReleased ?? true,
+          resultReleaseMode: existing.resultReleaseMode || cx.resultReleaseMode || "immediate",
+          scheduledStartAt: existing.scheduledStartAt || cx.scheduledStartAt,
+          questions: Array.isArray(existing.questions) && existing.questions.length > 0 ? existing.questions : Array.isArray(cx.questions) ? cx.questions : [],
+          batchIds: Array.isArray(existing.batchIds) && existing.batchIds.length > 0 ? existing.batchIds : Array.isArray(cx.batchIds) ? cx.batchIds : []
+        });
+      }
+    }
+    this.data.exams = Array.from(examMap.values());
+    const attMap = /* @__PURE__ */ new Map();
+    for (const att of this.data.examAttempts || []) {
+      if (this.pendingDeletedAttemptIds.has(att.id) || this.pendingDeletedExamIds.has(att.examId) || this.pendingDeletedInstituteIds.has(att.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(att.instituteId)) continue;
+      attMap.set(att.id, att);
+    }
+    for (const ca of cloudAttempts) {
+      if (!ca?.id || !ca?.instituteId) continue;
+      if (this.pendingDeletedAttemptIds.has(ca.id) || this.pendingDeletedExamIds.has(ca.examId) || this.pendingDeletedInstituteIds.has(ca.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(ca.instituteId)) continue;
+      attMap.set(ca.id, this.pickRicherAttempt(attMap.get(ca.id), ca));
+    }
+    this.data.examAttempts = Array.from(attMap.values());
+  }
+  async refreshExamReportsFromSupabase() {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      const [examsRes, attemptsRes, cfgRes] = await Promise.all([
+        client.from("institute_scheduled_exams").select("*"),
+        client.from("institute_exam_attempts").select("*"),
+        client.from("system_configs").select("value").eq("key", "institute_exam_reports_archive").maybeSingle()
+      ]);
+      if (Array.isArray(examsRes.data)) {
+        const relExams = examsRes.data.map((e) => ({
+          id: e.id,
+          instituteId: e.institute_id,
+          title: e.title,
+          instructions: e.instructions || "",
+          subject: e.subject || "",
+          topic: e.topic || "",
+          roomType: e.room_type || "scheduled",
+          roomCode: e.room_code || "",
+          batchIds: Array.isArray(e.batch_ids) ? e.batch_ids : [],
+          studentUserIds: Array.isArray(e.student_user_ids) ? e.student_user_ids : Array.isArray(e.student_ids) ? e.student_ids : [],
+          questions: Array.isArray(e.questions) ? e.questions : [],
+          actualQuestionCount: Array.isArray(e.questions) ? e.questions.length : 0,
+          totalMarks: Number(e.total_marks || 100),
+          durationMinutes: Number(e.duration_minutes || 60),
+          scheduledStartAt: e.scheduled_start_at || e.deadline_at || e.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+          deadlineAt: e.deadline_at || void 0,
+          status: e.status || "scheduled",
+          createdByUserId: e.created_by || e.created_by_user_id || "",
+          createdByName: e.created_by_name || "",
+          createdAt: e.created_at
+        }));
+        this.mergeExamReportsArchive({ exams: relExams, attempts: [] });
+      }
+      if (Array.isArray(attemptsRes.data)) {
+        const relAttempts = attemptsRes.data.map((att) => deserializeAttemptFromSupabaseRow(att));
+        this.mergeExamReportsArchive({ exams: [], attempts: relAttempts });
+      }
+      if (cfgRes?.data?.value) {
+        const parsed = typeof cfgRes.data.value === "string" ? JSON.parse(cfgRes.data.value) : cfgRes.data.value;
+        if (parsed && typeof parsed === "object") {
+          this.mergeExamReportsArchive(parsed);
+        }
+      }
+    } catch (err) {
+      console.warn("[InstituteStore] refreshExamReportsFromSupabase warning:", err?.message || err);
+    }
+  }
+  async flushExamReportsToSupabase(targetAttemptIds, maxRetries = 2) {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    if (this.examReportsFlushPromise) {
+      this.pendingExamReportsFlushAfterActive = true;
+      await this.examReportsFlushPromise;
+      return this.flushExamReportsToSupabase(targetAttemptIds, maxRetries);
+    }
+    const executeFlush = async () => {
+      for (let attemptIdx = 0; attemptIdx <= maxRetries; attemptIdx++) {
+        try {
+          const allExams = (this.data.exams || []).filter((e) => !this.pendingDeletedInstituteIds.has(e.instituteId));
+          const allAttempts = (this.data.examAttempts || []).filter((a) => !this.pendingDeletedInstituteIds.has(a.instituteId));
+          if (allExams.length > 0) {
+            const examRows = allExams.map((e) => ({
+              id: String(e.id),
+              institute_id: String(e.instituteId),
+              title: String(e.title || ""),
+              subject: e.subject || "",
+              total_marks: Math.round(Number(e.totalMarks || 100)),
+              duration_minutes: Math.round(Number(e.durationMinutes || 60)),
+              deadline_at: e.deadlineAt || e.commonDeadlineAt || null,
+              questions: Array.isArray(e.questions) ? e.questions : [],
+              batch_ids: Array.isArray(e.batchIds) ? e.batchIds : [],
+              status: e.status || "scheduled",
+              created_by: String(e.createdByUserId || e.createdBy || ""),
+              created_at: e.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+            }));
+            const { error: exErr } = await client.from("institute_scheduled_exams").upsert(sanitizeForPostgres2(examRows), { onConflict: "id" });
+            if (exErr) {
+              console.warn("[InstituteStore Sync] exam relational upsert warning:", exErr.message);
+            }
+          }
+          const examLookup = new Map(allExams.map((ex) => [ex.id, ex]));
+          const scopedAttempts = Array.isArray(targetAttemptIds) && targetAttemptIds.length > 0 ? allAttempts.filter((a) => targetAttemptIds.includes(a.id)) : allAttempts;
+          if (scopedAttempts.length > 0) {
+            const attRows = scopedAttempts.map(
+              (ea) => serializeAttemptToSupabaseRow(ea, examLookup.get(ea.examId))
+            );
+            const { error: attErr } = await client.from("institute_exam_attempts").upsert(sanitizeForPostgres2(attRows), { onConflict: "id" });
+            if (attErr) {
+              console.warn("[InstituteStore Sync] attempt relational upsert warning:", attErr.message);
+            }
+          }
+          const { data: existingRow, error: readErr } = await client.from("system_configs").select("value").eq("key", "institute_exam_reports_archive").maybeSingle();
+          if (readErr) throw readErr;
+          let cloudArchive = { exams: [], attempts: [] };
+          if (existingRow?.value) {
+            const parsed = typeof existingRow.value === "string" ? JSON.parse(existingRow.value) : existingRow.value;
+            if (parsed && typeof parsed === "object") cloudArchive = parsed;
+          }
+          const mergedExams = /* @__PURE__ */ new Map();
+          for (const ex of Array.isArray(cloudArchive.exams) ? cloudArchive.exams : []) {
+            if (ex?.id && !this.pendingDeletedExamIds.has(ex.id) && !this.pendingDeletedInstituteIds.has(ex.instituteId)) {
+              mergedExams.set(ex.id, ex);
+            }
+          }
+          for (const ex of allExams) {
+            if (!this.pendingDeletedExamIds.has(ex.id) && !this.pendingDeletedInstituteIds.has(ex.instituteId)) {
+              mergedExams.set(ex.id, ex);
+            }
+          }
+          const mergedAttempts = /* @__PURE__ */ new Map();
+          for (const att of Array.isArray(cloudArchive.attempts) ? cloudArchive.attempts : []) {
+            if (att?.id && !this.pendingDeletedAttemptIds.has(att.id) && !this.pendingDeletedExamIds.has(att.examId) && !this.pendingDeletedInstituteIds.has(att.instituteId)) {
+              mergedAttempts.set(att.id, att);
+            }
+          }
+          for (const att of allAttempts) {
+            if (!this.pendingDeletedAttemptIds.has(att.id) && !this.pendingDeletedExamIds.has(att.examId) && !this.pendingDeletedInstituteIds.has(att.instituteId)) {
+              mergedAttempts.set(att.id, this.pickRicherAttempt(mergedAttempts.get(att.id), att));
+            }
+          }
+          const payload = sanitizeForPostgres2({
+            exams: Array.from(mergedExams.values()),
+            attempts: Array.from(mergedAttempts.values()),
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          });
+          const { error: upsertErr } = await client.from("system_configs").upsert(
+            [
+              {
+                key: "institute_exam_reports_archive",
+                value: JSON.stringify(payload),
+                updated_at: (/* @__PURE__ */ new Date()).toISOString()
+              }
+            ],
+            { onConflict: "key" }
+          );
+          if (upsertErr) throw upsertErr;
+          this.pendingDeletedExamIds.clear();
+          this.pendingDeletedAttemptIds.clear();
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err) {
+          if (attemptIdx >= maxRetries) {
+            console.warn("[InstituteStore Sync] Exam reports archive flush failed:", err?.message || err);
+            return false;
+          }
+          await new Promise((r) => setTimeout(r, 120 * Math.pow(2, attemptIdx)));
+        }
+      }
+      return false;
+    };
+    this.examReportsFlushPromise = executeFlush();
+    try {
+      return await this.examReportsFlushPromise;
+    } finally {
+      this.examReportsFlushPromise = null;
+      if (this.pendingExamReportsFlushAfterActive) {
+        this.pendingExamReportsFlushAfterActive = false;
+        await this.flushExamReportsToSupabase(targetAttemptIds, maxRetries).catch(() => false);
       }
     }
   }
@@ -10495,14 +10851,19 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       "institute_student"
     ]);
     if (!ctx) return;
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    await instituteStore.refreshExamReportsFromSupabase();
+    const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
+    if (autoCount > 0) {
+      await instituteStore.flushExamReportsToSupabase();
+    }
     const targetStudentUserId = ctx.effectiveRole === "institute_student" ? ctx.userId : String(req.query.studentUserId || ctx.userId);
     const member = (ctx.effectiveRole === "institute_student" && ctx.member ? ctx.member : null) || instituteStore.getMembers().find(
       (m) => m.instituteId === ctx.institute.id && m.userId === targetStudentUserId && m.status !== "deleted"
     );
-    const candidateStudentIds = /* @__PURE__ */ new Set([
-      targetStudentUserId,
-      ...member?.userId ? [member.userId] : []
-    ]);
+    const candidateStudentIds = new Set(
+      [targetStudentUserId, member?.id, member?.userId, member?.loginId].filter(Boolean)
+    );
     const studentBatchIds = new Set(member?.batchIds || []);
     const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === ctx.institute.id && studentBatchIds.has(b.id));
     const assignments = instituteStore.getAssignments().filter(
@@ -10607,16 +10968,16 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       const entryDeadlineMs = startMs + entryWindowMinutes * 60 * 1e3;
       const commonDeadlineMs = startMs + durationMins * 60 * 1e3;
       const existingAttempt = instituteStore.getExamAttempts().find(
-        (att) => att.instituteId === ctx.institute.id && att.examId === e.id && att.studentUserId === targetStudentUserId
+        (att) => att.instituteId === ctx.institute.id && att.examId === e.id && (candidateStudentIds.has(att.studentUserId) || att.studentLoginId && member?.loginId && att.studentLoginId.toLowerCase() === member.loginId.toLowerCase())
       );
       const isUpcoming = e.roomType === "scheduled" && nowMs < startMs;
       const isLobbyOpen = isUpcoming;
       const withinEntryWindow = nowMs >= startMs && nowMs <= entryDeadlineMs;
-      const hasTeacherException = e.allowLateEntryPolicy || e.lateEntryExceptionStudentIds.includes(targetStudentUserId);
+      const hasTeacherException = e.allowLateEntryPolicy || Array.isArray(e.lateEntryExceptionStudentIds) && e.lateEntryExceptionStudentIds.includes(targetStudentUserId);
       const isLive = (e.roomType === "instant" || nowMs >= startMs) && nowMs <= commonDeadlineMs;
       const canEnterNow = existingAttempt?.status === "in_progress" || isLive && (withinEntryWindow || hasTeacherException);
       const entryWindowClosed = e.roomType === "scheduled" && nowMs > entryDeadlineMs && !hasTeacherException && existingAttempt?.status !== "in_progress" && existingAttempt?.status !== "submitted" && existingAttempt?.status !== "auto_submitted";
-      const canSeeResults = e.resultsReleased || e.resultReleaseMode === "immediate";
+      const canSeeResults = e.resultReleaseMode === "manual" ? Boolean(e.resultsReleased) : e.resultsReleased !== false;
       return {
         id: e.id,
         title: e.title,
@@ -10668,6 +11029,9 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       isRead: Array.isArray(n.readByUserIds) && n.readByUserIds.includes(targetStudentUserId)
     }));
     const timetable = instituteStore.getTimetable().filter((t) => t.instituteId === ctx.institute.id && studentBatchIds.has(t.batchId));
+    const myReportsCount = instituteStore.getExamAttempts().filter(
+      (att) => att.instituteId === ctx.institute.id && (att.status === "submitted" || att.status === "auto_submitted") && (candidateStudentIds.has(att.studentUserId) || att.studentLoginId && member?.loginId && att.studentLoginId.toLowerCase() === member.loginId.toLowerCase())
+    ).length;
     return res.json({
       success: true,
       institute: ctx.institute,
@@ -10676,6 +11040,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       assignedMaterials,
       folders: Array.from(foldersMap.values()),
       exams,
+      myReportsCount,
       notices,
       timetable
     });
@@ -11212,6 +11577,7 @@ ${combinedContent}
       };
       exams.unshift(newExam);
       instituteStore.setExams(exams);
+      await instituteStore.flushExamReportsToSupabase();
       if (newExam.batchIds.length > 0) {
         const notices = instituteStore.getNotices();
         notices.unshift({
@@ -11375,7 +11741,17 @@ ${combinedContent}
         );
         inProgressAttempt.status = "auto_submitted";
         inProgressAttempt.submittedAt = new Date(commonDeadlineMs).toISOString();
+        inProgressAttempt.examTitle = inProgressAttempt.examTitle || exam.title;
+        inProgressAttempt.examSubject = inProgressAttempt.examSubject || exam.subject;
+        inProgressAttempt.examTopic = inProgressAttempt.examTopic || exam.topic;
+        inProgressAttempt.roomCode = inProgressAttempt.roomCode || exam.roomCode;
+        inProgressAttempt.marksPerQuestion = inProgressAttempt.marksPerQuestion ?? exam.marksPerQuestion ?? 1;
+        inProgressAttempt.negativeMarksPerQuestion = inProgressAttempt.negativeMarksPerQuestion ?? exam.negativeMarksPerQuestion ?? 0;
+        inProgressAttempt.examScheduledStartAt = inProgressAttempt.examScheduledStartAt || exam.scheduledStartAt;
+        inProgressAttempt.resultsReleased = exam.resultsReleased ?? true;
+        inProgressAttempt.resultReleaseMode = exam.resultReleaseMode || "immediate";
         instituteStore.setExamAttempts(attempts);
+        await instituteStore.flushExamReportsToSupabase([inProgressAttempt.id]);
         return res.status(403).json({
           success: false,
           code: "EXAM_DURATION_EXPIRED",
@@ -11444,6 +11820,7 @@ ${combinedContent}
       examVersion: exam.version,
       studentUserId: ctx.userId,
       studentName: ctx.member?.name || ctx.userObj?.name || "Student",
+      studentLoginId: ctx.member?.loginId || "",
       batchId: ctx.member?.batchIds?.[0] || exam.batchIds?.[0] || null,
       roomCode: exam.roomCode,
       admittedAt: admittedIso,
@@ -11455,6 +11832,8 @@ ${combinedContent}
       selectedOptionKeyByQuestion: {},
       timeSpentByQuestionSeconds: {},
       score: 0,
+      totalMarks: exam.totalMarks || exam.questions.length * (exam.marksPerQuestion || 1),
+      totalMarksPossible: exam.totalMarks || exam.questions.length * (exam.marksPerQuestion || 1),
       totalQuestions: exam.questions.length,
       percentage: 0,
       correctCount: 0,
@@ -11463,7 +11842,15 @@ ${combinedContent}
       totalTimeSeconds: 0,
       questionResults: [],
       topicPerformance: {},
-      xpAwarded: 0
+      xpAwarded: 0,
+      examTitle: exam.title,
+      examSubject: exam.subject,
+      examTopic: exam.topic,
+      marksPerQuestion: exam.marksPerQuestion || 1,
+      negativeMarksPerQuestion: exam.negativeMarksPerQuestion || 0,
+      examScheduledStartAt: exam.scheduledStartAt,
+      resultsReleased: exam.resultsReleased ?? true,
+      resultReleaseMode: exam.resultReleaseMode || "immediate"
     };
     attempts.push(newAttempt);
     instituteStore.setExamAttempts(attempts);
@@ -11472,6 +11859,7 @@ ${combinedContent}
       if (!exam.startedAt) exam.startedAt = new Date(startMs).toISOString();
       instituteStore.setExams(instituteStore.getExams());
     }
+    await instituteStore.flushExamReportsToSupabase([newAttempt.id]);
     const shuffledQuestions = buildStudentExamQuestionsView(exam, newAttempt);
     return res.json({
       success: true,
@@ -11534,7 +11922,18 @@ ${combinedContent}
       scoreExamAttemptOnServer(exam, attempt, attempt.selectedOptionKeyByQuestion, timeSpentByQuestionSeconds);
       attempt.status = "auto_submitted";
       attempt.submittedAt = new Date(commonDeadlineMs).toISOString();
+      attempt.studentLoginId = attempt.studentLoginId || ctx.member?.loginId || "";
+      attempt.examTitle = attempt.examTitle || exam.title;
+      attempt.examSubject = attempt.examSubject || exam.subject;
+      attempt.examTopic = attempt.examTopic || exam.topic;
+      attempt.roomCode = attempt.roomCode || exam.roomCode;
+      attempt.marksPerQuestion = attempt.marksPerQuestion ?? exam.marksPerQuestion ?? 1;
+      attempt.negativeMarksPerQuestion = attempt.negativeMarksPerQuestion ?? exam.negativeMarksPerQuestion ?? 0;
+      attempt.examScheduledStartAt = attempt.examScheduledStartAt || exam.scheduledStartAt;
+      attempt.resultsReleased = exam.resultsReleased ?? true;
+      attempt.resultReleaseMode = exam.resultReleaseMode || "immediate";
       instituteStore.setExamAttempts(attempts);
+      await instituteStore.flushExamReportsToSupabase([attempt.id]);
       return res.status(403).json({
         success: false,
         code: "EXAM_DURATION_EXPIRED",
@@ -11550,6 +11949,7 @@ ${combinedContent}
       ...timeSpentByQuestionSeconds
     };
     instituteStore.setExamAttempts(attempts);
+    await instituteStore.flushExamReportsToSupabase([attempt.id]);
     return res.json({ success: true, savedAt: (/* @__PURE__ */ new Date()).toISOString() });
   });
   app2.post("/api/institute/:instituteId/exams/:examId/submit", async (req, res) => {
@@ -11594,9 +11994,20 @@ ${combinedContent}
     }
     scoreExamAttemptOnServer(exam, attempt, selectedAnswers, timeSpentByQuestionSeconds);
     attempt.submissionIdempotencyKey = idempotencyKey ? String(idempotencyKey) : attempt.id;
+    attempt.studentLoginId = attempt.studentLoginId || ctx.member?.loginId || "";
+    attempt.examTitle = attempt.examTitle || exam.title;
+    attempt.examSubject = attempt.examSubject || exam.subject;
+    attempt.examTopic = attempt.examTopic || exam.topic;
+    attempt.roomCode = attempt.roomCode || exam.roomCode;
+    attempt.marksPerQuestion = attempt.marksPerQuestion ?? exam.marksPerQuestion ?? 1;
+    attempt.negativeMarksPerQuestion = attempt.negativeMarksPerQuestion ?? exam.negativeMarksPerQuestion ?? 0;
+    attempt.examScheduledStartAt = attempt.examScheduledStartAt || exam.scheduledStartAt;
+    attempt.resultsReleased = exam.resultsReleased ?? true;
+    attempt.resultReleaseMode = exam.resultReleaseMode || "immediate";
     const xpToAward = attempt.percentage >= 80 ? 60 : attempt.percentage >= 50 ? 40 : 25;
     attempt.xpAwarded = xpToAward;
     instituteStore.setExamAttempts(attempts);
+    await instituteStore.flushExamReportsToSupabase([attempt.id]);
     try {
       await awardUserXpAndStreak2(ctx.userId, xpToAward, "quiz_completed", req, {
         examId: exam.id,
@@ -11698,10 +12109,10 @@ ${combinedContent}
     }
     exam.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     instituteStore.setExams(exams);
+    await instituteStore.flushExamReportsToSupabase();
     return res.json({ success: true, exam });
   });
   app2.get("/api/institute/:instituteId/reports/exam/:examId", async (req, res) => {
-    instituteStore.autoSubmitExpiredExamAttempts();
     const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
       "platform_admin",
       "institute_admin",
@@ -11709,15 +12120,59 @@ ${combinedContent}
       "institute_student"
     ]);
     if (!ctx) return;
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    await instituteStore.refreshExamReportsFromSupabase();
+    const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
+    if (autoCount > 0) {
+      await instituteStore.flushExamReportsToSupabase();
+    }
     const { examId } = req.params;
-    const exam = instituteStore.getExams().find((e) => e.id === examId && e.instituteId === ctx.institute.id);
+    let exam = instituteStore.getExams().find((e) => e.id === examId && e.instituteId === ctx.institute.id);
+    const attempts = instituteStore.getExamAttempts().filter((a) => a.instituteId === ctx.institute.id && a.examId === examId);
+    if (!exam && attempts.length > 0) {
+      const snap = attempts[0];
+      exam = {
+        id: examId,
+        instituteId: ctx.institute.id,
+        title: snap.examTitle || "Institute Test",
+        instructions: "",
+        subject: snap.examSubject || "General",
+        topic: snap.examTopic || "",
+        roomType: "scheduled",
+        roomCode: snap.roomCode || "",
+        requestedQuestionCount: snap.totalQuestions || 25,
+        actualQuestionCount: snap.totalQuestions || (snap.questionResults?.length || 0),
+        questions: [],
+        version: snap.examVersion || 1,
+        batchIds: snap.batchId ? [snap.batchId] : [],
+        studentUserIds: attempts.map((a) => a.studentUserId),
+        scheduledStartAt: snap.examScheduledStartAt || snap.admittedAt || snap.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+        entryWindowMinutes: 10,
+        durationMinutes: 60,
+        marksPerQuestion: snap.marksPerQuestion || 1,
+        negativeMarksPerQuestion: snap.negativeMarksPerQuestion || 0,
+        totalMarks: snap.totalMarksPossible || snap.totalMarks || snap.totalQuestions || 100,
+        allowLateEntryPolicy: false,
+        lateEntryExceptionStudentIds: [],
+        resultReleaseMode: snap.resultReleaseMode || "immediate",
+        resultsReleased: snap.resultsReleased ?? true,
+        allowRetake: false,
+        createdByUserId: "",
+        createdByName: "Faculty",
+        status: "completed",
+        createdAt: snap.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: snap.submittedAt || snap.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+      };
+    }
     if (!exam) {
       return res.status(404).json({ success: false, error: "Exam not found." });
     }
-    const attempts = instituteStore.getExamAttempts().filter((a) => a.instituteId === ctx.institute.id && a.examId === exam.id);
     if (ctx.effectiveRole === "institute_student") {
       const studentBatches = new Set(ctx.member?.batchIds || []);
-      const isEligible = exam.studentUserIds.includes(ctx.userId) || exam.batchIds.some((bId) => studentBatches.has(bId)) || attempts.some((a) => a.studentUserId === ctx.userId);
+      const candidateIds = new Set([ctx.userId, ctx.member?.id, ctx.member?.loginId].filter(Boolean));
+      const isEligible = Array.isArray(exam.studentUserIds) && exam.studentUserIds.some((id) => candidateIds.has(id)) || Array.isArray(exam.batchIds) && exam.batchIds.some((bId) => studentBatches.has(bId)) || attempts.some(
+        (a) => candidateIds.has(a.studentUserId) || a.studentLoginId && ctx.member?.loginId && a.studentLoginId.toLowerCase() === ctx.member.loginId.toLowerCase()
+      );
       if (!isEligible) {
         return res.status(403).json({
           success: false,
@@ -11774,13 +12229,13 @@ ${combinedContent}
         avgMarks: avgBatchMarks
       };
     });
-    const questionAnalytics = exam.questions.map((q, idx) => {
+    const questionAnalytics = (Array.isArray(exam.questions) ? exam.questions : []).map((q, idx) => {
       let correct = 0;
       let incorrect = 0;
       let unanswered = 0;
       let totalTimeSec = 0;
       for (const att of submitted) {
-        const qr = att.questionResults.find((r) => r.questionId === q.id);
+        const qr = Array.isArray(att.questionResults) ? att.questionResults.find((r) => r.questionId === q.id) : void 0;
         if (!qr || qr.status === "unanswered") {
           unanswered += 1;
         } else if (qr.status === "correct") {
@@ -11827,13 +12282,19 @@ ${combinedContent}
       batchIds: s.batchIds
     }));
     const targetUserId = (ctx.effectiveRole === "platform_admin" || ctx.effectiveRole === "institute_admin" || ctx.effectiveRole === "teacher") && req.query.studentUserId ? String(req.query.studentUserId) : ctx.userId;
+    const targetMember = instituteStore.getMembers().find(
+      (m) => m.instituteId === ctx.institute.id && m.status !== "deleted" && (m.userId === targetUserId || m.id === targetUserId)
+    );
+    const candidateTargetIds = new Set(
+      [targetUserId, targetMember?.id, targetMember?.userId, targetMember?.loginId].filter(Boolean)
+    );
     const myAttempt = attempts.find(
-      (a) => a.studentUserId === targetUserId && (a.status === "submitted" || a.status === "auto_submitted")
+      (a) => (a.status === "submitted" || a.status === "auto_submitted") && (candidateTargetIds.has(a.studentUserId) || a.studentLoginId && targetMember?.loginId && a.studentLoginId.toLowerCase() === targetMember.loginId.toLowerCase())
     );
     let studentDetailedQuestions = [];
     if (myAttempt && Array.isArray(myAttempt.questionResults)) {
       const qMap = /* @__PURE__ */ new Map();
-      for (const q of exam.questions) qMap.set(q.id, q);
+      for (const q of Array.isArray(exam.questions) ? exam.questions : []) qMap.set(q.id, q);
       studentDetailedQuestions = myAttempt.questionResults.map((qr, idx) => {
         const origQ = qMap.get(qr.questionId);
         return {
@@ -11924,6 +12385,137 @@ ${combinedContent}
       studentDetailedQuestions
     });
   });
+  app2.get("/api/institute/:instituteId/student/my-reports", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      await instituteStore.refreshExamReportsFromSupabase();
+      const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
+      if (autoCount > 0) {
+        await instituteStore.flushExamReportsToSupabase();
+      }
+      const targetUserId = ctx.effectiveRole === "institute_student" ? ctx.userId : String(req.query.studentUserId || ctx.userId);
+      const member = (ctx.effectiveRole === "institute_student" && ctx.member ? ctx.member : null) || instituteStore.getMembers().find(
+        (m) => m.instituteId === ctx.institute.id && m.status !== "deleted" && (m.userId === targetUserId || m.id === targetUserId)
+      );
+      const candidateStudentIds = new Set(
+        [targetUserId, member?.id, member?.userId, member?.loginId].filter(Boolean)
+      );
+      const allExams = instituteStore.getExams().filter((e) => e.instituteId === ctx.institute.id);
+      const examMap = new Map(allExams.map((e) => [e.id, e]));
+      const allInstAttempts = instituteStore.getExamAttempts().filter(
+        (a) => a.instituteId === ctx.institute.id && (a.status === "submitted" || a.status === "auto_submitted")
+      );
+      const attemptsByExam = /* @__PURE__ */ new Map();
+      for (const att of allInstAttempts) {
+        if (!attemptsByExam.has(att.examId)) attemptsByExam.set(att.examId, []);
+        attemptsByExam.get(att.examId).push(att);
+      }
+      const myAttempts = allInstAttempts.filter((att) => {
+        const attLogin = (att.studentLoginId || att.loginId || "").toLowerCase();
+        return candidateStudentIds.has(att.studentUserId) || Boolean(member?.loginId && attLogin && attLogin === member.loginId.toLowerCase());
+      });
+      const reports = myAttempts.map((att) => {
+        const exam = examMap.get(att.examId);
+        const canSeeResults = exam !== void 0 ? exam.resultReleaseMode === "manual" ? Boolean(exam.resultsReleased) : exam.resultsReleased !== false : att.resultReleaseMode === "manual" ? Boolean(att.resultsReleased) : att.resultsReleased !== false;
+        const examPeers = [...attemptsByExam.get(att.examId) || []].sort(
+          (a, b) => Number(b.marksObtained ?? b.score ?? 0) - Number(a.marksObtained ?? a.score ?? 0) || Number(a.totalTimeSeconds || 0) - Number(b.totalTimeSeconds || 0)
+        );
+        const rankIdx = examPeers.findIndex((p) => p.id === att.id);
+        const totalMarksPossible = Number(
+          att.totalMarksPossible || att.totalMarks || exam?.totalMarks || att.totalQuestions || 0
+        );
+        const incorrectCount = Number(att.incorrectCount ?? att.wrongCount ?? 0);
+        return {
+          attemptId: att.id,
+          examId: att.examId,
+          examTitle: exam?.title || att.examTitle || "Institute Test",
+          subject: exam?.subject || att.examSubject || "General",
+          topic: exam?.topic || att.examTopic || "",
+          roomCode: exam?.roomCode || att.roomCode || "",
+          status: att.status,
+          resultsReleased: canSeeResults,
+          admittedAt: att.admittedAt,
+          submittedAt: att.submittedAt || att.admittedAt || att.createdAt,
+          score: canSeeResults ? Number(att.score ?? 0) : null,
+          marksObtained: canSeeResults ? Number(att.marksObtained ?? att.score ?? 0) : null,
+          totalMarks: totalMarksPossible,
+          totalQuestions: Number(att.totalQuestions || exam?.actualQuestionCount || 0),
+          percentage: canSeeResults ? Number(att.percentage ?? 0) : null,
+          correctCount: canSeeResults ? Number(att.correctCount || 0) : null,
+          incorrectCount: canSeeResults ? incorrectCount : null,
+          unansweredCount: canSeeResults ? Number(att.unansweredCount || 0) : null,
+          totalTimeSeconds: Number(att.totalTimeSeconds || 0),
+          xpAwarded: Number(att.xpAwarded || 0),
+          rank: canSeeResults && rankIdx >= 0 ? rankIdx + 1 : null,
+          totalParticipants: examPeers.length,
+          weakTopics: canSeeResults && Array.isArray(att.weakTopics) ? att.weakTopics : [],
+          topicPerformance: canSeeResults ? att.topicPerformance || {} : {}
+        };
+      }).sort(
+        (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+      );
+      const releasedReports = reports.filter((r) => r.resultsReleased && r.percentage !== null);
+      const totalTests = reports.length;
+      const avgPercentage = releasedReports.length > 0 ? Math.round(
+        releasedReports.reduce((sum, r) => sum + Number(r.percentage || 0), 0) / releasedReports.length
+      ) : 0;
+      const bestPercentage = releasedReports.length > 0 ? Math.max(...releasedReports.map((r) => Number(r.percentage || 0))) : 0;
+      const totalCorrect = releasedReports.reduce((sum, r) => sum + Number(r.correctCount || 0), 0);
+      const totalQuestionsAttempted = releasedReports.reduce(
+        (sum, r) => sum + Number(r.totalQuestions || 0),
+        0
+      );
+      const totalXpFromTests = reports.reduce((sum, r) => sum + Number(r.xpAwarded || 0), 0);
+      const subjectBuckets = /* @__PURE__ */ new Map();
+      for (const r of releasedReports) {
+        const subj = (r.subject || "General").trim() || "General";
+        const key = subj.toLowerCase();
+        if (!subjectBuckets.has(key)) {
+          subjectBuckets.set(key, { subject: subj, testCount: 0, pctSum: 0, bestPct: 0 });
+        }
+        const b = subjectBuckets.get(key);
+        b.testCount += 1;
+        b.pctSum += Number(r.percentage || 0);
+        b.bestPct = Math.max(b.bestPct, Number(r.percentage || 0));
+      }
+      const subjectStats = Array.from(subjectBuckets.values()).map((b) => ({
+        subject: b.subject,
+        testCount: b.testCount,
+        avgPercentage: Math.round(b.pctSum / b.testCount),
+        bestPercentage: b.bestPct
+      })).sort((a, b) => a.subject.localeCompare(b.subject));
+      return res.json({
+        success: true,
+        summary: {
+          totalTests,
+          releasedCount: releasedReports.length,
+          avgPercentage,
+          bestPercentage,
+          totalCorrect,
+          totalQuestionsAttempted,
+          overallAccuracy: totalQuestionsAttempted > 0 ? Math.round(totalCorrect / totalQuestionsAttempted * 100) : 0,
+          totalXpFromTests,
+          subjects: Array.from(new Set(reports.map((r) => r.subject).filter(Boolean))).sort(
+            (a, b) => a.localeCompare(b)
+          ),
+          subjectStats
+        },
+        reports
+      });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: err.message || "Failed to load student test reports."
+      });
+    }
+  });
   app2.delete("/api/institute/:instituteId/exams/:examId", async (req, res) => {
     const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
       "platform_admin",
@@ -11951,6 +12543,7 @@ ${combinedContent}
     if (!deleted) {
       return res.status(404).json({ success: false, error: "Failed to delete exam." });
     }
+    await instituteStore.flushExamReportsToSupabase();
     return res.json({
       success: true,
       message: `Exam "${exam.title}" and all related attempt reports deleted successfully.`
@@ -11972,6 +12565,7 @@ ${combinedContent}
     if (!deleted) {
       return res.status(404).json({ success: false, error: "Failed to delete attempt." });
     }
+    await instituteStore.flushExamReportsToSupabase();
     return res.json({
       success: true,
       message: "Student attempt report deleted successfully."
@@ -11985,6 +12579,7 @@ ${combinedContent}
       "institute_student"
     ]);
     if (!ctx) return;
+    await instituteStore.refreshExamReportsFromSupabase();
     const period = String(req.query.period || "monthly");
     const batchId = req.query.batchId ? String(req.query.batchId) : "";
     const studentUserId = ctx.effectiveRole === "institute_student" ? ctx.userId : req.query.studentUserId ? String(req.query.studentUserId) : "";
@@ -14151,7 +14746,8 @@ ${combinedContent}
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       await Promise.all([
         instituteStore.refreshAttendanceAndFacesFromSupabase(),
-        instituteStore.refreshMemberCrmMetaFromSupabase()
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase()
       ]);
       const members = instituteStore.getMembers();
       const student = members.find(
@@ -14190,13 +14786,18 @@ ${combinedContent}
         return {
           id: att.id,
           examId: att.examId,
-          examTitle: exam?.title || "Institute Test",
-          subject: exam?.subject || "General",
-          roomCode: exam?.roomCode || "",
+          examTitle: exam?.title || att.examTitle || "Institute Test",
+          subject: exam?.subject || att.examSubject || "General",
+          roomCode: exam?.roomCode || att.roomCode || "",
           score: att.score,
-          totalMarks: exam?.totalMarks || att.totalQuestions,
+          marksObtained: att.marksObtained ?? att.score,
+          totalMarks: att.totalMarksPossible || exam?.totalMarks || att.totalQuestions,
           totalQuestions: att.totalQuestions,
           percentage: att.percentage,
+          correctCount: att.correctCount,
+          incorrectCount: att.incorrectCount ?? att.wrongCount ?? 0,
+          unansweredCount: att.unansweredCount,
+          totalTimeSeconds: att.totalTimeSeconds || 0,
           submittedAt: att.submittedAt || att.admittedAt,
           status: att.status
         };
@@ -14357,7 +14958,8 @@ ${combinedContent}
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       await Promise.all([
         instituteStore.refreshAttendanceAndFacesFromSupabase(),
-        instituteStore.refreshMemberCrmMetaFromSupabase()
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase()
       ]);
       const members = instituteStore.getMembers();
       const teacher = members.find(

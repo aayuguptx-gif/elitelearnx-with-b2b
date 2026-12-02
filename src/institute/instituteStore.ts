@@ -51,6 +51,166 @@ function sanitizeForPostgres<T>(val: T): T {
   return sanitizeDeep(val);
 }
 
+/**
+ * Serializes an InstituteExamAttempt into the Postgres `institute_exam_attempts` row shape.
+ * Rounds integer SQL columns (`score`, `accuracy_percent`) safely while storing the complete
+ * lossless test report inside the `answers` JSONB column (`_v: 2`) so decimal marks,
+ * question-by-question solutions, topic performance, and exam snapshots never get lost.
+ */
+export function serializeAttemptToSupabaseRow(
+  ea: InstituteExamAttempt,
+  exam?: InstituteScheduledExam
+): Record<string, any> {
+  const exactMarks = Number(ea.marksObtained ?? ea.score ?? 0);
+  const roundedScore = Math.round(Number.isFinite(exactMarks) ? exactMarks : 0);
+  const exactPct = Number(ea.percentage ?? ea.accuracyPercent ?? 0);
+  const roundedPct = Math.round(Number.isFinite(exactPct) ? exactPct : 0);
+  const totalMarksVal = Math.round(
+    Number(ea.totalMarksPossible ?? ea.totalMarks ?? exam?.totalMarks ?? ea.totalQuestions ?? 100)
+  );
+  const wrongVal = Number(ea.incorrectCount ?? ea.wrongCount ?? 0);
+
+  const selectedAnswers =
+    ea.selectedOptionKeyByQuestion && Object.keys(ea.selectedOptionKeyByQuestion).length > 0
+      ? ea.selectedOptionKeyByQuestion
+      : (ea.answers && typeof ea.answers === 'object' && !(ea.answers as any)._v
+          ? ea.answers
+          : (ea.selectedOptionKeyByQuestion || {}));
+
+  const packedAnswers = {
+    _v: 2,
+    selectedAnswers,
+    questionOrder: Array.isArray(ea.questionOrder) ? ea.questionOrder : [],
+    optionPermutationByQuestion: ea.optionPermutationByQuestion || {},
+    timeSpentByQuestionSeconds: ea.timeSpentByQuestionSeconds || {},
+    questionResults: Array.isArray(ea.questionResults) ? ea.questionResults : [],
+    topicPerformance: ea.topicPerformance || {},
+    markedForReview: ea.markedForReview || {},
+    totalTimeSeconds: Number(ea.totalTimeSeconds || 0),
+    incorrectCount: wrongVal,
+    marksObtained: Number.isFinite(exactMarks) ? exactMarks : 0,
+    totalMarksPossible: Number(ea.totalMarksPossible ?? ea.totalMarks ?? exam?.totalMarks ?? ea.totalQuestions ?? 0),
+    totalQuestions: Number(ea.totalQuestions || exam?.actualQuestionCount || 0),
+    batchId: ea.batchId || null,
+    roomCode: ea.roomCode || exam?.roomCode || '',
+    admittedAt: ea.admittedAt || ea.createdAt || new Date().toISOString(),
+    deadlineAt: ea.deadlineAt || '',
+    examVersion: Number(ea.examVersion || exam?.version || 1),
+    submissionIdempotencyKey: ea.submissionIdempotencyKey || '',
+    examTitle: ea.examTitle || exam?.title || '',
+    examSubject: ea.examSubject || exam?.subject || '',
+    examTopic: ea.examTopic || exam?.topic || '',
+    marksPerQuestion: ea.marksPerQuestion ?? exam?.marksPerQuestion ?? 1,
+    negativeMarksPerQuestion: ea.negativeMarksPerQuestion ?? exam?.negativeMarksPerQuestion ?? 0,
+    examScheduledStartAt: ea.examScheduledStartAt || exam?.scheduledStartAt || '',
+    resultsReleased: ea.resultsReleased ?? exam?.resultsReleased ?? true,
+    resultReleaseMode: ea.resultReleaseMode || exam?.resultReleaseMode || 'immediate'
+  };
+
+  return {
+    id: String(ea.id),
+    exam_id: String(ea.examId),
+    institute_id: String(ea.instituteId),
+    student_user_id: String(ea.studentUserId),
+    student_name: ea.studentName || '',
+    login_id: ea.studentLoginId || ea.loginId || '',
+    score: roundedScore,
+    total_marks: Number.isFinite(totalMarksVal) ? totalMarksVal : 100,
+    accuracy_percent: roundedPct,
+    correct_count: Number(ea.correctCount || 0),
+    wrong_count: wrongVal,
+    unanswered_count: Number(ea.unansweredCount || 0),
+    answers: packedAnswers,
+    weak_topics: Array.isArray(ea.weakTopics) ? ea.weakTopics : [],
+    xp_awarded: Number(ea.xpAwarded || 0),
+    status: ea.status || 'submitted',
+    submitted_at: ea.submittedAt || null,
+    created_at: ea.createdAt || ea.admittedAt || new Date().toISOString()
+  };
+}
+
+/**
+ * Deserializes a Postgres `institute_exam_attempts` row back into a full `InstituteExamAttempt`,
+ * transparently unpacking `_v: 2` lossless JSONB metadata while supporting legacy rows.
+ */
+export function deserializeAttemptFromSupabaseRow(att: any): InstituteExamAttempt {
+  const rawAns = att?.answers && typeof att.answers === 'object' ? att.answers : {};
+  const isV2 = rawAns._v === 2;
+  const selectedAnswers = isV2 ? (rawAns.selectedAnswers || {}) : rawAns;
+  const wrongVal = isV2 ? Number(rawAns.incorrectCount ?? att.wrong_count ?? 0) : Number(att.wrong_count || 0);
+  const marksVal = isV2
+    ? Number(rawAns.marksObtained ?? att.score ?? 0)
+    : Number(att.score || att.marks_obtained || 0);
+  const totalQ = isV2
+    ? Number(rawAns.totalQuestions ?? att.total_questions ?? 0)
+    : Number(att.total_questions || (Number(att.correct_count || 0) + wrongVal + Number(att.unanswered_count || 0)));
+  const totalMarksVal = isV2
+    ? Number(rawAns.totalMarksPossible ?? att.total_marks ?? totalQ)
+    : Number(att.total_marks || att.total_marks_possible || totalQ);
+
+  return {
+    id: String(att.id),
+    instituteId: String(att.institute_id),
+    examId: String(att.exam_id),
+    examVersion: isV2 ? Number(rawAns.examVersion || 1) : 1,
+    studentUserId: String(att.student_user_id || att.student_id || ''),
+    studentName: att.student_name || '',
+    studentLoginId: att.login_id || '',
+    loginId: att.login_id || '',
+    batchId: isV2 ? (rawAns.batchId || att.batch_id || null) : (att.batch_id || null),
+    roomCode: isV2 ? (rawAns.roomCode || '') : '',
+    admittedAt: isV2 ? (rawAns.admittedAt || att.created_at) : (att.admitted_at || att.created_at),
+    deadlineAt: isV2 ? (rawAns.deadlineAt || '') : '',
+    submittedAt: att.submitted_at || undefined,
+    status: att.status || 'submitted',
+    questionOrder: isV2 && Array.isArray(rawAns.questionOrder) ? rawAns.questionOrder : [],
+    optionPermutationByQuestion:
+      isV2 && rawAns.optionPermutationByQuestion && typeof rawAns.optionPermutationByQuestion === 'object'
+        ? rawAns.optionPermutationByQuestion
+        : {},
+    selectedOptionKeyByQuestion:
+      selectedAnswers && typeof selectedAnswers === 'object' ? selectedAnswers : {},
+    timeSpentByQuestionSeconds:
+      isV2 && rawAns.timeSpentByQuestionSeconds && typeof rawAns.timeSpentByQuestionSeconds === 'object'
+        ? rawAns.timeSpentByQuestionSeconds
+        : {},
+    score: Number.isFinite(marksVal) ? marksVal : 0,
+    marksObtained: Number.isFinite(marksVal) ? marksVal : 0,
+    totalMarks: totalMarksVal,
+    totalMarksPossible: totalMarksVal,
+    totalQuestions: totalQ,
+    percentage: Number(att.accuracy_percent ?? att.percentage ?? 0),
+    accuracyPercent: Number(att.accuracy_percent ?? att.percentage ?? 0),
+    correctCount: Number(att.correct_count || 0),
+    incorrectCount: wrongVal,
+    wrongCount: wrongVal,
+    unansweredCount: Number(att.unanswered_count || 0),
+    answers: selectedAnswers && typeof selectedAnswers === 'object' ? selectedAnswers : {},
+    weakTopics: Array.isArray(att.weak_topics) ? att.weak_topics : [],
+    markedForReview:
+      isV2 && rawAns.markedForReview && typeof rawAns.markedForReview === 'object'
+        ? rawAns.markedForReview
+        : {},
+    totalTimeSeconds: isV2 ? Number(rawAns.totalTimeSeconds || 0) : 0,
+    questionResults: isV2 && Array.isArray(rawAns.questionResults) ? rawAns.questionResults : [],
+    topicPerformance:
+      isV2 && rawAns.topicPerformance && typeof rawAns.topicPerformance === 'object'
+        ? rawAns.topicPerformance
+        : {},
+    xpAwarded: Number(att.xp_awarded || 0),
+    submissionIdempotencyKey: isV2 ? (rawAns.submissionIdempotencyKey || undefined) : undefined,
+    createdAt: att.created_at,
+    examTitle: isV2 ? (rawAns.examTitle || undefined) : undefined,
+    examSubject: isV2 ? (rawAns.examSubject || undefined) : undefined,
+    examTopic: isV2 ? (rawAns.examTopic || undefined) : undefined,
+    marksPerQuestion: isV2 ? rawAns.marksPerQuestion : undefined,
+    negativeMarksPerQuestion: isV2 ? rawAns.negativeMarksPerQuestion : undefined,
+    examScheduledStartAt: isV2 ? (rawAns.examScheduledStartAt || undefined) : undefined,
+    resultsReleased: isV2 ? rawAns.resultsReleased : undefined,
+    resultReleaseMode: isV2 ? rawAns.resultReleaseMode : undefined
+  };
+}
+
 export class InstituteDataStore {
   private data: InstituteDatabaseState = JSON.parse(JSON.stringify(defaultInstituteState));
   private lastMtime = 0;
@@ -61,8 +221,12 @@ export class InstituteDataStore {
   private pendingAttendanceFlushAfterActive = false;
   private crmMetaFlushPromise: Promise<boolean> | null = null;
   private pendingCrmMetaFlushAfterActive = false;
+  private examReportsFlushPromise: Promise<boolean> | null = null;
+  private pendingExamReportsFlushAfterActive = false;
   private pendingResetFaceMemberIds: Set<string> = new Set();
   private pendingDeletedInstituteIds: Set<string> = new Set();
+  private pendingDeletedAttemptIds: Set<string> = new Set();
+  private pendingDeletedExamIds: Set<string> = new Set();
   public hydratedFromSupabase = false;
 
   constructor() {
@@ -372,30 +536,19 @@ export class InstituteDataStore {
         }
       }
 
-      // 9. Sync Exam Attempts / Scorecards
+      // 9. Sync Exam Attempts / Scorecards (Lossless _v: 2 payload + safe integer Postgres columns)
       if (Array.isArray(this.data.examAttempts) && this.data.examAttempts.length > 0) {
         try {
-          const rows = this.data.examAttempts.map(ea => ({
-            id: String(ea.id),
-            exam_id: String(ea.examId),
-            institute_id: String(ea.instituteId),
-            student_user_id: String(ea.studentUserId),
-            student_name: ea.studentName || '',
-            login_id: ea.studentLoginId || ea.loginId || '',
-            score: Number(ea.marksObtained || ea.score || 0),
-            total_marks: Number(ea.totalMarks || 100),
-            accuracy_percent: Number(ea.percentage || ea.accuracyPercent || 0),
-            correct_count: Number(ea.correctCount || 0),
-            wrong_count: Number(ea.wrongCount || 0),
-            unanswered_count: Number(ea.unansweredCount || 0),
-            answers: ea.answers || {},
-            weak_topics: Array.isArray(ea.weakTopics) ? ea.weakTopics : [],
-            xp_awarded: Number(ea.xpAwarded || 0),
-            status: ea.status || 'submitted',
-            submitted_at: ea.submittedAt || null,
-            created_at: ea.createdAt || new Date().toISOString()
-          }));
-          await client.from('institute_exam_attempts').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+          const examLookup = new Map((this.data.exams || []).map(ex => [ex.id, ex]));
+          const rows = this.data.examAttempts.map(ea =>
+            serializeAttemptToSupabaseRow(ea, examLookup.get(ea.examId))
+          );
+          const { error } = await client
+            .from('institute_exam_attempts')
+            .upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+          if (error) {
+            console.warn('[InstituteStore Sync] Supabase upsert warning (examAttempts):', error.message);
+          }
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing exam attempts:', (e as any)?.message || e);
         }
@@ -1079,6 +1232,9 @@ export class InstituteDataStore {
   public deleteExam(instituteId: string, examId: string): boolean {
     this.reloadIfChanged();
     const initExams = (this.data.exams || []).length;
+    const removedAttemptIds = (this.data.examAttempts || [])
+      .filter(a => a.examId === examId && a.instituteId === instituteId)
+      .map(a => a.id);
     this.data.exams = (this.data.exams || []).filter(
       e => !(e.id === examId && e.instituteId === instituteId)
     );
@@ -1086,6 +1242,8 @@ export class InstituteDataStore {
       a => !(a.examId === examId && a.instituteId === instituteId)
     );
     if (this.data.exams.length !== initExams) {
+      this.pendingDeletedExamIds.add(examId);
+      for (const id of removedAttemptIds) this.pendingDeletedAttemptIds.add(id);
       this.save();
       const client = this.getSupabaseClient();
       if (client) {
@@ -1122,6 +1280,7 @@ export class InstituteDataStore {
       a => !(a.id === attemptId && a.instituteId === instituteId)
     );
     if (this.data.examAttempts.length !== initAttempts) {
+      this.pendingDeletedAttemptIds.add(attemptId);
       this.save();
       const client = this.getSupabaseClient();
       if (client) {
@@ -1581,6 +1740,8 @@ export class InstituteDataStore {
           }
         } else if (row.key === 'institute_member_crm_meta') {
           this.mergeCrmMetaMapIntoMembers(parsed as Record<string, any>);
+        } else if (row.key === 'institute_exam_reports_archive') {
+          this.mergeExamReportsArchive(parsed, validInstituteIds);
         } else if (row.key === 'institute_attendance_state') {
           const sessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
           const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
@@ -1658,7 +1819,8 @@ export class InstituteDataStore {
           'institute_system_settings',
           'institute_face_profiles',
           'institute_attendance_state',
-          'institute_member_crm_meta'
+          'institute_member_crm_meta',
+          'institute_exam_reports_archive'
         ])
       ]);
 
@@ -1804,49 +1966,54 @@ export class InstituteDataStore {
           id: e.id,
           instituteId: e.institute_id,
           title: e.title,
+          instructions: e.instructions || '',
           subject: e.subject || '',
+          topic: e.topic || '',
           roomType: e.room_type || 'scheduled',
+          roomCode: e.room_code || '',
           batchIds: Array.isArray(e.batch_ids) ? e.batch_ids : [],
           studentUserIds: Array.isArray(e.student_user_ids) ? e.student_user_ids : (Array.isArray(e.student_ids) ? e.student_ids : []),
           questions: Array.isArray(e.questions) ? e.questions : [],
+          requestedQuestionCount: Array.isArray(e.questions) ? e.questions.length : Number(e.total_marks || 25),
+          actualQuestionCount: Array.isArray(e.questions) ? e.questions.length : 0,
+          version: Number(e.version || 1),
           totalMarks: Number(e.total_marks || 100),
           durationMinutes: Number(e.duration_minutes || 60),
+          entryWindowMinutes: Number(e.entry_window_minutes || 10),
+          marksPerQuestion: Number(e.marks_per_question || 1),
+          negativeMarksPerQuestion: Number(e.negative_marks_per_question || 0),
+          allowLateEntryPolicy: Boolean(e.allow_late_entry_policy),
+          lateEntryExceptionStudentIds: Array.isArray(e.late_entry_exception_student_ids) ? e.late_entry_exception_student_ids : [],
+          resultReleaseMode: e.result_release_mode || 'immediate',
+          resultsReleased: e.results_released !== undefined ? Boolean(e.results_released) : true,
+          allowRetake: Boolean(e.allow_retake),
           deadlineAt: e.deadline_at || undefined,
-          scheduledStartAt: e.scheduled_start_at || undefined,
+          scheduledStartAt: e.scheduled_start_at || e.deadline_at || e.created_at || new Date().toISOString(),
           startedAt: e.started_at || undefined,
           completedAt: e.completed_at || undefined,
           status: e.status || 'scheduled',
           createdByUserId: e.created_by || e.created_by_user_id || '',
           createdByName: e.created_by_name || '',
-          createdAt: e.created_at
+          createdAt: e.created_at,
+          updatedAt: e.updated_at || e.created_at
         } as any));
       }
 
       if (Array.isArray(attemptsRes.data)) {
-        this.data.examAttempts = attemptsRes.data.map((att: any) => ({
-          id: att.id,
-          instituteId: att.institute_id,
-          examId: att.exam_id,
-          studentUserId: att.student_user_id || att.student_id,
-          studentName: att.student_name || '',
-          studentLoginId: att.login_id || '',
-          batchId: att.batch_id || '',
-          status: att.status || 'submitted',
-          admittedAt: att.admitted_at || att.created_at,
-          submittedAt: att.submitted_at || undefined,
-          score: Number(att.score || 0),
-          marksObtained: Number(att.score || att.marks_obtained || 0),
-          totalMarks: Number(att.total_marks || att.total_marks_possible || 0),
-          totalQuestions: Number(att.total_questions || 0),
-          percentage: Number(att.accuracy_percent || att.percentage || 0),
-          correctCount: Number(att.correct_count || 0),
-          wrongCount: Number(att.wrong_count || 0),
-          unansweredCount: Number(att.unanswered_count || 0),
-          answers: att.answers || {},
-          weakTopics: Array.isArray(att.weak_topics) ? att.weak_topics : [],
-          xpAwarded: Number(att.xp_awarded || 0),
-          createdAt: att.created_at
-        } as any));
+        this.data.examAttempts = attemptsRes.data.map((att: any) =>
+          deserializeAttemptFromSupabaseRow(att)
+        );
+      }
+
+      // Re-apply exam reports archive after hydrating relational exams/attempts so rich JSONB snapshots always win
+      if (Array.isArray(sysConfigRes?.data)) {
+        const archiveRow = sysConfigRes.data.find((r: any) => r.key === 'institute_exam_reports_archive');
+        if (archiveRow?.value) {
+          const parsedArchive = typeof archiveRow.value === 'string' ? JSON.parse(archiveRow.value) : archiveRow.value;
+          if (parsedArchive && typeof parsedArchive === 'object') {
+            this.mergeExamReportsArchive(parsedArchive);
+          }
+        }
       }
 
       if (Array.isArray(noticesRes.data)) {
@@ -1948,7 +2115,8 @@ export class InstituteDataStore {
           'institute_system_settings',
           'institute_face_profiles',
           'institute_attendance_state',
-          'institute_member_crm_meta'
+          'institute_member_crm_meta',
+          'institute_exam_reports_archive'
         ])
       ]);
 
@@ -2546,6 +2714,322 @@ export class InstituteDataStore {
       if (this.pendingCrmMetaFlushAfterActive) {
         this.pendingCrmMetaFlushAfterActive = false;
         await this.flushMemberCrmMetaOnly(maxRetries).catch(() => false);
+      }
+    }
+  }
+
+  private pickRicherAttempt(
+    existing: InstituteExamAttempt | undefined,
+    incoming: InstituteExamAttempt
+  ): InstituteExamAttempt {
+    if (!existing) return incoming;
+    const rankStatus = (s?: string) => (s === 'submitted' ? 3 : s === 'auto_submitted' ? 2 : 1);
+    const eRank = rankStatus(existing.status);
+    const iRank = rankStatus(incoming.status);
+    const base =
+      iRank > eRank
+        ? incoming
+        : eRank > iRank
+        ? existing
+        : (incoming.questionResults?.length || 0) >= (existing.questionResults?.length || 0)
+        ? incoming
+        : existing;
+    const alt = base === incoming ? existing : incoming;
+
+    return {
+      ...alt,
+      ...base,
+      questionResults:
+        Array.isArray(base.questionResults) && base.questionResults.length > 0
+          ? base.questionResults
+          : (Array.isArray(alt.questionResults) ? alt.questionResults : []),
+      topicPerformance:
+        base.topicPerformance && Object.keys(base.topicPerformance).length > 0
+          ? base.topicPerformance
+          : (alt.topicPerformance || {}),
+      questionOrder:
+        Array.isArray(base.questionOrder) && base.questionOrder.length > 0
+          ? base.questionOrder
+          : (Array.isArray(alt.questionOrder) ? alt.questionOrder : []),
+      optionPermutationByQuestion:
+        base.optionPermutationByQuestion && Object.keys(base.optionPermutationByQuestion).length > 0
+          ? base.optionPermutationByQuestion
+          : (alt.optionPermutationByQuestion || {}),
+      selectedOptionKeyByQuestion:
+        base.selectedOptionKeyByQuestion && Object.keys(base.selectedOptionKeyByQuestion).length > 0
+          ? base.selectedOptionKeyByQuestion
+          : (alt.selectedOptionKeyByQuestion || {}),
+      examTitle: base.examTitle || alt.examTitle,
+      examSubject: base.examSubject || alt.examSubject,
+      examTopic: base.examTopic || alt.examTopic,
+      roomCode: base.roomCode || alt.roomCode,
+      studentLoginId: base.studentLoginId || alt.studentLoginId || base.loginId || alt.loginId
+    };
+  }
+
+  private mergeExamReportsArchive(archive: any, validInstituteIds?: Set<string>): void {
+    if (!archive || typeof archive !== 'object') return;
+    const cloudExams = Array.isArray(archive.exams) ? archive.exams : [];
+    const cloudAttempts = Array.isArray(archive.attempts) ? archive.attempts : [];
+
+    // 1. Merge exam metadata snapshots cleanly without overwriting fresher fields
+    const examMap = new Map<string, InstituteScheduledExam>();
+    for (const ex of (this.data.exams || [])) {
+      if (this.pendingDeletedExamIds.has(ex.id) || this.pendingDeletedInstituteIds.has(ex.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(ex.instituteId)) continue;
+      examMap.set(ex.id, ex);
+    }
+    for (const cx of cloudExams) {
+      if (!cx?.id || !cx?.instituteId) continue;
+      if (this.pendingDeletedExamIds.has(cx.id) || this.pendingDeletedInstituteIds.has(cx.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(cx.instituteId)) continue;
+      const existing = examMap.get(cx.id);
+      if (!existing) {
+        examMap.set(cx.id, cx);
+      } else {
+        examMap.set(cx.id, {
+          ...cx,
+          ...existing,
+          roomCode: existing.roomCode || cx.roomCode || '',
+          topic: existing.topic || cx.topic || '',
+          roomType: existing.roomType || cx.roomType || 'scheduled',
+          actualQuestionCount: existing.actualQuestionCount || cx.actualQuestionCount || existing.questions?.length || 0,
+          marksPerQuestion: existing.marksPerQuestion ?? cx.marksPerQuestion ?? 1,
+          negativeMarksPerQuestion: existing.negativeMarksPerQuestion ?? cx.negativeMarksPerQuestion ?? 0,
+          totalMarks: existing.totalMarks ?? cx.totalMarks,
+          resultsReleased: existing.resultsReleased ?? cx.resultsReleased ?? true,
+          resultReleaseMode: existing.resultReleaseMode || cx.resultReleaseMode || 'immediate',
+          scheduledStartAt: existing.scheduledStartAt || cx.scheduledStartAt,
+          questions:
+            Array.isArray(existing.questions) && existing.questions.length > 0
+              ? existing.questions
+              : (Array.isArray(cx.questions) ? cx.questions : []),
+          batchIds:
+            Array.isArray(existing.batchIds) && existing.batchIds.length > 0
+              ? existing.batchIds
+              : (Array.isArray(cx.batchIds) ? cx.batchIds : [])
+        });
+      }
+    }
+    this.data.exams = Array.from(examMap.values());
+
+    // 2. Merge exam attempts cleanly keeping finalized/lossless versions
+    const attMap = new Map<string, InstituteExamAttempt>();
+    for (const att of (this.data.examAttempts || [])) {
+      if (this.pendingDeletedAttemptIds.has(att.id) || this.pendingDeletedExamIds.has(att.examId) || this.pendingDeletedInstituteIds.has(att.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(att.instituteId)) continue;
+      attMap.set(att.id, att);
+    }
+    for (const ca of cloudAttempts) {
+      if (!ca?.id || !ca?.instituteId) continue;
+      if (this.pendingDeletedAttemptIds.has(ca.id) || this.pendingDeletedExamIds.has(ca.examId) || this.pendingDeletedInstituteIds.has(ca.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(ca.instituteId)) continue;
+      attMap.set(ca.id, this.pickRicherAttempt(attMap.get(ca.id), ca));
+    }
+    this.data.examAttempts = Array.from(attMap.values());
+  }
+
+  public async refreshExamReportsFromSupabase(): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      const [examsRes, attemptsRes, cfgRes] = await Promise.all([
+        client.from('institute_scheduled_exams').select('*'),
+        client.from('institute_exam_attempts').select('*'),
+        client.from('system_configs').select('value').eq('key', 'institute_exam_reports_archive').maybeSingle()
+      ]);
+
+      if (Array.isArray(examsRes.data)) {
+        const relExams = examsRes.data.map((e: any) => ({
+          id: e.id,
+          instituteId: e.institute_id,
+          title: e.title,
+          instructions: e.instructions || '',
+          subject: e.subject || '',
+          topic: e.topic || '',
+          roomType: e.room_type || 'scheduled',
+          roomCode: e.room_code || '',
+          batchIds: Array.isArray(e.batch_ids) ? e.batch_ids : [],
+          studentUserIds: Array.isArray(e.student_user_ids) ? e.student_user_ids : (Array.isArray(e.student_ids) ? e.student_ids : []),
+          questions: Array.isArray(e.questions) ? e.questions : [],
+          actualQuestionCount: Array.isArray(e.questions) ? e.questions.length : 0,
+          totalMarks: Number(e.total_marks || 100),
+          durationMinutes: Number(e.duration_minutes || 60),
+          scheduledStartAt: e.scheduled_start_at || e.deadline_at || e.created_at || new Date().toISOString(),
+          deadlineAt: e.deadline_at || undefined,
+          status: e.status || 'scheduled',
+          createdByUserId: e.created_by || e.created_by_user_id || '',
+          createdByName: e.created_by_name || '',
+          createdAt: e.created_at
+        }));
+        this.mergeExamReportsArchive({ exams: relExams, attempts: [] });
+      }
+
+      if (Array.isArray(attemptsRes.data)) {
+        const relAttempts = attemptsRes.data.map((att: any) => deserializeAttemptFromSupabaseRow(att));
+        this.mergeExamReportsArchive({ exams: [], attempts: relAttempts });
+      }
+
+      if (cfgRes?.data?.value) {
+        const parsed = typeof cfgRes.data.value === 'string' ? JSON.parse(cfgRes.data.value) : cfgRes.data.value;
+        if (parsed && typeof parsed === 'object') {
+          this.mergeExamReportsArchive(parsed);
+        }
+      }
+    } catch (err: any) {
+      console.warn('[InstituteStore] refreshExamReportsFromSupabase warning:', err?.message || err);
+    }
+  }
+
+  public async flushExamReportsToSupabase(targetAttemptIds?: string[], maxRetries = 2): Promise<boolean> {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+
+    if (this.examReportsFlushPromise) {
+      this.pendingExamReportsFlushAfterActive = true;
+      await this.examReportsFlushPromise;
+      return this.flushExamReportsToSupabase(targetAttemptIds, maxRetries);
+    }
+
+    const executeFlush = async (): Promise<boolean> => {
+      for (let attemptIdx = 0; attemptIdx <= maxRetries; attemptIdx++) {
+        try {
+          const allExams = (this.data.exams || []).filter(e => !this.pendingDeletedInstituteIds.has(e.instituteId));
+          const allAttempts = (this.data.examAttempts || []).filter(a => !this.pendingDeletedInstituteIds.has(a.instituteId));
+
+          // 1. Best-effort relational upsert for scheduled exams & attempts
+          if (allExams.length > 0) {
+            const examRows = allExams.map(e => ({
+              id: String(e.id),
+              institute_id: String(e.instituteId),
+              title: String(e.title || ''),
+              subject: e.subject || '',
+              total_marks: Math.round(Number(e.totalMarks || 100)),
+              duration_minutes: Math.round(Number(e.durationMinutes || 60)),
+              deadline_at: e.deadlineAt || e.commonDeadlineAt || null,
+              questions: Array.isArray(e.questions) ? e.questions : [],
+              batch_ids: Array.isArray(e.batchIds) ? e.batchIds : [],
+              status: e.status || 'scheduled',
+              created_by: String(e.createdByUserId || e.createdBy || ''),
+              created_at: e.createdAt || new Date().toISOString()
+            }));
+            const { error: exErr } = await client
+              .from('institute_scheduled_exams')
+              .upsert(sanitizeForPostgres(examRows), { onConflict: 'id' });
+            if (exErr) {
+              console.warn('[InstituteStore Sync] exam relational upsert warning:', exErr.message);
+            }
+          }
+
+          const examLookup = new Map(allExams.map(ex => [ex.id, ex]));
+          const scopedAttempts =
+            Array.isArray(targetAttemptIds) && targetAttemptIds.length > 0
+              ? allAttempts.filter(a => targetAttemptIds.includes(a.id))
+              : allAttempts;
+          if (scopedAttempts.length > 0) {
+            const attRows = scopedAttempts.map(ea =>
+              serializeAttemptToSupabaseRow(ea, examLookup.get(ea.examId))
+            );
+            const { error: attErr } = await client
+              .from('institute_exam_attempts')
+              .upsert(sanitizeForPostgres(attRows), { onConflict: 'id' });
+            if (attErr) {
+              console.warn('[InstituteStore Sync] attempt relational upsert warning:', attErr.message);
+            }
+          }
+
+          // 2. Atomic read-merge-write to system_configs permanent lossless archive
+          const { data: existingRow, error: readErr } = await client
+            .from('system_configs')
+            .select('value')
+            .eq('key', 'institute_exam_reports_archive')
+            .maybeSingle();
+          if (readErr) throw readErr;
+
+          let cloudArchive: any = { exams: [], attempts: [] };
+          if (existingRow?.value) {
+            const parsed = typeof existingRow.value === 'string' ? JSON.parse(existingRow.value) : existingRow.value;
+            if (parsed && typeof parsed === 'object') cloudArchive = parsed;
+          }
+
+          const mergedExams = new Map<string, any>();
+          for (const ex of (Array.isArray(cloudArchive.exams) ? cloudArchive.exams : [])) {
+            if (ex?.id && !this.pendingDeletedExamIds.has(ex.id) && !this.pendingDeletedInstituteIds.has(ex.instituteId)) {
+              mergedExams.set(ex.id, ex);
+            }
+          }
+          for (const ex of allExams) {
+            if (!this.pendingDeletedExamIds.has(ex.id) && !this.pendingDeletedInstituteIds.has(ex.instituteId)) {
+              mergedExams.set(ex.id, ex);
+            }
+          }
+
+          const mergedAttempts = new Map<string, InstituteExamAttempt>();
+          for (const att of (Array.isArray(cloudArchive.attempts) ? cloudArchive.attempts : [])) {
+            if (
+              att?.id &&
+              !this.pendingDeletedAttemptIds.has(att.id) &&
+              !this.pendingDeletedExamIds.has(att.examId) &&
+              !this.pendingDeletedInstituteIds.has(att.instituteId)
+            ) {
+              mergedAttempts.set(att.id, att);
+            }
+          }
+          for (const att of allAttempts) {
+            if (
+              !this.pendingDeletedAttemptIds.has(att.id) &&
+              !this.pendingDeletedExamIds.has(att.examId) &&
+              !this.pendingDeletedInstituteIds.has(att.instituteId)
+            ) {
+              mergedAttempts.set(att.id, this.pickRicherAttempt(mergedAttempts.get(att.id), att));
+            }
+          }
+
+          const payload = sanitizeForPostgres({
+            exams: Array.from(mergedExams.values()),
+            attempts: Array.from(mergedAttempts.values()),
+            updatedAt: new Date().toISOString()
+          });
+
+          const { error: upsertErr } = await client
+            .from('system_configs')
+            .upsert(
+              [
+                {
+                  key: 'institute_exam_reports_archive',
+                  value: JSON.stringify(payload),
+                  updated_at: new Date().toISOString()
+                }
+              ],
+              { onConflict: 'key' }
+            );
+          if (upsertErr) throw upsertErr;
+
+          this.pendingDeletedExamIds.clear();
+          this.pendingDeletedAttemptIds.clear();
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err: any) {
+          if (attemptIdx >= maxRetries) {
+            console.warn('[InstituteStore Sync] Exam reports archive flush failed:', err?.message || err);
+            return false;
+          }
+          await new Promise(r => setTimeout(r, 120 * Math.pow(2, attemptIdx)));
+        }
+      }
+      return false;
+    };
+
+    this.examReportsFlushPromise = executeFlush();
+    try {
+      return await this.examReportsFlushPromise;
+    } finally {
+      this.examReportsFlushPromise = null;
+      if (this.pendingExamReportsFlushAfterActive) {
+        this.pendingExamReportsFlushAfterActive = false;
+        await this.flushExamReportsToSupabase(targetAttemptIds, maxRetries).catch(() => false);
       }
     }
   }

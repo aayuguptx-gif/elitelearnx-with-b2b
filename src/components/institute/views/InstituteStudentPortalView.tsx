@@ -39,6 +39,7 @@ import { isBrowserFullscreen, exitBrowserFullscreen, requestBrowserFullscreen } 
 import { type InstitutePortalContext } from '../portalTypes';
 import InstituteAttendanceStudentModal from '../InstituteAttendanceStudentModal';
 import StudentCalendarAttendancePanel from '../components/StudentCalendarAttendancePanel';
+import StudentMyReportsModal from '../components/StudentMyReportsModal';
 
 
 export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePortalContext }) {
@@ -113,6 +114,7 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
   } = ctx;
 
   const [showAttendanceModal, setShowAttendanceModal] = React.useState<boolean>(false);
+  const [showMyReportsModal, setShowMyReportsModal] = React.useState<boolean>(false);
   const [todayAttendanceRecord, setTodayAttendanceRecord] = React.useState<any>(null);
   const [attendanceRefreshKey, setAttendanceRefreshKey] = React.useState<number>(0);
 
@@ -321,6 +323,20 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowMyReportsModal(true)}
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#F4EEFF] dark:bg-[#7C4DEF]/20 border border-[#D4C3FA] dark:border-[#7C4DEF]/40 text-xs font-bold text-[#6337D6] dark:text-[#C3B1FF] flex items-center gap-1.5 cursor-pointer hover:bg-[#E9DFFF] transition-colors"
+              title="View all your saved test reports & scorecards"
+            >
+              <ClipboardList className="h-3.5 w-3.5 text-[#7C4DEF] dark:text-[#C3B1FF]" />
+              <span>My Reports</span>
+              {Number(studentPortalData?.myReportsCount || 0) > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-[#7C4DEF] text-white text-[10px] font-extrabold leading-tight">
+                  {studentPortalData.myReportsCount}
+                </span>
+              )}
+            </button>
             {onOpenGamification && (
               <button
                 type="button"
@@ -1530,16 +1546,26 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
             {/* Right Column: Scheduled Tests, Notices & Timetable */}
             <div className="space-y-6">
               <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-bold flex items-center gap-2">
                     <ClipboardList className="h-4 w-4 text-[#7C4DEF]" />
                     <span>Assigned Tests & Exams</span>
                   </h3>
-                  {(studentPortalData.exams || []).length > 0 && (
-                    <span className="text-[10px] text-[#625F58] font-bold">
-                      {(studentPortalData.exams || []).length} Total
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowMyReportsModal(true)}
+                      className="px-2.5 py-1 rounded-lg bg-[#F4EEFF] dark:bg-[#7C4DEF]/20 hover:bg-[#E9DFFF] text-[#6337D6] dark:text-[#C3B1FF] text-[11px] font-bold cursor-pointer flex items-center gap-1"
+                    >
+                      <Trophy className="h-3 w-3" />
+                      <span>My Reports</span>
+                    </button>
+                    {(studentPortalData.exams || []).length > 0 && (
+                      <span className="text-[10px] text-[#625F58] font-bold">
+                        {(studentPortalData.exams || []).length} Total
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Join by Room Code form */}
@@ -1828,6 +1854,15 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
             </div>
           </div>
         </div>
+
+        {/* Permanent Student "My Reports" Modal */}
+        <StudentMyReportsModal
+          open={showMyReportsModal}
+          instituteId={selectedInstituteId}
+          apiFetch={apiFetch}
+          onClose={() => setShowMyReportsModal(false)}
+          onOpenDetailedReport={(examId) => handleOpenStudentExamReport(examId)}
+        />
 
         {/* Detailed Solutions & Leaderboard Modal for Students */}
         {renderDetailedReportModal()}

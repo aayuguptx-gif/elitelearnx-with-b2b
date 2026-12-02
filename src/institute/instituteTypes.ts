@@ -403,6 +403,15 @@ export interface InstituteExamAttempt {
   xpAwarded: number;
   submissionIdempotencyKey?: string;
   createdAt?: string;
+  // Permanent exam metadata snapshot so reports always survive exam archival/cold boots
+  examTitle?: string;
+  examSubject?: string;
+  examTopic?: string;
+  marksPerQuestion?: number;
+  negativeMarksPerQuestion?: number;
+  examScheduledStartAt?: string;
+  resultsReleased?: boolean;
+  resultReleaseMode?: 'immediate' | 'after_exam_window' | 'manual';
 }
 
 export interface InstituteNotice {
