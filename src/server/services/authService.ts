@@ -64,6 +64,10 @@ async function resolveUserIdFromToken(token: string | undefined): Promise<string
     return null;
   }
 
+  if (USE_SUPABASE && !cleanToken.includes(".")) {
+    await serverDb.refreshSessionsIfStale(5000);
+  }
+
   let userId: string | null = serverDb.validateAccessToken(cleanToken) || null;
 
   if (!userId && USE_SUPABASE && !cleanToken.includes(".")) {

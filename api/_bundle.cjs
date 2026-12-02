@@ -842,6 +842,10 @@ var ServerStore = class {
     this.sessionsSyncPromise = null;
     this.sessionsSyncPending = false;
     this.sessionsRefreshInFlight = null;
+    this.lastSessionsRefreshedAt = 0;
+    this.dirtySessionUserIds = /* @__PURE__ */ new Set();
+    this.deletedSessionTokens = /* @__PURE__ */ new Set();
+    this.deletedRefreshTokens = /* @__PURE__ */ new Set();
     // Database Transaction Management with Snapshot rollback
     this.snapshot = null;
     this.pendingPaymentTxns = /* @__PURE__ */ new Map();
@@ -945,6 +949,96 @@ var ServerStore = class {
     this.lastSyncedHashes[key] = hash;
     return true;
   }
+  extractSessionMaps(raw) {
+    if (!raw || typeof raw !== "object") {
+      return { tokens: {}, meta: {}, refreshTokens: {}, revokedBefore: {} };
+    }
+    const isV2 = raw.__v === 2;
+    return {
+      tokens: isV2 ? raw.tokens && typeof raw.tokens === "object" ? { ...raw.tokens } : {} : { ...raw },
+      meta: isV2 && raw.meta && typeof raw.meta === "object" ? { ...raw.meta } : {},
+      refreshTokens: isV2 && raw.refreshTokens && typeof raw.refreshTokens === "object" ? { ...raw.refreshTokens } : {},
+      revokedBefore: isV2 && raw.revokedBefore && typeof raw.revokedBefore === "object" ? { ...raw.revokedBefore } : {}
+    };
+  }
+  mergeRemoteSessionsIntoLocal(sessionsMap) {
+    this.ensureSessionStores();
+    const remote = this.extractSessionMaps(sessionsMap);
+    const localTokens = this.data.sessions || {};
+    const localMeta = this.data.sessionMeta || {};
+    const localRefresh = this.data.refreshTokens || {};
+    const localRevoked = this.data.userSessionInvalidatedAt || {};
+    const mergedRevoked = { ...remote.revokedBefore };
+    for (const [uid, ts] of Object.entries(localRevoked)) {
+      if (typeof ts === "number" && ts > (mergedRevoked[uid] || 0)) {
+        mergedRevoked[uid] = ts;
+      }
+    }
+    const remoteMaxIssuedByUser = /* @__PURE__ */ new Map();
+    for (const [tok, uid] of Object.entries(remote.tokens)) {
+      const m = remote.meta[tok];
+      const issued = typeof m?.issuedAt === "number" ? m.issuedAt : 0;
+      if (issued > (remoteMaxIssuedByUser.get(uid) || 0)) {
+        remoteMaxIssuedByUser.set(uid, issued);
+      }
+    }
+    const localMaxIssuedByUser = /* @__PURE__ */ new Map();
+    for (const [tok, uid] of Object.entries(localTokens)) {
+      const m = localMeta[tok];
+      const issued = typeof m?.issuedAt === "number" ? m.issuedAt : 0;
+      if (issued > (localMaxIssuedByUser.get(uid) || 0)) {
+        localMaxIssuedByUser.set(uid, issued);
+      }
+    }
+    const useLocalForUser = /* @__PURE__ */ new Set();
+    for (const uid of this.dirtySessionUserIds) {
+      const remRev = remote.revokedBefore[uid] || 0;
+      const locRev = localRevoked[uid] || 0;
+      const remMax = remoteMaxIssuedByUser.get(uid) || 0;
+      const locMax = localMaxIssuedByUser.get(uid) || 0;
+      const remoteHasNewerRevoke = remRev > locRev && remRev > locMax;
+      const remoteHasNewerToken = remMax > locMax;
+      if (!remoteHasNewerRevoke && !remoteHasNewerToken) {
+        useLocalForUser.add(uid);
+      }
+    }
+    const mergedTokens = {};
+    const mergedMeta = {};
+    const mergedRefresh = {};
+    for (const [tok, uid] of Object.entries(remote.tokens)) {
+      if (useLocalForUser.has(uid) || this.deletedSessionTokens.has(tok)) continue;
+      mergedTokens[tok] = uid;
+      if (remote.meta[tok]) mergedMeta[tok] = { ...remote.meta[tok] };
+    }
+    for (const [rt, rec] of Object.entries(remote.refreshTokens)) {
+      if (!rec?.userId || useLocalForUser.has(rec.userId) || this.deletedRefreshTokens.has(rt)) continue;
+      mergedRefresh[rt] = { ...rec };
+    }
+    for (const uid of useLocalForUser) {
+      for (const [tok, u] of Object.entries(localTokens)) {
+        if (u === uid) {
+          mergedTokens[tok] = u;
+          if (localMeta[tok]) mergedMeta[tok] = { ...localMeta[tok] };
+        }
+      }
+      for (const [rt, rec] of Object.entries(localRefresh)) {
+        if (rec?.userId === uid) {
+          mergedRefresh[rt] = { ...rec };
+        }
+      }
+    }
+    this.data.sessions = mergedTokens;
+    this.data.sessionMeta = mergedMeta;
+    this.data.refreshTokens = mergedRefresh;
+    this.data.userSessionInvalidatedAt = mergedRevoked;
+    this.pruneExpiredSessionsInPlace();
+    this.lastSessionsRefreshedAt = Date.now();
+  }
+  async refreshSessionsIfStale(maxAgeMs = 5e3) {
+    if (!USE_SUPABASE) return;
+    if (Date.now() - this.lastSessionsRefreshedAt < maxAgeMs) return;
+    await this.refreshSessionsFromSupabase();
+  }
   async refreshSessionsFromSupabase() {
     if (!USE_SUPABASE) return;
     if (this.sessionsRefreshInFlight) {
@@ -959,12 +1053,7 @@ var ServerStore = class {
         if (error || !row?.value) return;
         const sessionsMap = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
         if (!sessionsMap || typeof sessionsMap !== "object") return;
-        const isV2 = sessionsMap.__v === 2;
-        this.data.sessions = isV2 ? sessionsMap.tokens && typeof sessionsMap.tokens === "object" ? sessionsMap.tokens : {} : sessionsMap;
-        this.data.sessionMeta = isV2 && sessionsMap.meta && typeof sessionsMap.meta === "object" ? sessionsMap.meta : this.data.sessionMeta || {};
-        this.data.refreshTokens = isV2 && sessionsMap.refreshTokens && typeof sessionsMap.refreshTokens === "object" ? sessionsMap.refreshTokens : this.data.refreshTokens || {};
-        this.data.userSessionInvalidatedAt = isV2 && sessionsMap.revokedBefore && typeof sessionsMap.revokedBefore === "object" ? sessionsMap.revokedBefore : this.data.userSessionInvalidatedAt || {};
-        this.pruneExpiredSessionsInPlace();
+        this.mergeRemoteSessionsIntoLocal(sessionsMap);
       } catch (err) {
         console.warn("[ServerStore Refresh] Sessions refresh warning:", err?.message || err);
       } finally {
@@ -1007,16 +1096,123 @@ var ServerStore = class {
       return;
     }
     this.sessionsSyncPromise = (async () => {
-      try {
-        do {
-          this.sessionsSyncPending = false;
-          await this.upsertConfigSlice(client, "server_sessions", this.buildCleanedSessions(), false);
-        } while (this.sessionsSyncPending);
-      } catch (err) {
-        console.warn("[ServerStore Sync] Sessions sync warning:", err?.message || err);
-      } finally {
-        this.sessionsSyncPromise = null;
-      }
+      do {
+        this.sessionsSyncPending = false;
+        const dirtyUsers = new Set(this.dirtySessionUserIds);
+        const delToks = new Set(this.deletedSessionTokens);
+        const delRts = new Set(this.deletedRefreshTokens);
+        if (dirtyUsers.size === 0 && delToks.size === 0 && delRts.size === 0) {
+          continue;
+        }
+        this.dirtySessionUserIds.clear();
+        this.deletedSessionTokens.clear();
+        this.deletedRefreshTokens.clear();
+        try {
+          const { data: row } = await client.from("system_configs").select("value").eq("key", "server_sessions").maybeSingle();
+          const parsedRemote = row?.value ? typeof row.value === "string" ? JSON.parse(row.value) : row.value : {};
+          const remote = this.extractSessionMaps(parsedRemote);
+          this.ensureSessionStores();
+          const localTokens = this.data.sessions || {};
+          const localMeta = this.data.sessionMeta || {};
+          const localRefresh = this.data.refreshTokens || {};
+          const localRevoked = this.data.userSessionInvalidatedAt || {};
+          for (const tok of delToks) {
+            delete remote.tokens[tok];
+            delete remote.meta[tok];
+          }
+          for (const rt of delRts) {
+            delete remote.refreshTokens[rt];
+          }
+          const mergedRevoked = { ...remote.revokedBefore };
+          for (const [uid, ts] of Object.entries(localRevoked)) {
+            if (typeof ts === "number" && ts > (mergedRevoked[uid] || 0)) {
+              mergedRevoked[uid] = ts;
+            }
+          }
+          for (const uid of dirtyUsers) {
+            const locRev = localRevoked[uid] || 0;
+            const remRev = remote.revokedBefore[uid] || 0;
+            let locMaxIssued = 0;
+            for (const [tok, u] of Object.entries(localTokens)) {
+              if (u === uid) {
+                const issued = typeof localMeta[tok]?.issuedAt === "number" ? localMeta[tok].issuedAt : 0;
+                if (issued > locMaxIssued) locMaxIssued = issued;
+              }
+            }
+            let remMaxIssued = 0;
+            for (const [tok, u] of Object.entries(remote.tokens)) {
+              if (u === uid) {
+                const issued = typeof remote.meta[tok]?.issuedAt === "number" ? remote.meta[tok].issuedAt : 0;
+                if (issued > remMaxIssued) remMaxIssued = issued;
+              }
+            }
+            if (locRev >= remRev && (locMaxIssued >= remMaxIssued || locRev > remMaxIssued)) {
+              for (const [tok, u] of Object.entries(remote.tokens)) {
+                if (u === uid) {
+                  delete remote.tokens[tok];
+                  delete remote.meta[tok];
+                }
+              }
+              for (const [rt, rec] of Object.entries(remote.refreshTokens)) {
+                if (rec?.userId === uid) {
+                  delete remote.refreshTokens[rt];
+                }
+              }
+              for (const [tok, u] of Object.entries(localTokens)) {
+                if (u === uid) {
+                  remote.tokens[tok] = u;
+                  if (localMeta[tok]) remote.meta[tok] = { ...localMeta[tok] };
+                }
+              }
+              for (const [rt, rec] of Object.entries(localRefresh)) {
+                if (rec?.userId === uid) {
+                  remote.refreshTokens[rt] = { ...rec };
+                }
+              }
+            }
+          }
+          for (const uid of this.dirtySessionUserIds) {
+            if ((this.data.userSessionInvalidatedAt?.[uid] || 0) > (mergedRevoked[uid] || 0)) {
+              mergedRevoked[uid] = this.data.userSessionInvalidatedAt[uid];
+            }
+            for (const [tok, u] of Object.entries(remote.tokens)) {
+              if (u === uid) {
+                delete remote.tokens[tok];
+                delete remote.meta[tok];
+              }
+            }
+            for (const [rt, rec] of Object.entries(remote.refreshTokens)) {
+              if (rec?.userId === uid) {
+                delete remote.refreshTokens[rt];
+              }
+            }
+            for (const [tok, u] of Object.entries(this.data.sessions || {})) {
+              if (u === uid) {
+                remote.tokens[tok] = u;
+                if (this.data.sessionMeta?.[tok]) remote.meta[tok] = { ...this.data.sessionMeta[tok] };
+              }
+            }
+            for (const [rt, rec] of Object.entries(this.data.refreshTokens || {})) {
+              if (rec?.userId === uid) {
+                remote.refreshTokens[rt] = { ...rec };
+              }
+            }
+          }
+          this.data.sessions = remote.tokens;
+          this.data.sessionMeta = remote.meta;
+          this.data.refreshTokens = remote.refreshTokens;
+          this.data.userSessionInvalidatedAt = mergedRevoked;
+          const cleanedBundle = this.buildCleanedSessions();
+          await this.upsertConfigSlice(client, "server_sessions", cleanedBundle, true);
+          this.lastSessionsRefreshedAt = Date.now();
+        } catch (err) {
+          for (const uid of dirtyUsers) this.dirtySessionUserIds.add(uid);
+          for (const tok of delToks) this.deletedSessionTokens.add(tok);
+          for (const rt of delRts) this.deletedRefreshTokens.add(rt);
+          console.warn("[ServerStore Sync] Sessions sync warning:", err?.message || err);
+        }
+      } while (this.sessionsSyncPending);
+      this.sessionsSyncPromise = null;
     })();
     await this.sessionsSyncPromise;
   }
@@ -1084,7 +1280,9 @@ var ServerStore = class {
       } else {
         console.warn("[ServerStore Sync] Skipping server_core_state upsert on Vercel because local state looks like default seed.");
       }
-      await this.upsertConfigSlice(client, "server_sessions", this.buildCleanedSessions(), force);
+      if (this.dirtySessionUserIds.size > 0 || this.deletedSessionTokens.size > 0 || this.deletedRefreshTokens.size > 0) {
+        await this.syncSessionsToSupabase(true);
+      }
       await this.upsertConfigSlice(client, "server_study_meta", studySlice, force);
       await this.upsertConfigSlice(client, "server_courses_jobs", coursesJobsSlice, force);
       const allNotes = this.data.notes || [];
@@ -1214,11 +1412,6 @@ var ServerStore = class {
             }
           }
         }
-        const isV2Sessions = sessionsMap && typeof sessionsMap === "object" && sessionsMap.__v === 2;
-        const hydratedTokens = isV2Sessions ? sessionsMap.tokens && typeof sessionsMap.tokens === "object" ? sessionsMap.tokens : {} : sessionsMap && typeof sessionsMap === "object" ? sessionsMap : this.data.sessions || {};
-        const hydratedMeta = isV2Sessions && sessionsMap.meta && typeof sessionsMap.meta === "object" ? sessionsMap.meta : this.data.sessionMeta || {};
-        const hydratedRefresh = isV2Sessions && sessionsMap.refreshTokens && typeof sessionsMap.refreshTokens === "object" ? sessionsMap.refreshTokens : this.data.refreshTokens || {};
-        const hydratedRevoked = isV2Sessions && sessionsMap.revokedBefore && typeof sessionsMap.revokedBefore === "object" ? sessionsMap.revokedBefore : this.data.userSessionInvalidatedAt || {};
         const mergedCourses = Array.isArray(coursesJobs.learningPathCourses) ? [...coursesJobs.learningPathCourses] : [];
         if (Array.isArray(this.data.learningPathCourses)) {
           for (const lc of this.data.learningPathCourses) {
@@ -1289,12 +1482,12 @@ var ServerStore = class {
           learningPathProgress: mergedProgress,
           users: mergedUsers,
           notes: mergedNotes.length > 0 ? mergedNotes : this.data.notes || [],
-          sessions: hydratedTokens,
-          sessionMeta: hydratedMeta,
-          refreshTokens: hydratedRefresh,
-          userSessionInvalidatedAt: hydratedRevoked
+          sessions: this.data.sessions || {},
+          sessionMeta: this.data.sessionMeta || {},
+          refreshTokens: this.data.refreshTokens || {},
+          userSessionInvalidatedAt: this.data.userSessionInvalidatedAt || {}
         };
-        this.pruneExpiredSessionsInPlace();
+        this.mergeRemoteSessionsIntoLocal(sessionsMap);
         this.writeLocalCacheSafely();
         this.writeSessionsCacheSafely();
         this.hydratedFromSupabase = true;
@@ -1885,7 +2078,8 @@ var ServerStore = class {
   }
   issueSessionPair(userId, options) {
     this.ensureSessionStores();
-    const now = Date.now();
+    const prevCutoff = this.data.userSessionInvalidatedAt[userId] || 0;
+    const now = Math.max(Date.now(), prevCutoff + 1);
     const ttlMs = options?.ttlMs || (options?.isImpersonation ? IMPERSONATION_TOKEN_TTL_MS : ACCESS_TOKEN_TTL_MS);
     const prefix = options?.tokenPrefix || "t-";
     const token = `${prefix}${import_crypto.default.randomBytes(24).toString("hex")}`;
@@ -1895,12 +2089,14 @@ var ServerStore = class {
     if (!options?.isImpersonation) {
       for (const [tok, uid] of Object.entries(this.data.sessions)) {
         if (uid === userId) {
+          this.deletedSessionTokens.add(tok);
           delete this.data.sessions[tok];
           delete this.data.sessionMeta[tok];
         }
       }
       for (const [rt, rec] of Object.entries(this.data.refreshTokens)) {
         if (rec?.userId === userId) {
+          this.deletedRefreshTokens.add(rt);
           delete this.data.refreshTokens[rt];
         }
       }
@@ -1919,6 +2115,7 @@ var ServerStore = class {
       issuedAt: now,
       expiresAt: refreshExpiresAt
     };
+    this.dirtySessionUserIds.add(userId);
     this.pruneExpiredSessionsInPlace();
     this.writeLocalCacheSafely();
     this.writeSessionsCacheSafely();
@@ -1936,8 +2133,11 @@ var ServerStore = class {
     const now = Date.now();
     const revokedBefore = this.data.userSessionInvalidatedAt[record.userId] || 0;
     if (record.expiresAt <= now || revokedBefore > 0 && record.issuedAt < revokedBefore) {
+      this.dirtySessionUserIds.add(record.userId);
+      this.deletedRefreshTokens.add(cleanRt);
       delete this.data.refreshTokens[cleanRt];
       if (record.accessToken) {
+        this.deletedSessionTokens.add(record.accessToken);
         delete this.data.sessions[record.accessToken];
         delete this.data.sessionMeta[record.accessToken];
       }
@@ -1946,8 +2146,11 @@ var ServerStore = class {
       });
       return null;
     }
+    this.dirtySessionUserIds.add(record.userId);
+    this.deletedRefreshTokens.add(cleanRt);
     delete this.data.refreshTokens[cleanRt];
     if (record.accessToken) {
+      this.deletedSessionTokens.add(record.accessToken);
       delete this.data.sessions[record.accessToken];
       delete this.data.sessionMeta[record.accessToken];
     }
@@ -1958,7 +2161,8 @@ var ServerStore = class {
     if (!token || !userId) return;
     const clean = token.replace(/^Bearer\s+/i, "").trim();
     this.ensureSessionStores();
-    const now = Date.now();
+    const prevCutoff = this.data.userSessionInvalidatedAt[userId] || 0;
+    const now = Math.max(Date.now(), prevCutoff + 1);
     const ttlMs = options?.ttlMs || (options?.isImpersonation ? IMPERSONATION_TOKEN_TTL_MS : ACCESS_TOKEN_TTL_MS);
     this.data.sessions[clean] = userId;
     this.data.sessionMeta[clean] = {
@@ -1968,6 +2172,7 @@ var ServerStore = class {
       lastSeenAt: now,
       ...options?.isImpersonation ? { isImpersonation: true } : {}
     };
+    this.dirtySessionUserIds.add(userId);
     this.pruneExpiredSessionsInPlace();
     this.writeLocalCacheSafely();
     this.writeSessionsCacheSafely();
@@ -1979,16 +2184,22 @@ var ServerStore = class {
     let changed = false;
     if (token) {
       const clean = token.replace(/^Bearer\s+/i, "").trim();
+      const uid = this.data.sessions[clean] || this.data.sessionMeta[clean]?.userId;
+      if (uid) this.dirtySessionUserIds.add(uid);
       if (this.data.sessions[clean]) {
+        this.deletedSessionTokens.add(clean);
         delete this.data.sessions[clean];
         changed = true;
       }
       if (this.data.sessionMeta[clean]) {
+        this.deletedSessionTokens.add(clean);
         delete this.data.sessionMeta[clean];
         changed = true;
       }
       for (const [rt, rec] of Object.entries(this.data.refreshTokens)) {
         if (rec?.accessToken === clean) {
+          if (rec.userId) this.dirtySessionUserIds.add(rec.userId);
+          this.deletedRefreshTokens.add(rt);
           delete this.data.refreshTokens[rt];
           changed = true;
         }
@@ -1997,6 +2208,10 @@ var ServerStore = class {
     if (refreshToken) {
       const cleanRt = refreshToken.replace(/^Bearer\s+/i, "").trim();
       if (this.data.refreshTokens[cleanRt]) {
+        if (this.data.refreshTokens[cleanRt].userId) {
+          this.dirtySessionUserIds.add(this.data.refreshTokens[cleanRt].userId);
+        }
+        this.deletedRefreshTokens.add(cleanRt);
         delete this.data.refreshTokens[cleanRt];
         changed = true;
       }
@@ -2011,11 +2226,14 @@ var ServerStore = class {
   revokeUserSessions(userId) {
     if (!userId) return 0;
     this.ensureSessionStores();
-    const now = Date.now();
+    const prevCutoff = this.data.userSessionInvalidatedAt[userId] || 0;
+    const now = Math.max(Date.now(), prevCutoff + 1);
     this.data.userSessionInvalidatedAt[userId] = now;
+    this.dirtySessionUserIds.add(userId);
     let count = 0;
     for (const [tok, uid] of Object.entries(this.data.sessions)) {
       if (uid === userId) {
+        this.deletedSessionTokens.add(tok);
         delete this.data.sessions[tok];
         delete this.data.sessionMeta[tok];
         count++;
@@ -2023,6 +2241,7 @@ var ServerStore = class {
     }
     for (const [rt, rec] of Object.entries(this.data.refreshTokens)) {
       if (rec?.userId === userId) {
+        this.deletedRefreshTokens.add(rt);
         delete this.data.refreshTokens[rt];
         count++;
       }
@@ -8200,17 +8419,15 @@ function registerInstituteRoutes(app2, deps) {
       await serverDb2.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
       const activeSession = serverDb2.getActiveSession(targetUser.id, incomingToken);
-      if (activeSession) {
-        if (req.body?.forceLogin) {
-          serverDb2.revokeUserSessions(targetUser.id);
-        } else {
-          return res.status(403).json({
-            success: false,
-            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-            alreadyLoggedIn: true
-          });
-        }
+      if (req.body?.forceLogin) {
+        serverDb2.revokeUserSessions(targetUser.id);
+      } else if (activeSession) {
+        return res.status(403).json({
+          success: false,
+          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+          alreadyLoggedIn: true
+        });
       }
       const sessionPair = serverDb2.issueSessionPair(targetUser.id, { tokenPrefix: "inst-sess-" });
       if (matchedMember?.id) {
@@ -31656,6 +31873,9 @@ function createAuthService(deps) {
       serverDb.deleteSession(cleanToken);
       return null;
     }
+    if (USE_SUPABASE3 && !cleanToken.includes(".")) {
+      await serverDb.refreshSessionsIfStale(5e3);
+    }
     let userId = serverDb.validateAccessToken(cleanToken) || null;
     if (!userId && USE_SUPABASE3 && !cleanToken.includes(".")) {
       await serverDb.refreshSessionsFromSupabase();
@@ -32310,16 +32530,14 @@ function registerAuthRoutes(app2, deps) {
       await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
       const activeSession = serverDb.getActiveSession(instUser.id, incomingToken);
-      if (activeSession) {
-        if (req.body?.forceLogin) {
-          serverDb.revokeUserSessions(instUser.id);
-        } else {
-          return res.status(403).json({
-            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-            alreadyLoggedIn: true
-          });
-        }
+      if (req.body?.forceLogin) {
+        serverDb.revokeUserSessions(instUser.id);
+      } else if (activeSession) {
+        return res.status(403).json({
+          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+          alreadyLoggedIn: true
+        });
       }
       const sessionPair = serverDb.issueSessionPair(instUser.id, { tokenPrefix: "inst-sess-" });
       instituteStore.recordMemberLogin(matchedInstMember.id, matchedInstMember.instituteId);
@@ -32403,16 +32621,14 @@ function registerAuthRoutes(app2, deps) {
         await serverDb.refreshSessionsFromSupabase();
         const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
         const activeSession = serverDb.getActiveSession(directorUser.id, incomingToken);
-        if (activeSession) {
-          if (req.body?.forceLogin) {
-            serverDb.revokeUserSessions(directorUser.id);
-          } else {
-            return res.status(403).json({
-              error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-              errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-              alreadyLoggedIn: true
-            });
-          }
+        if (req.body?.forceLogin) {
+          serverDb.revokeUserSessions(directorUser.id);
+        } else if (activeSession) {
+          return res.status(403).json({
+            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+            alreadyLoggedIn: true
+          });
         }
         const sessionPair = serverDb.issueSessionPair(directorUser.id, { tokenPrefix: "inst-sess-" });
         await serverDb.syncSessionsToSupabase(true);
@@ -32541,16 +32757,14 @@ function registerAuthRoutes(app2, deps) {
         await serverDb.refreshSessionsFromSupabase();
         const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
         const activeSession = serverDb.getActiveSession(userObj.id, incomingToken);
-        if (activeSession) {
-          if (req.body?.forceLogin) {
-            serverDb.revokeUserSessions(userObj.id);
-          } else {
-            return res.status(403).json({
-              error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-              errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-              alreadyLoggedIn: true
-            });
-          }
+        if (req.body?.forceLogin) {
+          serverDb.revokeUserSessions(userObj.id);
+        } else if (activeSession) {
+          return res.status(403).json({
+            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+            alreadyLoggedIn: true
+          });
         }
         const sessionPair = serverDb.issueSessionPair(userObj.id);
         await serverDb.syncSessionsToSupabase(true);
@@ -32614,16 +32828,14 @@ function registerAuthRoutes(app2, deps) {
       await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || void 0;
       const activeSession = serverDb.getActiveSession(user.id, incomingToken);
-      if (activeSession) {
-        if (req.body?.forceLogin) {
-          serverDb.revokeUserSessions(user.id);
-        } else {
-          return res.status(403).json({
-            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-            alreadyLoggedIn: true
-          });
-        }
+      if (req.body?.forceLogin) {
+        serverDb.revokeUserSessions(user.id);
+      } else if (activeSession) {
+        return res.status(403).json({
+          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+          alreadyLoggedIn: true
+        });
       }
       const sessionPair = serverDb.issueSessionPair(user.id);
       await serverDb.syncSessionsToSupabase(true);

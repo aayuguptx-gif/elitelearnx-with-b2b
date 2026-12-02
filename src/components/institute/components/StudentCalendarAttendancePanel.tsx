@@ -39,14 +39,12 @@ interface SubjectStat {
 
 interface StudentCalendarAttendancePanelProps {
   instituteId: string;
-  timetable: any[];
   refreshKey?: number;
   themePrimary?: string;
   onOpenAttendanceModal?: () => void;
 }
 
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const FULL_WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 const MONTH_NAMES = [
   'January',
   'February',
@@ -77,23 +75,11 @@ function parseTimestampToLocalDateKey(ts: string, fallbackDate?: string): string
   return fallbackDate || '';
 }
 
-function dayMatchesWeekdayIndex(dayOfWeekRaw: string | undefined, weekdayIndex: number): boolean {
-  const clean = String(dayOfWeekRaw || '').trim().toLowerCase();
-  if (!clean) return false;
-  if (clean === 'daily' || clean === 'all' || clean === 'everyday' || clean === 'mon-sat') {
-    return clean === 'mon-sat' ? weekdayIndex !== 0 : true;
-  }
-  const full = FULL_WEEKDAYS[weekdayIndex];
-  const short = full.slice(0, 3);
-  return clean === full || clean === short || clean.startsWith(short);
-}
-
 /**
- * Interactive Student Calendar combining Batch Timetable with Daily & Subject-wise Attendance Reports.
+ * Interactive Student Attendance Calendar with Daily & Subject-wise Attendance Reports.
  */
 export default function StudentCalendarAttendancePanel({
   instituteId,
-  timetable = [],
   refreshKey = 0,
   themePrimary = '#7C4DEF',
   onOpenAttendanceModal
@@ -156,12 +142,11 @@ export default function StudentCalendarAttendancePanel({
   const allSubjects = useMemo(() => {
     const s = new Set<string>();
     apiSubjects.forEach(item => item?.trim() && s.add(item.trim()));
-    timetable.forEach((t: any) => t?.subject?.trim() && s.add(t.subject.trim()));
     entries.forEach(e => e?.subject?.trim() && s.add(e.subject.trim()));
     return Array.from(s).sort((a, b) => a.localeCompare(b));
-  }, [apiSubjects, timetable, entries]);
+  }, [apiSubjects, entries]);
 
-  // Subject stats merging API history with timetable subjects so every subject always appears
+  // Subject stats built from attendance history
   const mergedSubjectStats: SubjectStat[] = useMemo(() => {
     const map = new Map<string, SubjectStat>();
     for (const subj of allSubjects) {
@@ -220,36 +205,9 @@ export default function StudentCalendarAttendancePanel({
     return new Date(y, m - 1, d);
   }, [selectedDate, today]);
 
-  const selectedWeekdayIndex = selectedDateObj.getDay();
-  const selectedWeekdayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][
-    selectedWeekdayIndex
-  ];
-
-  // Recurring timetable slots matching the selected calendar day (filtered by subject if active)
-  const selectedDayTimetable = useMemo(() => {
-    return timetable
-      .filter((t: any) => dayMatchesWeekdayIndex(t.dayOfWeek, selectedWeekdayIndex))
-      .filter((t: any) =>
-        subjectFilter === 'all'
-          ? true
-          : String(t.subject || '').trim().toLowerCase() === subjectFilter.trim().toLowerCase()
-      )
-      .sort((a: any, b: any) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
-  }, [timetable, selectedWeekdayIndex, subjectFilter]);
-
   const selectedDayAttendanceEntries = useMemo(() => {
     return entriesByDateForCalendar.get(selectedDate) || [];
   }, [entriesByDateForCalendar, selectedDate]);
-
-  // Extra sessions held on selectedDate that aren't already listed in selectedDayTimetable
-  const extraSessionsOnSelectedDate = useMemo(() => {
-    const ttSubjSet = new Set(
-      selectedDayTimetable.map((t: any) => String(t.subject || '').trim().toLowerCase())
-    );
-    return selectedDayAttendanceEntries.filter(
-      e => !ttSubjSet.has(e.subject.trim().toLowerCase())
-    );
-  }, [selectedDayTimetable, selectedDayAttendanceEntries]);
 
   // Filtered daily report entries according to Subject + Date Scope
   const filteredReportEntries = useMemo(() => {
@@ -332,10 +290,10 @@ export default function StudentCalendarAttendancePanel({
           </div>
           <div className="min-w-0">
             <h2 className="text-base sm:text-lg font-bold text-[#171613] dark:text-white leading-tight">
-              Class Calendar, Timetable &amp; Attendance Report
+              Attendance Calendar &amp; Daily Report
             </h2>
             <p className="text-xs text-[#625F58] dark:text-[#A19D95]">
-              Tap any date to view your class schedule and filter daily / subject-wise attendance records
+              Tap any date to view attendance status and filter daily / subject-wise attendance records
             </p>
           </div>
         </div>
@@ -361,7 +319,7 @@ export default function StudentCalendarAttendancePanel({
         </div>
       </div>
 
-      {/* Interactive Calendar + Selected Day Timetable & Live Attendance */}
+      {/* Interactive Calendar + Selected Day Attendance */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Monthly Calendar Grid */}
         <div className="lg:col-span-6 p-3.5 sm:p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#242424] border border-[#E5DACE] dark:border-[#343434] space-y-3">
@@ -414,12 +372,6 @@ export default function StudentCalendarAttendancePanel({
               const isSelected = cell.dateKey === selectedDate;
               const isToday = cell.dateKey === todayKey;
               const dayEntries = entriesByDateForCalendar.get(cell.dateKey) || [];
-              const hasClasses = timetable.some(
-                (t: any) =>
-                  dayMatchesWeekdayIndex(t.dayOfWeek, cell.weekday) &&
-                  (subjectFilter === 'all' ||
-                    String(t.subject || '').trim().toLowerCase() === subjectFilter.trim().toLowerCase())
-              );
               const anyPresent = dayEntries.some(e => e.status === 'present');
               const anyAbsent = dayEntries.some(e => e.status === 'absent');
               const anyPending = dayEntries.some(e => e.status === 'pending');
@@ -447,13 +399,6 @@ export default function StudentCalendarAttendancePanel({
                   <span>{cell.dayNum}</span>
                   <div className="flex items-center gap-0.5 mt-0.5 h-1.5">
                     {dotColor && <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : dotColor}`} />}
-                    {!dotColor && hasClasses && (
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          isSelected ? 'bg-white/80' : 'bg-[#7C4DEF]/45'
-                        }`}
-                      />
-                    )}
                   </div>
                 </button>
               );
@@ -470,19 +415,16 @@ export default function StudentCalendarAttendancePanel({
             <span className="inline-flex items-center gap-1">
               <span className="w-2 h-2 rounded-full bg-amber-500" /> Partial
             </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-[#7C4DEF]/50" /> Scheduled Class
-            </span>
           </div>
         </div>
 
-        {/* Selected Date Timetable & Attendance Status */}
+        {/* Selected Date Attendance Status */}
         <div className="lg:col-span-6 p-3.5 sm:p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#242424] border border-[#E5DACE] dark:border-[#343434] flex flex-col justify-between space-y-3">
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5DACE]/70 dark:border-[#343434] pb-2.5">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-[#7C4DEF] dark:text-[#C3B1FF]">
-                  {selectedWeekdayName} Schedule
+                  Selected Date Attendance
                 </div>
                 <h3 className="text-sm font-bold text-[#171613] dark:text-white">
                   {selectedDateObj.toLocaleDateString([], {
@@ -494,65 +436,20 @@ export default function StudentCalendarAttendancePanel({
                 </h3>
               </div>
               <span className="text-[11px] font-semibold text-[#625F58] dark:text-[#A19D95] px-2.5 py-1 rounded-lg bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838]">
-                {selectedDayTimetable.length + extraSessionsOnSelectedDate.length} Class
-                {selectedDayTimetable.length + extraSessionsOnSelectedDate.length === 1 ? '' : 'es'}
+                {selectedDayAttendanceEntries.length} Session
+                {selectedDayAttendanceEntries.length === 1 ? '' : 's'}
               </span>
             </div>
 
-            {selectedDayTimetable.length === 0 && extraSessionsOnSelectedDate.length === 0 ? (
+            {selectedDayAttendanceEntries.length === 0 ? (
               <div className="py-8 text-center text-xs text-[#625F58] dark:text-[#A19D95] space-y-1.5">
                 <Clock className="w-6 h-6 mx-auto text-[#A19D95]" />
-                <p className="font-semibold">No classes or attendance logged on {selectedWeekdayName}.</p>
+                <p className="font-semibold">No attendance logged on this date.</p>
                 <p className="text-[11px]">Select another calendar day or change your Subject filter.</p>
               </div>
             ) : (
               <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
-                {selectedDayTimetable.map((slot: any) => {
-                  const slotSubjLower = String(slot.subject || '').trim().toLowerCase();
-                  const matchingEntry = selectedDayAttendanceEntries.find(
-                    e =>
-                      e.subject.trim().toLowerCase() === slotSubjLower ||
-                      e.subject.trim().toLowerCase().includes(slotSubjLower)
-                  );
-
-                  return (
-                    <div
-                      key={slot.id}
-                      className="p-3 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-bold text-[#171613] dark:text-white truncate">
-                          {slot.subject}
-                        </p>
-                        <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
-                          {slot.startTime} - {slot.endTime} • {slot.teacherName || 'Faculty'}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {matchingEntry ? (
-                          matchingEntry.status === 'pending' && onOpenAttendanceModal ? (
-                            <button
-                              type="button"
-                              onClick={onOpenAttendanceModal}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-bold cursor-pointer"
-                            >
-                              <Camera className="w-3 h-3" />
-                              Mark Live
-                            </button>
-                          ) : (
-                            renderStatusBadge(matchingEntry.status)
-                          )
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#F0EFEC] dark:bg-[#2C2C2C] text-[#625F58] dark:text-[#A19D95]">
-                            Scheduled
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {extraSessionsOnSelectedDate.map(entry => (
+                {selectedDayAttendanceEntries.map(entry => (
                   <div
                     key={entry.id}
                     className="p-3 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] flex flex-wrap items-center justify-between gap-2"

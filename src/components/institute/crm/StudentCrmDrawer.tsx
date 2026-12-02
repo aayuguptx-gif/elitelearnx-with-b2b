@@ -31,7 +31,6 @@ interface StudentCrmDrawerProps {
 }
 
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const FULL_WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December'
@@ -47,17 +46,6 @@ function toLocalDateKey(date: Date): string {
 function parseTsToLocalDateKey(ts: string, fallback?: string): string {
   const d = new Date(ts);
   return !Number.isNaN(d.getTime()) ? toLocalDateKey(d) : fallback || '';
-}
-
-function dayMatchesWeekday(dayRaw: string | undefined, weekdayIndex: number): boolean {
-  const clean = String(dayRaw || '').trim().toLowerCase();
-  if (!clean) return false;
-  if (clean === 'daily' || clean === 'all' || clean === 'everyday' || clean === 'mon-sat') {
-    return clean === 'mon-sat' ? weekdayIndex !== 0 : true;
-  }
-  const full = FULL_WEEKDAYS[weekdayIndex];
-  const short = full.slice(0, 3);
-  return clean === full || clean === short || clean.startsWith(short);
 }
 
 function formatDurationMinutes(mins: number): string {
@@ -176,7 +164,6 @@ export default function StudentCrmDrawer({
   };
 
   const student = dossier?.student;
-  const timetable = Array.isArray(dossier?.timetable) ? dossier.timetable : [];
   const rawAttendanceEntries = Array.isArray(dossier?.attendance?.entries) ? dossier.attendance.entries : [];
   const normalizedEntries = useMemo(
     () =>
@@ -217,20 +204,6 @@ export default function StudentCrmDrawer({
     const [y, m, d] = selectedDate.split('-').map(Number);
     return y && m && d ? new Date(y, m - 1, d) : today;
   }, [selectedDate, today]);
-  const selectedWeekday = selectedDateObj.getDay();
-
-  const selectedDayTimetable = useMemo(
-    () =>
-      timetable
-        .filter((t: any) => dayMatchesWeekday(t.dayOfWeek, selectedWeekday))
-        .filter((t: any) =>
-          attSubjectFilter === 'all'
-            ? true
-            : String(t.subject || '').trim().toLowerCase() === attSubjectFilter.trim().toLowerCase()
-        )
-        .sort((a: any, b: any) => String(a.startTime || '').localeCompare(String(b.startTime || ''))),
-    [timetable, selectedWeekday, attSubjectFilter]
-  );
   const selectedDayEntries = entriesByDate.get(selectedDate) || [];
 
   const testReports = Array.isArray(dossier?.testReports) ? dossier.testReports : [];
@@ -693,13 +666,11 @@ export default function StudentCrmDrawer({
                             const anyP = dayList.some(x => x.status === 'present');
                             const anyA = dayList.some(x => x.status === 'absent');
                             const anyLive = dayList.some(x => x.status === 'pending');
-                            const hasTt = timetable.some((t: any) => dayMatchesWeekday(t.dayOfWeek, cell.weekday));
                             let dot = '';
                             if (anyP && anyA) dot = 'bg-amber-500';
                             else if (anyP) dot = 'bg-emerald-500';
                             else if (anyA) dot = 'bg-rose-500';
                             else if (anyLive) dot = 'bg-indigo-500';
-                            else if (hasTt) dot = 'bg-[#7C4DEF]/40';
 
                             return (
                               <button
@@ -726,8 +697,8 @@ export default function StudentCrmDrawer({
                         <div className="text-xs font-bold border-b border-[#E5DACE]/70 dark:border-[#343434] pb-2">
                           {selectedDateObj.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}
                         </div>
-                        {selectedDayEntries.length === 0 && selectedDayTimetable.length === 0 ? (
-                          <p className="text-xs text-[#625F58] py-6 text-center">No attendance or classes on this date.</p>
+                        {selectedDayEntries.length === 0 ? (
+                          <p className="text-xs text-[#625F58] py-6 text-center">No attendance logged on this date.</p>
                         ) : (
                           <div className="space-y-2 max-h-56 overflow-y-auto">
                             {selectedDayEntries.map((entry: any) => (
@@ -755,29 +726,6 @@ export default function StudentCrmDrawer({
                                 </span>
                               </div>
                             ))}
-                            {selectedDayTimetable
-                              .filter(
-                                (slot: any) =>
-                                  !selectedDayEntries.some(
-                                    (e: any) => String(e.subject || '').toLowerCase() === String(slot.subject || '').toLowerCase()
-                                  )
-                              )
-                              .map((slot: any) => (
-                                <div
-                                  key={slot.id}
-                                  className="p-2.5 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] flex items-center justify-between gap-2 text-xs"
-                                >
-                                  <div>
-                                    <p className="font-bold">{slot.subject}</p>
-                                    <p className="text-[10px] text-[#625F58]">
-                                      {slot.startTime} - {slot.endTime} • {slot.teacherName || 'Faculty'}
-                                    </p>
-                                  </div>
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#F0EFEC] text-[#625F58]">
-                                    Scheduled
-                                  </span>
-                                </div>
-                              ))}
                           </div>
                         )}
                       </div>

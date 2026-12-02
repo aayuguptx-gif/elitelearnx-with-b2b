@@ -1577,17 +1577,15 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(targetUser.id, incomingToken);
-      if (activeSession) {
-        if (req.body?.forceLogin) {
-          serverDb.revokeUserSessions(targetUser.id);
-        } else {
-          return res.status(403).json({
-            success: false,
-            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-            alreadyLoggedIn: true
-          });
-        }
+      if (req.body?.forceLogin) {
+        serverDb.revokeUserSessions(targetUser.id);
+      } else if (activeSession) {
+        return res.status(403).json({
+          success: false,
+          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+          alreadyLoggedIn: true
+        });
       }
 
       const sessionPair = serverDb.issueSessionPair(targetUser.id, { tokenPrefix: 'inst-sess-' });

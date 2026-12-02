@@ -138,6 +138,7 @@ export default function InstitutePortalView({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [isAlreadyLoggedIn, setIsAlreadyLoggedIn] = useState(false);
+  const [memberLoginLoading, setMemberLoginLoading] = useState(false);
 
   // Context state
   const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
@@ -1233,8 +1234,15 @@ export default function InstitutePortalView({
 
   const handleMemberLogin = async (e?: React.FormEvent, forceLogin = false) => {
     if (e) e.preventDefault();
+    if (memberLoginLoading) return;
+    setMemberLoginLoading(true);
     setErrorMsg('');
     try {
+      try {
+        localStorage.removeItem('token');
+        localStorage.removeItem('refresh_token');
+        localStorage.removeItem('token_expires_at');
+      } catch (_) {}
       const res = await apiFetch('/api/institute/login', {
         method: 'POST',
         body: JSON.stringify({
@@ -1270,6 +1278,8 @@ export default function InstitutePortalView({
       await loadMyContext(res.member?.instituteId);
     } catch (err: any) {
       setErrorMsg(err.message);
+    } finally {
+      setMemberLoginLoading(false);
     }
   };
 
@@ -3663,6 +3673,7 @@ export default function InstitutePortalView({
     notifySuccess,
     isAlreadyLoggedIn,
     setIsAlreadyLoggedIn,
+    memberLoginLoading,
     handleForceLogin,
     handleRegisterInstitute,
     handleMemberLogin,

@@ -23,6 +23,7 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
     onNavigateHome,
     errorMsg,
     isAlreadyLoggedIn,
+    memberLoginLoading,
     handleForceLogin,
     isPlatformAdmin,
     setIsPlatformAdmin,
@@ -696,18 +697,20 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
                   <button
                     type="button"
                     onClick={handleForceLogin}
-                    className="w-full py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition"
+                    disabled={Boolean(memberLoginLoading)}
+                    className="w-full py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition disabled:opacity-60"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Logout Other Device & Login Here</span>
+                    {memberLoginLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
+                    <span>{memberLoginLoading ? 'Logging out other device...' : 'Logout Other Device & Login Here'}</span>
                   </button>
                 )}
 
                 <button
                   type="submit"
-                  className="w-full py-3 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer"
+                  disabled={Boolean(memberLoginLoading)}
+                  className="w-full py-3 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer disabled:opacity-60"
                 >
-                  Sign In to Institute Portal
+                  {memberLoginLoading ? 'Signing In...' : 'Sign In to Institute Portal'}
                 </button>
               </form>
             )}

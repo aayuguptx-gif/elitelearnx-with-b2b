@@ -440,10 +440,9 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
             </button>
           </div>
 
-          {/* STUDENT CALENDAR + TIMETABLE + SUBJECT/DATE ATTENDANCE REPORT */}
+          {/* STUDENT ATTENDANCE CALENDAR + SUBJECT/DATE ATTENDANCE REPORT */}
           <StudentCalendarAttendancePanel
             instituteId={selectedInstituteId}
-            timetable={studentPortalData.timetable || []}
             refreshKey={attendanceRefreshKey}
             themePrimary={themePrimary}
             onOpenAttendanceModal={() => setShowAttendanceModal(true)}

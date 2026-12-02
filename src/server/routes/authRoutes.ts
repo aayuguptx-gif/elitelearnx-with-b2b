@@ -771,16 +771,14 @@ app.post("/api/auth/login", async (req, res) => {
     await serverDb.refreshSessionsFromSupabase();
     const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
     const activeSession = serverDb.getActiveSession(instUser.id, incomingToken);
-    if (activeSession) {
-      if (req.body?.forceLogin) {
-        serverDb.revokeUserSessions(instUser.id);
-      } else {
-        return res.status(403).json({
-          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-          alreadyLoggedIn: true
-        });
-      }
+    if (req.body?.forceLogin) {
+      serverDb.revokeUserSessions(instUser.id);
+    } else if (activeSession) {
+      return res.status(403).json({
+        error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+        errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+        alreadyLoggedIn: true
+      });
     }
 
     const sessionPair = serverDb.issueSessionPair(instUser.id, { tokenPrefix: 'inst-sess-' });
@@ -870,16 +868,14 @@ app.post("/api/auth/login", async (req, res) => {
       await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(directorUser.id, incomingToken);
-      if (activeSession) {
-        if (req.body?.forceLogin) {
-          serverDb.revokeUserSessions(directorUser.id);
-        } else {
-          return res.status(403).json({
-            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-            alreadyLoggedIn: true
-          });
-        }
+      if (req.body?.forceLogin) {
+        serverDb.revokeUserSessions(directorUser.id);
+      } else if (activeSession) {
+        return res.status(403).json({
+          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+          alreadyLoggedIn: true
+        });
       }
 
       const sessionPair = serverDb.issueSessionPair(directorUser.id, { tokenPrefix: 'inst-sess-' });
@@ -1040,16 +1036,14 @@ app.post("/api/auth/login", async (req, res) => {
       await serverDb.refreshSessionsFromSupabase();
       const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
       const activeSession = serverDb.getActiveSession(userObj.id, incomingToken);
-      if (activeSession) {
-        if (req.body?.forceLogin) {
-          serverDb.revokeUserSessions(userObj.id);
-        } else {
-          return res.status(403).json({
-            error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-            errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-            alreadyLoggedIn: true
-          });
-        }
+      if (req.body?.forceLogin) {
+        serverDb.revokeUserSessions(userObj.id);
+      } else if (activeSession) {
+        return res.status(403).json({
+          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+          alreadyLoggedIn: true
+        });
       }
 
       const sessionPair = serverDb.issueSessionPair(userObj.id);
@@ -1126,16 +1120,14 @@ app.post("/api/auth/login", async (req, res) => {
     await serverDb.refreshSessionsFromSupabase();
     const incomingToken = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() || undefined;
     const activeSession = serverDb.getActiveSession(user.id, incomingToken);
-    if (activeSession) {
-      if (req.body?.forceLogin) {
-        serverDb.revokeUserSessions(user.id);
-      } else {
-        return res.status(403).json({
-          error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
-          errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
-          alreadyLoggedIn: true
-        });
-      }
+    if (req.body?.forceLogin) {
+      serverDb.revokeUserSessions(user.id);
+    } else if (activeSession) {
+      return res.status(403).json({
+        error: "Access Denied: This account is already logged in on another device. Please logout from that device first or click 'Logout Other Device & Login Here'.",
+        errorCode: "ACCOUNT_ALREADY_LOGGED_IN",
+        alreadyLoggedIn: true
+      });
     }
 
     const sessionPair = serverDb.issueSessionPair(user.id);

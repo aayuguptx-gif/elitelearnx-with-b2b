@@ -1042,8 +1042,12 @@ export default function App() {
     if (authLoading) return;
     setAuthLoading(true);
     setAuthError('');
-    setIsAlreadyLoggedIn(false);
     try {
+      try {
+        localStorage.removeItem('token');
+        localStorage.removeItem('refresh_token');
+        localStorage.removeItem('token_expires_at');
+      } catch (_) {}
       const pendingRoom = extractMasterQuizRoomCode();
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -1052,6 +1056,7 @@ export default function App() {
       });
       const data = await res.json();
       if (res.ok) {
+        setIsAlreadyLoggedIn(false);
         localStorage.setItem('token', data.token);
         if (data.refreshToken) localStorage.setItem('refresh_token', data.refreshToken);
         if (data.expiresAt) localStorage.setItem('token_expires_at', String(data.expiresAt));
@@ -1068,6 +1073,7 @@ export default function App() {
         if (isB2b) {
           localStorage.setItem('elite_portal_mode', 'b2b');
           if (data.instituteMember) {
+            try { localStorage.setItem('elite_institute_member', JSON.stringify(data.instituteMember)); } catch (_) {}
             setInstituteMember(data.instituteMember);
           }
           window.history.replaceState({}, '', '/institute');
@@ -1367,10 +1373,10 @@ export default function App() {
                     type="button"
                     onClick={handleForceLogin}
                     disabled={authLoading}
-                    className="w-full mt-2 py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition"
+                    className="w-full mt-2 py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition disabled:opacity-60"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Logout Other Device & Login Here</span>
+                    {authLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
+                    <span>{authLoading ? 'Logging out other device...' : 'Logout Other Device & Login Here'}</span>
                   </button>
                 )}
 
@@ -1706,10 +1712,10 @@ export default function App() {
                   type="button"
                   onClick={handleForceLogin}
                   disabled={authLoading}
-                  className="w-full mt-2 py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition"
+                  className="w-full mt-2 py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition disabled:opacity-60"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>Logout Other Device & Login Here</span>
+                  {authLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LogOut className="w-3.5 h-3.5" />}
+                  <span>{authLoading ? 'Logging out other device...' : 'Logout Other Device & Login Here'}</span>
                 </button>
               )}
 
