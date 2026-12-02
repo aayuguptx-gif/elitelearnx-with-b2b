@@ -789,6 +789,25 @@ export default function InstitutePortalView({
     } catch (e) {}
   }, []);
 
+  // Portal Usage Telemetry Heartbeat for Institute Teachers & Admins
+  useEffect(() => {
+    const role = dashboardData?.effectiveRole;
+    if (!selectedInstituteId || !dashboardData || role === 'institute_student') return;
+    const sendBeat = (deltaMinutes: number) => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      apiFetch(`/api/institute/${selectedInstituteId}/crm/heartbeat`, {
+        method: 'POST',
+        body: JSON.stringify({ deltaMinutes })
+      }).catch(() => {});
+    };
+    const initialTimer = setTimeout(() => sendBeat(1), 30_000);
+    const interval = setInterval(() => sendBeat(2), 120_000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [selectedInstituteId, dashboardData?.effectiveRole, Boolean(dashboardData)]);
+
   const handleStudentStartExamRef = React.useRef<((exam: any) => Promise<void>) | undefined>(undefined);
   const handleStudentSubmitExamRef = React.useRef<(() => Promise<void>) | undefined>(undefined);
 

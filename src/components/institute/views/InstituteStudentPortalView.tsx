@@ -116,6 +116,24 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
   const [todayAttendanceRecord, setTodayAttendanceRecord] = React.useState<any>(null);
   const [attendanceRefreshKey, setAttendanceRefreshKey] = React.useState<number>(0);
 
+  // Portal Usage Telemetry Heartbeat for Student CRM (last login & avg daily usage time)
+  React.useEffect(() => {
+    if (!selectedInstituteId || effectiveRole !== 'institute_student') return;
+    const sendBeat = (deltaMinutes: number) => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      apiFetch(`/api/institute/${selectedInstituteId}/crm/heartbeat`, {
+        method: 'POST',
+        body: JSON.stringify({ deltaMinutes })
+      }).catch(() => {});
+    };
+    const initialTimer = setTimeout(() => sendBeat(1), 30_000);
+    const interval = setInterval(() => sendBeat(2), 120_000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [selectedInstituteId, effectiveRole]);
+
   // ==========================================================================
   // DEDICATED INSTITUTE STUDENT PORTAL VIEW (PART J)
   // ==========================================================================

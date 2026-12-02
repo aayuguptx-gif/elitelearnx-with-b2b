@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Layers,
   FolderKanban,
@@ -9,10 +9,42 @@ import {
   Folder as FolderIcon,
   Users,
   ClipboardList,
-  Trash2
+  Trash2,
+  Search,
+  Phone,
+  Mail,
+  Clock,
+  UserPlus,
+  Upload,
+  SlidersHorizontal
 } from 'lucide-react';
 import { type InstitutePortalContext } from '../portalTypes';
 import { EmptyStateCard } from '../EmptyStateCard';
+import StudentCrmDrawer from '../crm/StudentCrmDrawer';
+import TeacherCrmDrawer from '../crm/TeacherCrmDrawer';
+
+function formatAvgPortalTime(member: any): string {
+  const total = Number(member?.totalPortalMinutes || 0);
+  const days = Array.isArray(member?.activePortalDays) ? member.activePortalDays.length : 0;
+  const avg = days > 0 ? Math.round(total / days) : total;
+  if (avg <= 0) return '0m/day';
+  if (avg < 60) return `${avg}m/day`;
+  const h = Math.floor(avg / 60);
+  const r = avg % 60;
+  return r > 0 ? `${h}h ${r}m/day` : `${h}h/day`;
+}
+
+function formatCrmLastLogin(iso: string | undefined): string {
+  if (!iso) return 'Never logged in';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Never logged in';
+  const diffMin = Math.round((Date.now() - d.getTime()) / 60000);
+  if (diffMin < 2) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
 
 
 export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePortalContext }) {
@@ -22,10 +54,18 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
     currentStudentRate,
     setErrorMsg,
     dashboardData,
+    selectedInstituteId,
+    loadInstituteDashboard,
+    apiFetch,
+    themePrimary,
     activeTab,
     setActiveTab,
     stuName,
     setStuName,
+    stuEmail,
+    setStuEmail,
+    stuPhone,
+    setStuPhone,
     stuEnrollmentRef,
     setStuEnrollmentRef,
     stuBatchId,
@@ -40,6 +80,8 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
     setTchName,
     tchEmail,
     setTchEmail,
+    tchPhone,
+    setTchPhone,
     tchBatchIds,
     setTchBatchIds,
     tchFolderIds,
@@ -69,6 +111,20 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
     handleToggleBatchStatus,
     handleLoadExamReport
   } = ctx;
+
+  // CRM UI State
+  const [crmStudentMemberId, setCrmStudentMemberId] = useState<string | null>(null);
+  const [crmTeacherMemberId, setCrmTeacherMemberId] = useState<string | null>(null);
+  const [showEnrollPanel, setShowEnrollPanel] = useState<boolean>(false);
+  const [showBulkPanel, setShowBulkPanel] = useState<boolean>(false);
+  const [showAddTeacherPanel, setShowAddTeacherPanel] = useState<boolean>(false);
+
+  const [studentSearch, setStudentSearch] = useState<string>('');
+  const [studentBatchFilter, setStudentBatchFilter] = useState<string>('all');
+  const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
+
+  const [teacherSearch, setTeacherSearch] = useState<string>('');
+  const [teacherBatchFilter, setTeacherBatchFilter] = useState<string>('all');
 
   return (
     <>
@@ -482,13 +538,51 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
         )}
 
         {/* TAB 2: STUDENTS */}
+        {/* TAB 2: STUDENTS CRM */}
         {activeTab === 'students' && (
-          <div className="space-y-6">
-            <h2 className="text-lg font-bold">
-              {effectiveRole === 'teacher'
-                ? 'Enrolled Students in Assigned Batches'
-                : 'Student Enrollment & Lifecycle Management'}
-            </h2>
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-[#171613] dark:text-white">
+                  {effectiveRole === 'teacher'
+                    ? 'Assigned Batch Students CRM'
+                    : 'Student CRM & Lifecycle Management'}
+                </h2>
+                <p className="text-xs text-[#625F58] dark:text-[#A19D95]">
+                  Manage student &amp; parent details, inspect test reports, individual attendance calendars, and portal activity
+                </p>
+              </div>
+              {effectiveRole !== 'teacher' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowEnrollPanel(v => !v);
+                      setShowBulkPanel(false);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      showEnrollPanel
+                        ? 'bg-[#6337D6] text-white'
+                        : 'bg-[#7C4DEF] hover:bg-[#6337D6] text-white shadow-xs'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{showEnrollPanel ? 'Hide Enroll Form' : 'Enroll Student'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowBulkPanel(v => !v);
+                      setShowEnrollPanel(false);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] hover:border-[#7C4DEF] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#7C4DEF]" />
+                    <span>{showBulkPanel ? 'Hide Bulk Import' : 'Bulk CSV Import'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             {effectiveRole !== 'teacher' && lastIssuedCredentials && (
               <div className="p-4 rounded-2xl bg-[#E9DFFF] border border-[#7C4DEF]/40 text-xs space-y-1">
@@ -502,605 +596,876 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
               </div>
             )}
 
-            {effectiveRole !== 'teacher' && (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {/* Single Student Form */}
-                <form
-                  onSubmit={handleAddStudent}
-                  className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4 text-xs"
-                >
+            {effectiveRole !== 'teacher' && (showEnrollPanel || (dashboardData.students || []).length === 0) && (
+              <form
+                onSubmit={handleAddStudent}
+                className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4 text-xs shadow-xs"
+              >
+                <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold">Enroll Individual Student</h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block font-semibold uppercase text-[10px] mb-1">
-                        Student Full Name *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={stuName}
-                        onChange={e => setStuName(e.target.value)}
-                        placeholder="Aarav Sharma"
-                        className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-semibold uppercase text-[10px] mb-1 flex items-center justify-between">
-                        <span>Batch Assignment *</span>
-                        <span className="text-[10px] font-bold text-[#7C4DEF] dark:text-[#C3B1FF] lowercase">(compulsory)</span>
-                      </label>
-                      <select
-                        required
-                        value={stuBatchId}
-                        onChange={e => setStuBatchId(e.target.value)}
-                        className={`w-full rounded-xl border ${!stuBatchId ? 'border-amber-400 dark:border-amber-600 bg-amber-50/20 dark:bg-amber-950/20' : 'border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222]'} px-3 py-2 outline-none font-medium`}
-                      >
-                        <option value="">-- Select Batch (Compulsory) --</option>
-                        {(dashboardData.batches || [])
-                          .filter((b: any) => b.status === 'active' || b.status === 'forming')
-                          .map((b: any) => (
-                            <option key={b.id} value={b.id}>
-                              {b.name} ({b.courseOrSubject}) — {b.status === 'active' ? 'Active' : `Forming (${(b.studentIds || []).length}/${b.effectiveMinStudents || 20} students)`}
-                            </option>
-                          ))}
-                      </select>
-                      {(dashboardData.batches || []).filter((b: any) => b.status === 'active' || b.status === 'forming').length === 0 && (
-                        <p className="text-[10px] text-rose-600 dark:text-rose-400 font-semibold mt-1">
-                          ⚠️ No batches available. Please create a batch first in Batches tab before enrolling students.
-                        </p>
-                      )}
-                    </div>
-                    <div>
-                      <label className="block font-semibold uppercase text-[10px] mb-1">
-                        Plan Duration (₹{currentStudentRate}/mo)
-                      </label>
-                      <select
-                        value={stuPlanMonths}
-                        onChange={e => setStuPlanMonths(Number(e.target.value) as any)}
-                        className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
-                      >
-                        <option value={3}>3 Months (₹{currentStudentRate * 3})</option>
-                        <option value={6}>6 Months (₹{currentStudentRate * 6})</option>
-                        <option value={9}>9 Months (₹{currentStudentRate * 9})</option>
-                        <option value={12}>12 Months (₹{currentStudentRate * 12})</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block font-semibold uppercase text-[10px] mb-1">
-                        Enrollment / Roll Ref (Optional)
-                      </label>
-                      <input
-                        type="text"
-                        value={stuEnrollmentRef}
-                        onChange={e => setStuEnrollmentRef(e.target.value)}
-                        placeholder="ROLL-2026-01"
-                        className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
-                    <button
-                      type="submit"
-                      disabled={!stuBatchId}
-                      className="px-5 py-2.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      Generate Student ID & Allocate Plan
-                    </button>
-                    <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
-                      Temporary Password: <strong className="text-[#7C4DEF] dark:text-[#C3B1FF] font-mono">{defaultStudentPass || 'Auto-generated secure random password'}</strong> (must change on 1st login)
-                    </p>
-                  </div>
-                </form>
-
-                {/* Bulk Student Import with Preview */}
-                <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3 text-xs">
-                  <h3 className="text-sm font-bold">Bulk Student Import (Validate & Preview First)</h3>
-                  <div className="p-2.5 rounded-xl bg-[#FAF8F5] dark:bg-[#202020] border border-[#E5DACE] dark:border-[#383838] flex items-center justify-between">
-                    <span className="text-[11px] font-semibold text-[#625F58] dark:text-[#A19D95]">
-                      Target Batch for Import:
-                    </span>
-                    {stuBatchId ? (
-                      <span className="text-[11px] font-bold text-[#7C4DEF] dark:text-[#C3B1FF]">
-                        {dashboardData.batches?.find((b: any) => b.id === stuBatchId)?.name || 'Selected Batch'}
-                      </span>
-                    ) : (
-                      <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
-                        ⚠️ Select a batch in Batch Assignment first (Compulsory)
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-[#625F58]">
-                    Format per line: <code>Name, RollRef, Email(optional), Phone(optional), Months(3/6/9/12)</code>
-                  </p>
-                  <textarea
-                    rows={4}
-                    value={bulkCsvText}
-                    onChange={e => setBulkCsvText(e.target.value)}
-                    placeholder={'Priya Patel, ROLL-101, , 9876543210, 6\nRohan Verma, ROLL-102, , 9876543211, 3'}
-                    className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white p-3 font-mono text-[11px] outline-none"
-                  />
-                  <div className="flex items-center gap-2">
+                  {(dashboardData.students || []).length > 0 && (
                     <button
                       type="button"
-                      onClick={handleBulkPreview}
-                      className="px-4 py-2 rounded-xl bg-[#F0EFEC] hover:bg-[#E5DACE] font-semibold cursor-pointer"
+                      onClick={() => setShowEnrollPanel(false)}
+                      className="text-[11px] font-semibold text-[#625F58] hover:underline cursor-pointer"
                     >
-                      Validate & Preview Import
+                      Close
                     </button>
-                    {bulkPreviewResult && bulkPreviewResult.validCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleBulkCommit}
-                        className="px-4 py-2 rounded-xl bg-[#7C4DEF] text-white font-bold cursor-pointer"
-                      >
-                        Commit {bulkPreviewResult.validCount} Valid Students (₹
-                        {bulkPreviewResult.totalCostInr})
-                      </button>
-                    )}
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Student Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={stuName}
+                      onChange={e => setStuName(e.target.value)}
+                      placeholder="Aarav Sharma"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
+                    />
                   </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1 flex items-center justify-between">
+                      <span>Batch Assignment *</span>
+                      <span className="text-[10px] font-bold text-[#7C4DEF] dark:text-[#C3B1FF] lowercase">(compulsory)</span>
+                    </label>
+                    <select
+                      required
+                      value={stuBatchId}
+                      onChange={e => setStuBatchId(e.target.value)}
+                      className={`w-full rounded-xl border ${!stuBatchId ? 'border-amber-400 dark:border-amber-600 bg-amber-50/20 dark:bg-amber-950/20' : 'border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222]'} px-3 py-2 outline-none font-medium`}
+                    >
+                      <option value="">-- Select Batch (Compulsory) --</option>
+                      {(dashboardData.batches || [])
+                        .filter((b: any) => b.status === 'active' || b.status === 'forming')
+                        .map((b: any) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name} ({b.courseOrSubject}) — {b.status === 'active' ? 'Active' : `Forming (${(b.studentIds || []).length}/${b.effectiveMinStudents || 20})`}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Plan Duration (₹{currentStudentRate}/mo)
+                    </label>
+                    <select
+                      value={stuPlanMonths}
+                      onChange={e => setStuPlanMonths(Number(e.target.value) as any)}
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
+                    >
+                      <option value={3}>3 Months (₹{currentStudentRate * 3})</option>
+                      <option value={6}>6 Months (₹{currentStudentRate * 6})</option>
+                      <option value={9}>9 Months (₹{currentStudentRate * 9})</option>
+                      <option value={12}>12 Months (₹{currentStudentRate * 12})</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Student Email (Optional)
+                    </label>
+                    <input
+                      type="email"
+                      value={stuEmail}
+                      onChange={e => setStuEmail(e.target.value)}
+                      placeholder="student@email.com"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Student Phone (Optional)
+                    </label>
+                    <input
+                      type="tel"
+                      value={stuPhone}
+                      onChange={e => setStuPhone(e.target.value)}
+                      placeholder="+91 98765 43210"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Enrollment / Roll Ref (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={stuEnrollmentRef}
+                      onChange={e => setStuEnrollmentRef(e.target.value)}
+                      placeholder="ROLL-2026-01"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3 py-2 outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={!stuBatchId}
+                    className="px-5 py-2.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Generate Student ID &amp; Allocate Plan
+                  </button>
+                  <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                    Temp Password: <strong className="text-[#7C4DEF] dark:text-[#C3B1FF] font-mono">{defaultStudentPass || 'Auto-generated'}</strong> • Parent contacts can be managed in <strong>Manage CRM</strong>
+                  </p>
+                </div>
+              </form>
+            )}
+
+            {effectiveRole !== 'teacher' && showBulkPanel && (
+              <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3 text-xs shadow-xs">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold">Bulk Student Import (Validate &amp; Preview First)</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowBulkPanel(false)}
+                    className="text-[11px] font-semibold text-[#625F58] hover:underline cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">Target Batch *</label>
+                    <select
+                      value={stuBatchId}
+                      onChange={e => setStuBatchId(e.target.value)}
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] px-3 py-2 outline-none"
+                    >
+                      <option value="">-- Select Target Batch --</option>
+                      {(dashboardData.batches || [])
+                        .filter((b: any) => b.status === 'active' || b.status === 'forming')
+                        .map((b: any) => (
+                          <option key={b.id} value={b.id}>{b.name}</option>
+                        ))}
+                    </select>
+                  </div>
+                  <div className="flex items-end">
+                    <p className="text-[11px] text-[#625F58]">
+                      Format: <code>Name, RollRef, Email, Phone, Months(3/6/9/12)</code>
+                    </p>
+                  </div>
+                </div>
+                <textarea
+                  rows={4}
+                  value={bulkCsvText}
+                  onChange={e => setBulkCsvText(e.target.value)}
+                  placeholder={'Priya Patel, ROLL-101, priya@mail.com, 9876543210, 6\nRohan Verma, ROLL-102, , 9876543211, 3'}
+                  className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white p-3 font-mono text-[11px] outline-none"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleBulkPreview}
+                    className="px-4 py-2 rounded-xl bg-[#F0EFEC] hover:bg-[#E5DACE] font-semibold cursor-pointer"
+                  >
+                    Validate &amp; Preview Import
+                  </button>
+                  {bulkPreviewResult && bulkPreviewResult.validCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleBulkCommit}
+                      className="px-4 py-2 rounded-xl bg-[#7C4DEF] text-white font-bold cursor-pointer"
+                    >
+                      Commit {bulkPreviewResult.validCount} Valid Students (₹{bulkPreviewResult.totalCostInr})
+                    </button>
+                  )}
                 </div>
               </div>
             )}
 
-            {/* Student Roster Table */}
-            <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3">
-              <h3 className="text-sm font-bold">
-                {effectiveRole === 'teacher'
-                  ? `Assigned Batch Students (${(dashboardData.students || []).length})`
-                  : `Enrolled Students (${(dashboardData.students || []).length})`}
-              </h3>
-              {(dashboardData.students || []).length === 0 ? (
-                <EmptyStateCard
-                  icon={Users}
-                  title="No Students Enrolled Yet"
-                  description={
-                    (dashboardData.batches || []).length === 0
-                      ? 'Create a batch first, then enroll individual students or import a CSV roster.'
-                      : 'Use the enrollment form or Bulk CSV Import above to add your first students.'
+            {/* Student CRM Directory */}
+            <div className="p-4 sm:p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4">
+              {(() => {
+                const allStudents = dashboardData.students || [];
+                const filteredStudents = allStudents.filter((s: any) => {
+                  if (studentStatusFilter !== 'all' && s.status !== studentStatusFilter) return false;
+                  if (studentBatchFilter !== 'all') {
+                    const inBatch =
+                      (s.batchIds || []).includes(studentBatchFilter) ||
+                      (dashboardData.batches || []).some(
+                        (b: any) => b.id === studentBatchFilter && (b.studentIds || []).includes(s.userId)
+                      );
+                    if (!inBatch) return false;
                   }
-                  actionLabel={(dashboardData.batches || []).length === 0 ? 'Create a Batch First' : undefined}
-                  onAction={(dashboardData.batches || []).length === 0 ? () => setActiveTab('batches') : undefined}
-                />
-              ) : (
-              <>
-              {/* Mobile Card View (< md) */}
-              <div className="md:hidden space-y-2.5">
-                {(dashboardData.students || []).map((s: any) => {
-                  const studentBatches = (dashboardData.batches || []).filter((b: any) =>
-                    (s.batchIds || []).includes(b.id) || (b.studentIds || []).includes(s.userId)
-                  );
-                  return (
-                    <div key={s.id} className="p-3.5 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] space-y-2 text-xs">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="font-bold text-[#171613] truncate">{s.name}</p>
-                          <p className="font-mono text-[11px] text-[#7C4DEF] truncate">{s.loginId}</p>
-                        </div>
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
-                            s.status === 'active'
-                              ? 'bg-[#DCEDE2] text-[#065F46]'
-                              : 'bg-[#FBE8E6] text-[#B42318]'
-                          }`}
-                        >
-                          {s.status}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-[#625F58]">
-                        Plan: {s.planDurationMonths || 3}m • Exp:{' '}
-                        {s.planExpiryDate ? new Date(s.planExpiryDate).toLocaleDateString() : '-'}
-                      </p>
-                      {effectiveRole !== 'teacher' ? (
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                          {s.status === 'active' ? (
-                            <button
-                              type="button"
-                              onClick={() => handleStudentLifecycle(s.id, 'suspend')}
-                              className="px-2.5 py-1 rounded bg-[#FBE8E6] text-[#B42318] text-[10px] font-semibold cursor-pointer"
-                            >
-                              Suspend
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleStudentLifecycle(s.id, 'reactivate')}
-                              className="px-2.5 py-1 rounded bg-[#DCEDE2] text-[#065F46] text-[10px] font-semibold cursor-pointer"
-                            >
-                              Reactivate
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleStudentLifecycle(s.id, 'renew_plan', { renewMonths: 3 })}
-                            className="px-2.5 py-1 rounded bg-[#E9DFFF] text-[#7C4DEF] text-[10px] font-semibold cursor-pointer"
-                          >
-                            +3M Renew
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setResetPasswordModal({
-                                memberId: s.id,
-                                name: s.name,
-                                loginId: s.loginId,
-                                role: 'student'
-                              })
-                            }
-                            className="px-2.5 py-1 rounded bg-[#F0EFEC] dark:bg-[#2A2A2A] text-[#171613] dark:text-white text-[10px] font-semibold cursor-pointer"
-                          >
-                            Reset Pass
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteStudent(s)}
-                            className="px-2.5 py-1 rounded bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-[#B42318] dark:text-rose-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1"
-                            title="Permanently Delete Student"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            <span>Delete</span>
-                          </button>
-                        </div>
-                      ) : (
-                        <p className="text-[11px] font-semibold text-[#7C4DEF]">
-                          Batch: {studentBatches.length > 0 ? studentBatches.map((b: any) => b.name).join(', ') : 'Assigned Batch'}
-                        </p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                  if (studentSearch.trim()) {
+                    const q = studentSearch.trim().toLowerCase();
+                    const hit =
+                      s.name?.toLowerCase().includes(q) ||
+                      s.loginId?.toLowerCase().includes(q) ||
+                      s.email?.toLowerCase().includes(q) ||
+                      s.phone?.toLowerCase().includes(q) ||
+                      s.parentPhone?.toLowerCase().includes(q) ||
+                      s.parentEmail?.toLowerCase().includes(q);
+                    if (!hit) return false;
+                  }
+                  return true;
+                });
 
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[#E5DACE] text-[10px] uppercase text-[#625F58]">
-                      <th className="py-2 pr-3">Name</th>
-                      <th className="py-2 pr-3">Institute Login ID</th>
-                      <th className="py-2 pr-3">Plan & Expiry</th>
-                      <th className="py-2 pr-3">Status</th>
-                      <th className="py-2">
-                        {effectiveRole === 'teacher' ? 'Assigned Batch' : 'Lifecycle Actions'}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E5DACE]">
-                    {(dashboardData.students || []).map((s: any) => (
-                      <tr key={s.id}>
-                        <td className="py-2.5 pr-3 font-semibold">{s.name}</td>
-                        <td className="py-2.5 pr-3 font-mono text-[#7C4DEF]">{s.loginId}</td>
-                        <td className="py-2.5 pr-3 text-[11px]">
-                          {s.planDurationMonths || 3}m • Exp:{' '}
-                          {s.planExpiryDate ? new Date(s.planExpiryDate).toLocaleDateString() : '-'}
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                              s.status === 'active'
-                                ? 'bg-[#DCEDE2] text-[#065F46]'
-                                : 'bg-[#FBE8E6] text-[#B42318]'
-                            }`}
-                          >
-                            {s.status}
-                          </span>
-                        </td>
-                        {effectiveRole !== 'teacher' ? (
-                          <td className="py-2.5 flex items-center gap-1.5">
-                            {s.status === 'active' ? (
-                              <button
-                                type="button"
-                                onClick={() => handleStudentLifecycle(s.id, 'suspend')}
-                                className="px-2 py-1 rounded bg-[#FBE8E6] text-[#B42318] text-[10px] font-semibold cursor-pointer"
+                return (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <h3 className="text-sm font-bold">
+                        {effectiveRole === 'teacher'
+                          ? `Assigned Batch Students (${filteredStudents.length}/${allStudents.length})`
+                          : `Student Directory (${filteredStudents.length}/${allStudents.length})`}
+                      </h3>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative flex-1 sm:w-56 min-w-[160px]">
+                          <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#A19D95]" />
+                          <input
+                            type="text"
+                            value={studentSearch}
+                            onChange={e => setStudentSearch(e.target.value)}
+                            placeholder="Search name, ID, email, phone..."
+                            className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] text-xs outline-none"
+                          />
+                        </div>
+                        <select
+                          value={studentBatchFilter}
+                          onChange={e => setStudentBatchFilter(e.target.value)}
+                          className="px-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] text-xs outline-none"
+                        >
+                          <option value="all">All Batches</option>
+                          {(dashboardData.batches || []).map((b: any) => (
+                            <option key={b.id} value={b.id}>{b.name}</option>
+                          ))}
+                        </select>
+                        <select
+                          value={studentStatusFilter}
+                          onChange={e => setStudentStatusFilter(e.target.value as any)}
+                          className="px-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] text-xs outline-none"
+                        >
+                          <option value="all">All Status</option>
+                          <option value="active">Active</option>
+                          <option value="suspended">Suspended</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {allStudents.length === 0 ? (
+                      <EmptyStateCard
+                        icon={Users}
+                        title="No Students Enrolled Yet"
+                        description={
+                          (dashboardData.batches || []).length === 0
+                            ? 'Create a batch first, then enroll individual students or import a CSV roster.'
+                            : 'Use Enroll Student or Bulk CSV Import above to add your first students.'
+                        }
+                        actionLabel={(dashboardData.batches || []).length === 0 ? 'Create a Batch First' : undefined}
+                        onAction={(dashboardData.batches || []).length === 0 ? () => setActiveTab('batches') : undefined}
+                      />
+                    ) : filteredStudents.length === 0 ? (
+                      <p className="text-xs text-[#625F58] py-8 text-center">No students match the active filters.</p>
+                    ) : (
+                      <>
+                        {/* Mobile Cards */}
+                        <div className="md:hidden space-y-2.5">
+                          {filteredStudents.map((s: any) => {
+                            const studentBatches = (dashboardData.batches || []).filter(
+                              (b: any) => (s.batchIds || []).includes(b.id) || (b.studentIds || []).includes(s.userId)
+                            );
+                            return (
+                              <div
+                                key={s.id}
+                                className="p-3.5 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] space-y-2.5 text-xs"
                               >
-                                Suspend
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleStudentLifecycle(s.id, 'reactivate')}
-                                className="px-2 py-1 rounded bg-[#DCEDE2] text-[#065F46] text-[10px] font-semibold cursor-pointer"
-                              >
-                                Reactivate
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleStudentLifecycle(s.id, 'renew_plan', { renewMonths: 3 })
-                              }
-                              className="px-2 py-1 rounded bg-[#E9DFFF] text-[#7C4DEF] text-[10px] font-semibold cursor-pointer"
-                            >
-                              +3M Renew
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setResetPasswordModal({
-                                  memberId: s.id,
-                                  name: s.name,
-                                  loginId: s.loginId,
-                                  role: 'student'
-                                })
-                              }
-                              className="px-2 py-1 rounded bg-[#F0EFEC] dark:bg-[#2A2A2A] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-[#171613] dark:text-white text-[10px] font-semibold cursor-pointer transition-colors"
-                            >
-                              Reset Pass
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteStudent(s)}
-                              className="px-2 py-1 rounded bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-[#B42318] dark:text-rose-300 text-[10px] font-semibold cursor-pointer transition-colors inline-flex items-center gap-1"
-                              title="Permanently Delete Student"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              <span>Delete</span>
-                            </button>
-                          </td>
-                        ) : (
-                          <td className="py-2.5 text-[11px] font-semibold text-[#7C4DEF]">
-                            {(() => {
-                              const studentBatches = (dashboardData.batches || []).filter((b: any) =>
-                                (s.batchIds || []).includes(b.id) || (b.studentIds || []).includes(s.userId)
-                              );
-                              return studentBatches.length > 0
-                                ? studentBatches.map((b: any) => b.name).join(', ')
-                                : 'Assigned Batch';
-                            })()}
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              </>
-              )}
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="font-bold text-[#171613] dark:text-white truncate">{s.name}</p>
+                                    <p className="font-mono text-[11px] text-[#7C4DEF] truncate">{s.loginId}</p>
+                                    {s.email && <p className="text-[11px] text-[#625F58] truncate">{s.email}</p>}
+                                  </div>
+                                  <span
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                                      s.status === 'active'
+                                        ? 'bg-[#DCEDE2] text-[#065F46]'
+                                        : 'bg-[#FBE8E6] text-[#B42318]'
+                                    }`}
+                                  >
+                                    {s.status}
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap gap-1.5">
+                                  {studentBatches.map((b: any) => (
+                                    <span key={b.id} className="px-2 py-0.5 rounded bg-[#E9DFFF] text-[#7C4DEF] text-[10px] font-semibold">
+                                      {b.name}
+                                    </span>
+                                  ))}
+                                  <span className="px-2 py-0.5 rounded bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] text-[10px] text-[#625F58]">
+                                    Avg: {formatAvgPortalTime(s)} • {formatCrmLastLogin(s.lastLoginAt)}
+                                  </span>
+                                </div>
+
+                                {(s.phone || s.parentPhone || s.parentEmail) && (
+                                  <div className="text-[11px] text-[#625F58] space-y-0.5">
+                                    {s.phone && <p>Student: {s.phone}</p>}
+                                    {(s.parentPhone || s.parentEmail) && (
+                                      <p>Parent: {s.parentPhone || '-'} {s.parentEmail ? `• ${s.parentEmail}` : ''}</p>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setCrmStudentMemberId(s.id)}
+                                    className="px-3 py-1.5 rounded-lg bg-[#7C4DEF] text-white text-[11px] font-bold cursor-pointer inline-flex items-center gap-1.5"
+                                  >
+                                    <SlidersHorizontal className="w-3 h-3" />
+                                    <span>Manage CRM</span>
+                                  </button>
+                                  {effectiveRole !== 'teacher' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleStudentLifecycle(s.id, s.status === 'active' ? 'suspend' : 'reactivate')}
+                                        className={`px-2.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer ${
+                                          s.status === 'active' ? 'bg-[#FBE8E6] text-[#B42318]' : 'bg-[#DCEDE2] text-[#065F46]'
+                                        }`}
+                                      >
+                                        {s.status === 'active' ? 'Suspend' : 'Reactivate'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setResetPasswordModal({
+                                            memberId: s.id,
+                                            name: s.name,
+                                            loginId: s.loginId,
+                                            role: 'student'
+                                          })
+                                        }
+                                        className="px-2.5 py-1.5 rounded-lg bg-[#F0EFEC] dark:bg-[#2A2A2A] text-[10px] font-semibold cursor-pointer"
+                                      >
+                                        Reset Pass
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteStudent(s)}
+                                        className="px-2.5 py-1.5 rounded-lg bg-[#FBE8E6] text-[#B42318] text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                        <span>Delete</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Desktop CRM Table */}
+                        <div className="hidden md:block overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-[#E5DACE] dark:border-[#2E2E2E] text-[10px] uppercase text-[#625F58]">
+                                <th className="py-2.5 pr-3">Student &amp; Email</th>
+                                <th className="py-2.5 pr-3">Phone &amp; Parent</th>
+                                <th className="py-2.5 pr-3">Batch(es)</th>
+                                <th className="py-2.5 pr-3">Portal Usage &amp; Last Login</th>
+                                <th className="py-2.5 pr-3">Status</th>
+                                <th className="py-2.5 text-right">CRM &amp; Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#E5DACE] dark:divide-[#2E2E2E]">
+                              {filteredStudents.map((s: any) => {
+                                const studentBatches = (dashboardData.batches || []).filter(
+                                  (b: any) => (s.batchIds || []).includes(b.id) || (b.studentIds || []).includes(s.userId)
+                                );
+                                return (
+                                  <tr key={s.id} className="hover:bg-[#FCF8F5] dark:hover:bg-[#242424]/60">
+                                    <td className="py-3 pr-3">
+                                      <div className="font-bold text-[#171613] dark:text-white">{s.name}</div>
+                                      <div className="font-mono text-[11px] text-[#7C4DEF]">{s.loginId}</div>
+                                      {s.email && (
+                                        <div className="text-[11px] text-[#625F58] truncate max-w-[200px]">{s.email}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-3 pr-3 text-[11px] text-[#625F58]">
+                                      <div className="flex items-center gap-1">
+                                        <Phone className="w-3 h-3 shrink-0" />
+                                        <span>{s.phone || 'Not set'}</span>
+                                      </div>
+                                      {(s.parentPhone || s.parentEmail) && (
+                                        <div className="text-[10px] text-[#7C4DEF] dark:text-[#C3B1FF] mt-0.5 truncate max-w-[190px]">
+                                          Parent: {s.parentPhone || s.parentEmail}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-3 pr-3">
+                                      <div className="flex flex-wrap gap-1 max-w-[170px]">
+                                        {studentBatches.length > 0 ? (
+                                          studentBatches.map((b: any) => (
+                                            <span key={b.id} className="px-2 py-0.5 rounded bg-[#E9DFFF] dark:bg-[#7C4DEF]/25 text-[#7C4DEF] dark:text-[#C3B1FF] text-[10px] font-semibold">
+                                              {b.name}
+                                            </span>
+                                          ))
+                                        ) : (
+                                          <span className="text-[11px] text-[#625F58]">Unassigned</span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="py-3 pr-3 text-[11px]">
+                                      <div className="font-semibold text-[#171613] dark:text-white flex items-center gap-1">
+                                        <Clock className="w-3 h-3 text-[#7C4DEF]" />
+                                        <span>{formatAvgPortalTime(s)}</span>
+                                      </div>
+                                      <div className="text-[10px] text-[#625F58] mt-0.5">
+                                        Login: {formatCrmLastLogin(s.lastLoginAt)}
+                                      </div>
+                                    </td>
+                                    <td className="py-3 pr-3">
+                                      <span
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                          s.status === 'active'
+                                            ? 'bg-[#DCEDE2] text-[#065F46]'
+                                            : 'bg-[#FBE8E6] text-[#B42318]'
+                                        }`}
+                                      >
+                                        {s.status}
+                                      </span>
+                                    </td>
+                                    <td className="py-3 text-right">
+                                      <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                                        <button
+                                          type="button"
+                                          onClick={() => setCrmStudentMemberId(s.id)}
+                                          className="px-2.5 py-1 rounded-lg bg-[#7C4DEF] hover:bg-[#6337D6] text-white text-[10px] font-bold cursor-pointer inline-flex items-center gap-1 shadow-2xs"
+                                        >
+                                          <SlidersHorizontal className="w-3 h-3" />
+                                          <span>Manage CRM</span>
+                                        </button>
+                                        {effectiveRole !== 'teacher' && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleStudentLifecycle(s.id, s.status === 'active' ? 'suspend' : 'reactivate')}
+                                              className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                                                s.status === 'active' ? 'bg-[#FBE8E6] text-[#B42318]' : 'bg-[#DCEDE2] text-[#065F46]'
+                                              }`}
+                                            >
+                                              {s.status === 'active' ? 'Suspend' : 'Reactivate'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleStudentLifecycle(s.id, 'renew_plan', { renewMonths: 3 })}
+                                              className="px-2 py-1 rounded bg-[#E9DFFF] text-[#7C4DEF] text-[10px] font-semibold cursor-pointer"
+                                            >
+                                              +3M
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setResetPasswordModal({
+                                                  memberId: s.id,
+                                                  name: s.name,
+                                                  loginId: s.loginId,
+                                                  role: 'student'
+                                                })
+                                              }
+                                              className="px-2 py-1 rounded bg-[#F0EFEC] dark:bg-[#2A2A2A] text-[10px] font-semibold cursor-pointer"
+                                              title="Reset Password"
+                                            >
+                                              Pass
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteStudent(s)}
+                                              className="p-1.5 rounded bg-[#FBE8E6] hover:bg-rose-200 text-[#B42318] cursor-pointer"
+                                              title="Permanently Delete Student"
+                                            >
+                                              <Trash2 className="h-3 w-3" />
+                                            </button>
+                                          </>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
         )}
 
-        {/* TAB 3: TEACHERS */}
+        {/* TAB 3: TEACHERS CRM */}
         {activeTab === 'teachers' && (
-          <div className="space-y-6">
-            <h2 className="text-lg font-bold">Faculty & Teacher Management</h2>
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold">Faculty &amp; Teacher CRM</h2>
+                <p className="text-xs text-[#625F58] dark:text-[#A19D95]">
+                  Manage faculty metadata, assigned batches, academic folders created, notes shared, and tests created
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddTeacherPanel(v => !v)}
+                className="px-3.5 py-2 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer self-start sm:self-auto shadow-xs"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{showAddTeacherPanel ? 'Hide Add Teacher' : 'Add Teacher'}</span>
+              </button>
+            </div>
+
             {lastTeacherCredentials && (
               <div className="p-4 rounded-2xl bg-[#E9DFFF] dark:bg-[#7C4DEF]/20 border border-[#7C4DEF]/40 text-xs text-[#171613] dark:text-white">
                 Teacher Login ID: <strong>{lastTeacherCredentials.loginId}</strong> | Password:{' '}
                 <strong className="font-mono">{lastTeacherCredentials.password || lastTeacherCredentials.temporaryPassword || defaultTeacherPass}</strong>
               </div>
             )}
-            <form
-              onSubmit={handleAddTeacher}
-              className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4 text-xs"
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block font-semibold uppercase text-[10px] mb-1">
-                    Teacher Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={tchName}
-                    onChange={e => setTchName(e.target.value)}
-                    placeholder="Dr. Rajesh Koothrappali"
-                    className="w-full rounded-xl border border-[#E5DACE] dark:border-[#3B372F] bg-[#FFFCF7] dark:bg-[#252525] px-3 py-2 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold uppercase text-[10px] mb-1">
-                    Teacher Email *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={tchEmail}
-                    onChange={e => setTchEmail(e.target.value)}
-                    placeholder="faculty@institute.edu"
-                    className="w-full rounded-xl border border-[#E5DACE] dark:border-[#3B372F] bg-[#FFFCF7] dark:bg-[#252525] px-3 py-2 outline-none"
-                  />
-                </div>
-              </div>
 
-              {/* Assign Batches Section */}
-              <div className="space-y-1.5 pt-1">
-                <label className="block font-semibold uppercase text-[10px] text-[#625F58] dark:text-[#A19D95]">
-                  Assign Batches to Teacher (Select one or multiple)
-                </label>
-                {(dashboardData.batches || []).length === 0 ? (
-                  <p className="text-[11px] text-[#A8A499] italic">No batches created yet. You can assign batches later.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {(dashboardData.batches || []).map((b: any) => {
-                      const isSelected = tchBatchIds.includes(b.id);
-                      return (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => {
-                            if (isSelected) {
-                              setTchBatchIds(tchBatchIds.filter(id => id !== b.id));
-                            } else {
-                              setTchBatchIds([...tchBatchIds, b.id]);
-                            }
-                          }}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-all flex items-center gap-1.5 ${
-                            isSelected
-                              ? 'bg-[#E9DFFF] dark:bg-[#7C4DEF]/30 border-[#7C4DEF] text-[#7C4DEF] dark:text-[#C3B1FF]'
-                              : 'bg-[#FFFCF7] dark:bg-[#252525] border-[#E5DACE] dark:border-[#3B372F] text-[#625F58] dark:text-[#A19D95]'
-                          }`}
-                        >
-                          <span>{isSelected ? '✓' : '+'}</span>
-                          <span>{b.name}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Assign Subject Folders Section */}
-              <div className="space-y-1.5 pt-1">
-                <label className="block font-semibold uppercase text-[10px] text-[#625F58] dark:text-[#A19D95]">
-                  Assign Subject Folders to Teacher (Notes will be strictly saved into these folders)
-                </label>
-                {(dashboardData.folders || []).length === 0 ? (
-                  <p className="text-[11px] text-[#A8A499] italic">No folders created yet. Please create subject folders in Content Library first.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {(dashboardData.folders || []).map((f: any) => {
-                      const isSelected = tchFolderIds.includes(f.id);
-                      return (
-                        <button
-                          key={f.id}
-                          type="button"
-                          onClick={() => {
-                            if (isSelected) {
-                              setTchFolderIds(tchFolderIds.filter(id => id !== f.id));
-                            } else {
-                              setTchFolderIds([...tchFolderIds, f.id]);
-                            }
-                          }}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-all flex items-center gap-1.5 ${
-                            isSelected
-                              ? 'bg-[#DCEDE2] dark:bg-emerald-950/40 border-emerald-500 text-[#065F46] dark:text-emerald-300'
-                              : 'bg-[#FFFCF7] dark:bg-[#252525] border-[#E5DACE] dark:border-[#3B372F] text-[#625F58] dark:text-[#A19D95]'
-                          }`}
-                        >
-                          <FolderIcon className="h-3 w-3" />
-                          <span>{isSelected ? '✓' : '+'}</span>
-                          <span>{f.name} ({f.subject || 'General'})</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[#E5DACE] dark:border-[#2E2E2E]">
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6839DC] text-white font-bold cursor-pointer transition-colors shadow-2xs"
-                >
-                  Add Teacher Account
-                </button>
-                <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
-                  Temporary Password: <strong className="text-[#7C4DEF] dark:text-[#C3B1FF] font-mono">{defaultTeacherPass || 'Auto-generated secure random password'}</strong> (must change on 1st login)
-                </p>
-              </div>
-            </form>
-
-            <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3">
-              <h3 className="text-sm font-bold text-[#171613] dark:text-white">Authorized Teachers ({(dashboardData.teachers || []).length})</h3>
-              {(dashboardData.teachers || []).length === 0 ? (
-                <p className="text-xs text-[#625F58] dark:text-[#A19D95]">No faculty members added yet.</p>
-              ) : (
-                <div className="space-y-2">
-                  {(dashboardData.teachers || []).map((t: any) => (
-                    <div
-                      key={t.id}
-                      className="p-3.5 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#33312B] flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
+            {(showAddTeacherPanel || (dashboardData.teachers || []).length === 0) && (
+              <form
+                onSubmit={handleAddTeacher}
+                className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4 text-xs shadow-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold">Add New Faculty Member</h3>
+                  {(dashboardData.teachers || []).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAddTeacherPanel(false)}
+                      className="text-[11px] font-semibold text-[#625F58] hover:underline cursor-pointer"
                     >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <p className="font-bold text-[#171613] dark:text-white">{t.name}</p>
-                          <span className="font-mono text-[#7C4DEF] dark:text-[#C3B1FF] font-bold text-xs bg-[#7C4DEF]/10 dark:bg-[#7C4DEF]/20 px-2 py-0.5 rounded-md">
-                            {t.loginId}
-                          </span>
-                        </div>
-                        <a href={`mailto:${t.email}`} className="text-[11px] text-[#625F58] dark:text-[#A19D95] hover:text-[#7C4DEF] hover:underline" title={`Email ${t.email}`}>{t.email}</a>
+                      Close
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Teacher Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={tchName}
+                      onChange={e => setTchName(e.target.value)}
+                      placeholder="Dr. Rajesh Koothrappali"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#3B372F] bg-[#FFFCF7] dark:bg-[#252525] px-3 py-2 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Teacher Email *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={tchEmail}
+                      onChange={e => setTchEmail(e.target.value)}
+                      placeholder="faculty@institute.edu"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#3B372F] bg-[#FFFCF7] dark:bg-[#252525] px-3 py-2 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold uppercase text-[10px] mb-1">
+                      Phone Number (Optional)
+                    </label>
+                    <input
+                      type="tel"
+                      value={tchPhone}
+                      onChange={e => setTchPhone(e.target.value)}
+                      placeholder="+91 98765 43210"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#3B372F] bg-[#FFFCF7] dark:bg-[#252525] px-3 py-2 outline-none"
+                    />
+                  </div>
+                </div>
 
-                        {/* Assigned Batches and Folders Badges */}
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                          <span className="text-[10px] font-bold uppercase text-[#625F58] dark:text-[#A19D95]">
-                            Batches:
-                          </span>
-                          {t.batchIds && t.batchIds.length > 0 ? (
-                            t.batchIds.map((bId: string) => {
-                              const b = (dashboardData.batches || []).find((bat: any) => bat.id === bId);
-                              return (
-                                <span
-                                  key={bId}
-                                  className="px-2 py-0.5 rounded-md bg-[#E9DFFF] dark:bg-[#7C4DEF]/30 text-[#7C4DEF] dark:text-[#C3B1FF] text-[10px] font-semibold"
-                                >
-                                  {b?.name || bId}
-                                </span>
-                              );
-                            })
-                          ) : (
-                            <span className="text-[10px] text-[#A8A499] italic">None</span>
-                          )}
-
-                          <span className="text-[#E5DACE] dark:text-[#3B372F] mx-1">|</span>
-
-                          <span className="text-[10px] font-bold uppercase text-[#625F58] dark:text-[#A19D95]">
-                            Folders:
-                          </span>
-                          {t.folderIds && t.folderIds.length > 0 ? (
-                            t.folderIds.map((fId: string) => {
-                              const f = (dashboardData.folders || []).find((fld: any) => fld.id === fId);
-                              return (
-                                <span
-                                  key={fId}
-                                  className="px-2 py-0.5 rounded-md bg-[#DCEDE2] dark:bg-emerald-950/40 text-[#065F46] dark:text-emerald-300 text-[10px] font-semibold flex items-center gap-1"
-                                >
-                                  <FolderIcon className="h-2.5 w-2.5" />
-                                  <span>{f?.name || fId}</span>
-                                </span>
-                              );
-                            })
-                          ) : (
-                            <span className="text-[10px] text-[#A8A499] italic">None</span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAssignTeacherModal({
-                              memberId: t.id,
-                              name: t.name,
-                              loginId: t.loginId,
-                              batchIds: Array.isArray(t.batchIds) ? [...t.batchIds] : [],
-                              folderIds: Array.isArray(t.folderIds) ? [...t.folderIds] : []
-                            })
-                          }
-                          className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#1E1E1E] hover:bg-[#F0EFEC] dark:hover:bg-[#333333] border border-[#E5DACE] dark:border-[#3B372F] text-[#7C4DEF] dark:text-[#C3B1FF] text-[11px] font-bold cursor-pointer transition-colors shadow-2xs flex items-center gap-1.5"
-                        >
-                          <Layers className="h-3 w-3" />
-                          <span>Assign Batches & Folders</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setResetPasswordModal({
-                              memberId: t.id,
-                              name: t.name,
-                              loginId: t.loginId,
-                              role: 'teacher'
-                            })
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-[#FFFFFF] dark:bg-[#1E1E1E] hover:bg-[#F0EFEC] dark:hover:bg-[#333333] border border-[#E5DACE] dark:border-[#3B372F] text-[#171613] dark:text-white text-[11px] font-semibold cursor-pointer transition-colors shadow-2xs"
-                        >
-                          Reset Pass
-                        </button>
-                        {effectiveRole !== 'teacher' && (
+                {/* Assign Batches Section */}
+                <div className="space-y-1.5 pt-1">
+                  <label className="block font-semibold uppercase text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                    Assign Batches to Teacher
+                  </label>
+                  {(dashboardData.batches || []).length === 0 ? (
+                    <p className="text-[11px] text-[#A8A499] italic">No batches created yet.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {(dashboardData.batches || []).map((b: any) => {
+                        const isSelected = tchBatchIds.includes(b.id);
+                        return (
                           <button
+                            key={b.id}
                             type="button"
-                            onClick={() => handleDeleteTeacher(t)}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 border border-rose-200 dark:border-rose-900/60 text-[#B42318] dark:text-rose-300 text-[11px] font-semibold cursor-pointer transition-colors shadow-2xs inline-flex items-center gap-1"
-                            title="Permanently Delete Teacher"
+                            onClick={() =>
+                              setTchBatchIds(
+                                isSelected ? tchBatchIds.filter(id => id !== b.id) : [...tchBatchIds, b.id]
+                              )
+                            }
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-all flex items-center gap-1.5 ${
+                              isSelected
+                                ? 'bg-[#E9DFFF] dark:bg-[#7C4DEF]/30 border-[#7C4DEF] text-[#7C4DEF] dark:text-[#C3B1FF]'
+                                : 'bg-[#FFFCF7] dark:bg-[#252525] border-[#E5DACE] dark:border-[#3B372F] text-[#625F58] dark:text-[#A19D95]'
+                            }`}
                           >
-                            <Trash2 className="h-3 w-3" />
-                            <span>Delete</span>
+                            <span>{isSelected ? '✓' : '+'}</span>
+                            <span>{b.name}</span>
                           </button>
-                        )}
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Assign Subject Folders Section */}
+                <div className="space-y-1.5 pt-1">
+                  <label className="block font-semibold uppercase text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                    Assign Subject Folders to Teacher
+                  </label>
+                  {(dashboardData.folders || []).length === 0 ? (
+                    <p className="text-[11px] text-[#A8A499] italic">No folders created yet.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {(dashboardData.folders || []).map((f: any) => {
+                        const isSelected = tchFolderIds.includes(f.id);
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() =>
+                              setTchFolderIds(
+                                isSelected ? tchFolderIds.filter(id => id !== f.id) : [...tchFolderIds, f.id]
+                              )
+                            }
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-all flex items-center gap-1.5 ${
+                              isSelected
+                                ? 'bg-[#DCEDE2] dark:bg-emerald-950/40 border-emerald-500 text-[#065F46] dark:text-emerald-300'
+                                : 'bg-[#FFFCF7] dark:bg-[#252525] border-[#E5DACE] dark:border-[#3B372F] text-[#625F58] dark:text-[#A19D95]'
+                            }`}
+                          >
+                            <FolderIcon className="h-3 w-3" />
+                            <span>{isSelected ? '✓' : '+'}</span>
+                            <span>{f.name} ({f.subject || 'General'})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[#E5DACE] dark:border-[#2E2E2E]">
+                  <button
+                    type="submit"
+                    className="px-5 py-2.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6839DC] text-white font-bold cursor-pointer transition-colors shadow-2xs"
+                  >
+                    Add Teacher Account
+                  </button>
+                  <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                    Temporary Password: <strong className="text-[#7C4DEF] dark:text-[#C3B1FF] font-mono">{defaultTeacherPass || 'Auto-generated'}</strong>
+                  </p>
+                </div>
+              </form>
+            )}
+
+            {/* Teacher CRM Directory */}
+            <div className="p-4 sm:p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4">
+              {(() => {
+                const allTeachers = dashboardData.teachers || [];
+                const filteredTeachers = allTeachers.filter((t: any) => {
+                  if (teacherBatchFilter !== 'all' && !(t.batchIds || []).includes(teacherBatchFilter)) {
+                    return false;
+                  }
+                  if (teacherSearch.trim()) {
+                    const q = teacherSearch.trim().toLowerCase();
+                    const hit =
+                      t.name?.toLowerCase().includes(q) ||
+                      t.loginId?.toLowerCase().includes(q) ||
+                      t.email?.toLowerCase().includes(q) ||
+                      t.phone?.toLowerCase().includes(q) ||
+                      t.specialization?.toLowerCase().includes(q);
+                    if (!hit) return false;
+                  }
+                  return true;
+                });
+
+                return (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <h3 className="text-sm font-bold text-[#171613] dark:text-white">
+                        Faculty Directory ({filteredTeachers.length}/{allTeachers.length})
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative flex-1 sm:w-56 min-w-[160px]">
+                          <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#A19D95]" />
+                          <input
+                            type="text"
+                            value={teacherSearch}
+                            onChange={e => setTeacherSearch(e.target.value)}
+                            placeholder="Search faculty, email, subject..."
+                            className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] text-xs outline-none"
+                          />
+                        </div>
+                        <select
+                          value={teacherBatchFilter}
+                          onChange={e => setTeacherBatchFilter(e.target.value)}
+                          className="px-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] text-xs outline-none"
+                        >
+                          <option value="all">All Batches</option>
+                          {(dashboardData.batches || []).map((b: any) => (
+                            <option key={b.id} value={b.id}>{b.name}</option>
+                          ))}
+                        </select>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+
+                    {allTeachers.length === 0 ? (
+                      <p className="text-xs text-[#625F58] dark:text-[#A19D95] py-6 text-center">No faculty members added yet.</p>
+                    ) : filteredTeachers.length === 0 ? (
+                      <p className="text-xs text-[#625F58] dark:text-[#A19D95] py-6 text-center">No faculty members match the active filters.</p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {filteredTeachers.map((t: any) => (
+                          <div
+                            key={t.id}
+                            className="p-3.5 sm:p-4 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#33312B] flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-bold text-sm text-[#171613] dark:text-white">{t.name}</p>
+                                <span className="font-mono text-[#7C4DEF] dark:text-[#C3B1FF] font-bold text-[11px] bg-[#7C4DEF]/10 dark:bg-[#7C4DEF]/20 px-2 py-0.5 rounded-md">
+                                  {t.loginId}
+                                </span>
+                                {t.specialization && (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-100/80 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 text-[10px] font-semibold">
+                                    {t.specialization}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                                <span className="inline-flex items-center gap-1">
+                                  <Mail className="w-3 h-3" />
+                                  {t.email}
+                                </span>
+                                {t.phone && (
+                                  <span className="inline-flex items-center gap-1">
+                                    <Phone className="w-3 h-3" />
+                                    {t.phone}
+                                  </span>
+                                )}
+                                <span className="inline-flex items-center gap-1">
+                                  <Clock className="w-3 h-3 text-[#7C4DEF]" />
+                                  {formatAvgPortalTime(t)} • Login: {formatCrmLastLogin(t.lastLoginAt)}
+                                </span>
+                              </div>
+
+                              {/* Assigned Batches and Folders Badges */}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <span className="text-[10px] font-bold uppercase text-[#625F58] dark:text-[#A19D95]">
+                                  Batches:
+                                </span>
+                                {t.batchIds && t.batchIds.length > 0 ? (
+                                  t.batchIds.map((bId: string) => {
+                                    const b = (dashboardData.batches || []).find((bat: any) => bat.id === bId);
+                                    return (
+                                      <span
+                                        key={bId}
+                                        className="px-2 py-0.5 rounded-md bg-[#E9DFFF] dark:bg-[#7C4DEF]/30 text-[#7C4DEF] dark:text-[#C3B1FF] text-[10px] font-semibold"
+                                      >
+                                        {b?.name || bId}
+                                      </span>
+                                    );
+                                  })
+                                ) : (
+                                  <span className="text-[10px] text-[#A8A499] italic">None</span>
+                                )}
+
+                                <span className="text-[#E5DACE] dark:text-[#3B372F] mx-1">|</span>
+
+                                <span className="text-[10px] font-bold uppercase text-[#625F58] dark:text-[#A19D95]">
+                                  Folders:
+                                </span>
+                                {t.folderIds && t.folderIds.length > 0 ? (
+                                  t.folderIds.map((fId: string) => {
+                                    const f = (dashboardData.folders || []).find((fld: any) => fld.id === fId);
+                                    return (
+                                      <span
+                                        key={fId}
+                                        className="px-2 py-0.5 rounded-md bg-[#DCEDE2] dark:bg-emerald-950/40 text-[#065F46] dark:text-emerald-300 text-[10px] font-semibold flex items-center gap-1"
+                                      >
+                                        <FolderIcon className="h-2.5 w-2.5" />
+                                        <span>{f?.name || fId}</span>
+                                      </span>
+                                    );
+                                  })
+                                ) : (
+                                  <span className="text-[10px] text-[#A8A499] italic">None</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setCrmTeacherMemberId(t.id)}
+                                className="px-3 py-1.5 rounded-lg bg-[#7C4DEF] hover:bg-[#6337D6] text-white text-[11px] font-bold cursor-pointer inline-flex items-center gap-1.5 shadow-2xs"
+                              >
+                                <SlidersHorizontal className="w-3 h-3" />
+                                <span>Teacher CRM</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAssignTeacherModal({
+                                    memberId: t.id,
+                                    name: t.name,
+                                    loginId: t.loginId,
+                                    batchIds: Array.isArray(t.batchIds) ? [...t.batchIds] : [],
+                                    folderIds: Array.isArray(t.folderIds) ? [...t.folderIds] : []
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1E1E1E] hover:bg-[#F0EFEC] dark:hover:bg-[#333333] border border-[#E5DACE] dark:border-[#3B372F] text-[#7C4DEF] dark:text-[#C3B1FF] text-[11px] font-semibold cursor-pointer flex items-center gap-1"
+                              >
+                                <Layers className="h-3 w-3" />
+                                <span>Assign</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setResetPasswordModal({
+                                    memberId: t.id,
+                                    name: t.name,
+                                    loginId: t.loginId,
+                                    role: 'teacher'
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-[#FFFFFF] dark:bg-[#1E1E1E] hover:bg-[#F0EFEC] dark:hover:bg-[#333333] border border-[#E5DACE] dark:border-[#3B372F] text-[#171613] dark:text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Pass
+                              </button>
+                              {effectiveRole !== 'teacher' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTeacher(t)}
+                                  className="p-1.5 rounded-lg bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 text-[#B42318] dark:text-rose-300 cursor-pointer"
+                                  title="Permanently Delete Teacher"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -1269,7 +1634,35 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
         )}
 
         {/* TAB 5: CONTENT LIBRARY & SHARED CONTENT ENGINE */}
-        {/* TAB 5: CONTENT LIBRARY & SHARED CONTENT ENGINE */}
+        {crmStudentMemberId && selectedInstituteId && (
+          <StudentCrmDrawer
+            instituteId={selectedInstituteId}
+            studentMemberId={crmStudentMemberId}
+            allBatches={dashboardData?.batches || []}
+            effectiveRole={effectiveRole}
+            themePrimary={themePrimary}
+            apiFetch={apiFetch}
+            onClose={() => setCrmStudentMemberId(null)}
+            onSaved={() => {
+              loadInstituteDashboard(selectedInstituteId);
+            }}
+          />
+        )}
+
+        {crmTeacherMemberId && selectedInstituteId && (
+          <TeacherCrmDrawer
+            instituteId={selectedInstituteId}
+            teacherMemberId={crmTeacherMemberId}
+            allBatches={dashboardData?.batches || []}
+            allFolders={dashboardData?.folders || []}
+            themePrimary={themePrimary}
+            apiFetch={apiFetch}
+            onClose={() => setCrmTeacherMemberId(null)}
+            onSaved={() => {
+              loadInstituteDashboard(selectedInstituteId);
+            }}
+          />
+        )}
     </>
   );
 }

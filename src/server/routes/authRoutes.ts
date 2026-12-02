@@ -784,7 +784,11 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     const sessionPair = serverDb.issueSessionPair(instUser.id, { tokenPrefix: 'inst-sess-' });
-    await serverDb.flushCriticalSync();
+    instituteStore.recordMemberLogin(matchedInstMember.id, matchedInstMember.instituteId);
+    await Promise.all([
+      serverDb.flushCriticalSync(),
+      instituteStore.flushMemberCrmMetaOnly()
+    ]);
     const enriched = await enrichUser(instUser);
     return res.json({
       token: sessionPair.token,

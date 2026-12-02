@@ -3656,6 +3656,8 @@ var InstituteDataStore = class {
     this.pendingFlushAfterActive = false;
     this.attendanceFlushPromise = null;
     this.pendingAttendanceFlushAfterActive = false;
+    this.crmMetaFlushPromise = null;
+    this.pendingCrmMetaFlushAfterActive = false;
     this.pendingResetFaceMemberIds = /* @__PURE__ */ new Set();
     this.pendingDeletedInstituteIds = /* @__PURE__ */ new Set();
     this.hydratedFromSupabase = false;
@@ -4961,6 +4963,8 @@ var InstituteDataStore = class {
               m.faceEnrolledAt = profile.faceEnrolledAt || m.faceEnrolledAt;
             }
           }
+        } else if (row.key === "institute_member_crm_meta") {
+          this.mergeCrmMetaMapIntoMembers(parsed);
         } else if (row.key === "institute_attendance_state") {
           const sessions2 = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
           const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
@@ -5032,7 +5036,8 @@ var InstituteDataStore = class {
         client.from("system_configs").select("*").in("key", [
           "institute_system_settings",
           "institute_face_profiles",
-          "institute_attendance_state"
+          "institute_attendance_state",
+          "institute_member_crm_meta"
         ])
       ]);
       this.applyHydratedSystemConfigs(sysConfigRes?.data);
@@ -5297,7 +5302,8 @@ var InstituteDataStore = class {
         client.from("system_configs").select("*").in("key", [
           "institute_system_settings",
           "institute_face_profiles",
-          "institute_attendance_state"
+          "institute_attendance_state",
+          "institute_member_crm_meta"
         ])
       ]);
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
@@ -5610,6 +5616,188 @@ var InstituteDataStore = class {
     member.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     this.writeLocalDiskCache();
     return member;
+  }
+  mergeCrmMetaMapIntoMembers(byMemberId, overwriteMeta = false) {
+    if (!byMemberId || typeof byMemberId !== "object") return;
+    const byUserId = /* @__PURE__ */ new Map();
+    for (const meta of Object.values(byMemberId)) {
+      if (meta && typeof meta === "object" && meta.userId) {
+        byUserId.set(meta.userId, meta);
+      }
+    }
+    for (const m of this.data.members || []) {
+      const meta = byMemberId[m.id] || byUserId.get(m.userId);
+      if (!meta || typeof meta !== "object") continue;
+      if (meta.parentName !== void 0 && (overwriteMeta || !m.parentName)) m.parentName = meta.parentName;
+      if (meta.parentEmail !== void 0 && (overwriteMeta || !m.parentEmail)) m.parentEmail = meta.parentEmail;
+      if (meta.parentPhone !== void 0 && (overwriteMeta || !m.parentPhone)) m.parentPhone = meta.parentPhone;
+      if (meta.phone !== void 0 && (overwriteMeta || !m.phone)) m.phone = meta.phone;
+      if (meta.crmNotes !== void 0 && (overwriteMeta || !m.crmNotes)) m.crmNotes = meta.crmNotes;
+      if (meta.specialization !== void 0 && (overwriteMeta || !m.specialization)) m.specialization = meta.specialization;
+      if (meta.lastLoginAt) {
+        if (!m.lastLoginAt || new Date(meta.lastLoginAt).getTime() > new Date(m.lastLoginAt).getTime()) {
+          m.lastLoginAt = meta.lastLoginAt;
+        }
+      }
+      if (meta.lastPortalHeartbeatAt) {
+        if (!m.lastPortalHeartbeatAt || new Date(meta.lastPortalHeartbeatAt).getTime() > new Date(m.lastPortalHeartbeatAt).getTime()) {
+          m.lastPortalHeartbeatAt = meta.lastPortalHeartbeatAt;
+        }
+      }
+      const cloudMins = Number(meta.totalPortalMinutes || 0);
+      const localMins = Number(m.totalPortalMinutes || 0);
+      if (cloudMins > localMins) {
+        m.totalPortalMinutes = cloudMins;
+      }
+      const daySet = /* @__PURE__ */ new Set([
+        ...Array.isArray(m.activePortalDays) ? m.activePortalDays : [],
+        ...Array.isArray(meta.activePortalDays) ? meta.activePortalDays : []
+      ]);
+      if (daySet.size > 0) {
+        m.activePortalDays = Array.from(daySet).sort();
+      }
+    }
+  }
+  recordMemberLogin(memberIdOrUserId, instituteId) {
+    this.reloadIfChanged();
+    const member = (this.data.members || []).find(
+      (m) => m.status !== "deleted" && (!instituteId || m.instituteId === instituteId) && (m.id === memberIdOrUserId || m.userId === memberIdOrUserId)
+    );
+    if (!member) return null;
+    const now = /* @__PURE__ */ new Date();
+    const nowIso = now.toISOString();
+    const todayKey = nowIso.slice(0, 10);
+    member.lastLoginAt = nowIso;
+    const days = new Set(Array.isArray(member.activePortalDays) ? member.activePortalDays : []);
+    days.add(todayKey);
+    member.activePortalDays = Array.from(days).sort();
+    member.updatedAt = nowIso;
+    this.writeLocalDiskCache();
+    return member;
+  }
+  recordMemberPortalHeartbeat(memberIdOrUserId, instituteId, deltaMinutes = 2) {
+    this.reloadIfChanged();
+    const member = (this.data.members || []).find(
+      (m) => m.status !== "deleted" && m.instituteId === instituteId && (m.id === memberIdOrUserId || m.userId === memberIdOrUserId)
+    );
+    if (!member) return null;
+    const clamped = Math.max(1, Math.min(5, Math.round(Number(deltaMinutes) || 2)));
+    const now = /* @__PURE__ */ new Date();
+    const nowIso = now.toISOString();
+    const todayKey = nowIso.slice(0, 10);
+    member.totalPortalMinutes = Number(member.totalPortalMinutes || 0) + clamped;
+    member.lastPortalHeartbeatAt = nowIso;
+    if (!member.lastLoginAt) {
+      member.lastLoginAt = nowIso;
+    }
+    const days = new Set(Array.isArray(member.activePortalDays) ? member.activePortalDays : []);
+    days.add(todayKey);
+    member.activePortalDays = Array.from(days).sort();
+    this.writeLocalDiskCache();
+    return member;
+  }
+  async refreshMemberCrmMetaFromSupabase() {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      const { data: row, error } = await client.from("system_configs").select("value").eq("key", "institute_member_crm_meta").maybeSingle();
+      if (error || !row?.value) return;
+      const parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+      if (parsed && typeof parsed === "object") {
+        this.mergeCrmMetaMapIntoMembers(parsed, true);
+      }
+    } catch (err) {
+      console.warn("[InstituteStore] refreshMemberCrmMetaFromSupabase warning:", err?.message || err);
+    }
+  }
+  async flushMemberCrmMetaOnly(maxRetries = 2) {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    if (this.crmMetaFlushPromise) {
+      this.pendingCrmMetaFlushAfterActive = true;
+      await this.crmMetaFlushPromise;
+      return this.flushMemberCrmMetaOnly(maxRetries);
+    }
+    const executeFlush = async () => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const { data: existingRow, error: readErr } = await client.from("system_configs").select("value").eq("key", "institute_member_crm_meta").maybeSingle();
+          if (readErr) throw readErr;
+          let cloudMap = {};
+          if (existingRow?.value) {
+            const parsed = typeof existingRow.value === "string" ? JSON.parse(existingRow.value) : existingRow.value;
+            if (parsed && typeof parsed === "object") cloudMap = parsed;
+          }
+          const deletedIds = /* @__PURE__ */ new Set();
+          for (const m of this.data.members || []) {
+            if (m.status === "deleted" || this.pendingDeletedInstituteIds.has(m.instituteId)) {
+              deletedIds.add(m.id);
+            }
+          }
+          const merged = {};
+          for (const [id, meta] of Object.entries(cloudMap)) {
+            if (!deletedIds.has(id) && meta && typeof meta === "object") {
+              merged[id] = meta;
+            }
+          }
+          for (const m of this.data.members || []) {
+            if (m.status === "deleted" || this.pendingDeletedInstituteIds.has(m.instituteId)) continue;
+            const prev = merged[m.id] || {};
+            const daySet = /* @__PURE__ */ new Set([
+              ...Array.isArray(prev.activePortalDays) ? prev.activePortalDays : [],
+              ...Array.isArray(m.activePortalDays) ? m.activePortalDays : []
+            ]);
+            const newerLogin = prev.lastLoginAt && m.lastLoginAt ? new Date(prev.lastLoginAt).getTime() > new Date(m.lastLoginAt).getTime() ? prev.lastLoginAt : m.lastLoginAt : m.lastLoginAt || prev.lastLoginAt;
+            const newerHeartbeat = prev.lastPortalHeartbeatAt && m.lastPortalHeartbeatAt ? new Date(prev.lastPortalHeartbeatAt).getTime() > new Date(m.lastPortalHeartbeatAt).getTime() ? prev.lastPortalHeartbeatAt : m.lastPortalHeartbeatAt : m.lastPortalHeartbeatAt || prev.lastPortalHeartbeatAt;
+            merged[m.id] = {
+              userId: m.userId,
+              parentName: m.parentName ?? prev.parentName ?? "",
+              parentEmail: m.parentEmail ?? prev.parentEmail ?? "",
+              parentPhone: m.parentPhone ?? prev.parentPhone ?? "",
+              phone: m.phone ?? prev.phone ?? "",
+              crmNotes: m.crmNotes ?? prev.crmNotes ?? "",
+              specialization: m.specialization ?? prev.specialization ?? "",
+              lastLoginAt: newerLogin || void 0,
+              lastPortalHeartbeatAt: newerHeartbeat || void 0,
+              totalPortalMinutes: Math.max(Number(m.totalPortalMinutes || 0), Number(prev.totalPortalMinutes || 0)),
+              activePortalDays: Array.from(daySet).sort()
+            };
+          }
+          const { error: upsertErr } = await client.from("system_configs").upsert(
+            [
+              {
+                key: "institute_member_crm_meta",
+                value: JSON.stringify(merged),
+                updated_at: (/* @__PURE__ */ new Date()).toISOString()
+              }
+            ],
+            { onConflict: "key" }
+          );
+          if (upsertErr) throw upsertErr;
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err) {
+          if (attempt >= maxRetries) {
+            console.warn("[InstituteStore Sync] CRM meta flush failed:", err?.message || err);
+            return false;
+          }
+          await new Promise((r) => setTimeout(r, 120 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+    this.crmMetaFlushPromise = executeFlush();
+    try {
+      return await this.crmMetaFlushPromise;
+    } finally {
+      this.crmMetaFlushPromise = null;
+      if (this.pendingCrmMetaFlushAfterActive) {
+        this.pendingCrmMetaFlushAfterActive = false;
+        await this.flushMemberCrmMetaOnly(maxRetries).catch(() => false);
+      }
+    }
   }
 };
 var instituteStore = new InstituteDataStore();
@@ -8025,6 +8213,9 @@ function registerInstituteRoutes(app2, deps) {
         }
       }
       const sessionPair = serverDb2.issueSessionPair(targetUser.id, { tokenPrefix: "inst-sess-" });
+      if (matchedMember?.id) {
+        instituteStore.recordMemberLogin(matchedMember.id, matchedMember.instituteId);
+      }
       if (usersMutated) {
         await serverDb2.flushCriticalSync();
       } else {
@@ -8032,6 +8223,9 @@ function registerInstituteRoutes(app2, deps) {
       }
       if (membersMutated) {
         await instituteStore.flushCriticalSync();
+      }
+      if (matchedMember?.id) {
+        await instituteStore.flushMemberCrmMetaOnly();
       }
       const safeUser = sanitizeUserForClient(targetUser);
       const enrichedUser = {
@@ -8140,6 +8334,7 @@ function registerInstituteRoutes(app2, deps) {
     ]);
     if (!ctx) return;
     const { institute, effectiveRole, userId, member } = ctx;
+    await instituteStore.refreshMemberCrmMetaFromSupabase();
     const allMembers = instituteStore.getMembers().filter((m) => m.instituteId === institute.id && m.status !== "deleted");
     const globalBatches = instituteStore.getBatches();
     const allBatches = globalBatches.filter((b) => b.instituteId === institute.id);
@@ -8605,6 +8800,10 @@ function registerInstituteRoutes(app2, deps) {
         batchIds,
         email,
         phone,
+        parentName,
+        parentEmail,
+        parentPhone,
+        crmNotes,
         enrollmentRef,
         planDurationMonths = 3,
         planStartDate,
@@ -8624,7 +8823,33 @@ function registerInstituteRoutes(app2, deps) {
         createdByUserId: ctx.userId,
         idempotencyKey
       });
-      await Promise.all([serverDb2.flushCriticalSync(), instituteStore.flushCriticalSync()]);
+      if (!result.duplicate && result.member) {
+        let crmChanged = false;
+        if (parentName) {
+          result.member.parentName = String(parentName).trim();
+          crmChanged = true;
+        }
+        if (parentEmail) {
+          result.member.parentEmail = String(parentEmail).trim().toLowerCase();
+          crmChanged = true;
+        }
+        if (parentPhone) {
+          result.member.parentPhone = String(parentPhone).trim();
+          crmChanged = true;
+        }
+        if (crmNotes) {
+          result.member.crmNotes = String(crmNotes).trim();
+          crmChanged = true;
+        }
+        if (crmChanged) {
+          instituteStore.setMembers(instituteStore.getMembers());
+        }
+      }
+      await Promise.all([
+        serverDb2.flushCriticalSync(),
+        instituteStore.flushCriticalSync(),
+        instituteStore.flushMemberCrmMetaOnly()
+      ]);
       return res.json({
         success: true,
         duplicate: result.duplicate,
@@ -13550,6 +13775,482 @@ ${combinedContent}
       });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message || "Failed to fetch student history." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/crm/heartbeat", async (req, res) => {
+    try {
+      const { instituteId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      const deltaMinutes = Number(req.body?.deltaMinutes) || 2;
+      const targetId = ctx.member?.id || ctx.userId;
+      const updated = instituteStore.recordMemberPortalHeartbeat(targetId, instituteId, deltaMinutes);
+      if (updated) {
+        await instituteStore.flushMemberCrmMetaOnly();
+      }
+      const totalPortalMinutes = Number(updated?.totalPortalMinutes || 0);
+      const activeDaysCount = Array.isArray(updated?.activePortalDays) ? updated.activePortalDays.length : 0;
+      const avgDailyPortalMinutes = activeDaysCount > 0 ? Math.round(totalPortalMinutes / activeDaysCount) : totalPortalMinutes;
+      return res.json({
+        success: true,
+        totalPortalMinutes,
+        activeDaysCount,
+        avgDailyPortalMinutes,
+        lastLoginAt: updated?.lastLoginAt || null
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to update portal telemetry." });
+    }
+  });
+  app2.patch("/api/institute/:instituteId/crm/members/:memberId", async (req, res) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshMemberCrmMetaFromSupabase();
+      const members = instituteStore.getMembers();
+      const idx = members.findIndex(
+        (m) => m.instituteId === instituteId && m.status !== "deleted" && (m.id === memberId || m.userId === memberId)
+      );
+      if (idx === -1) {
+        return res.status(404).json({ success: false, error: "Institute member not found." });
+      }
+      const target = members[idx];
+      const teacherAllowedBatchIds = new Set(ctx.member?.batchIds || []);
+      if (ctx.effectiveRole === "teacher") {
+        if (target.role !== "institute_student") {
+          return res.status(403).json({
+            success: false,
+            error: "Teachers can only manage students in their assigned batches."
+          });
+        }
+        const targetBatches = Array.isArray(target.batchIds) ? target.batchIds : [];
+        const sharesBatch = targetBatches.some((bId) => teacherAllowedBatchIds.has(bId));
+        if (!sharesBatch) {
+          return res.status(403).json({
+            success: false,
+            error: "Access Denied: This student is not enrolled in your assigned batches."
+          });
+        }
+      }
+      const {
+        name,
+        email,
+        phone,
+        rollNumber,
+        parentName,
+        parentEmail,
+        parentPhone,
+        crmNotes,
+        specialization,
+        batchIds,
+        folderIds
+      } = req.body || {};
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      if (typeof name === "string" && name.trim().length >= 2) target.name = name.trim();
+      if (typeof email === "string" && email.trim().length > 0) target.email = email.trim().toLowerCase();
+      if (typeof phone === "string") target.phone = phone.trim();
+      if (typeof rollNumber === "string") {
+        target.rollNumber = rollNumber.trim();
+        target.enrollmentRef = rollNumber.trim();
+      }
+      if (typeof parentName === "string") target.parentName = parentName.trim();
+      if (typeof parentEmail === "string") target.parentEmail = parentEmail.trim().toLowerCase();
+      if (typeof parentPhone === "string") target.parentPhone = parentPhone.trim();
+      if (typeof crmNotes === "string") target.crmNotes = crmNotes.trim();
+      if (typeof specialization === "string" && target.role !== "institute_student") {
+        target.specialization = specialization.trim();
+      }
+      if (Array.isArray(batchIds)) {
+        const cleanBatchIds = batchIds.filter((id) => typeof id === "string" && id.trim().length > 0);
+        if (ctx.effectiveRole === "teacher") {
+          const externalBatches = (target.batchIds || []).filter((bId) => !teacherAllowedBatchIds.has(bId));
+          const updatedOwnBatches = cleanBatchIds.filter((bId) => teacherAllowedBatchIds.has(bId));
+          target.batchIds = Array.from(/* @__PURE__ */ new Set([...externalBatches, ...updatedOwnBatches]));
+        } else {
+          target.batchIds = Array.from(new Set(cleanBatchIds));
+        }
+        const batches = instituteStore.getBatches();
+        for (const b of batches) {
+          if (b.instituteId !== instituteId) continue;
+          const shouldInclude = target.batchIds.includes(b.id);
+          if (target.role === "institute_student") {
+            const has = b.studentIds.includes(target.userId);
+            if (shouldInclude && !has) b.studentIds.push(target.userId);
+            if (!shouldInclude && has) b.studentIds = b.studentIds.filter((id) => id !== target.userId);
+          } else if (target.role === "teacher") {
+            const has = b.teacherIds.includes(target.userId);
+            if (shouldInclude && !has) b.teacherIds.push(target.userId);
+            if (!shouldInclude && has) b.teacherIds = b.teacherIds.filter((id) => id !== target.userId);
+          }
+          b.updatedAt = nowIso;
+        }
+        instituteStore.setBatches(batches);
+      }
+      if (Array.isArray(folderIds) && ctx.effectiveRole !== "teacher" && target.role !== "institute_student") {
+        target.folderIds = Array.from(new Set(folderIds.filter((id) => typeof id === "string" && id.trim().length > 0)));
+      }
+      target.updatedAt = nowIso;
+      members[idx] = target;
+      instituteStore.setMembers(members);
+      instituteStore.reconcileBatchesAfterHydrate();
+      let userSynced = false;
+      const users = serverDb2.getUsers();
+      const uIdx = users.findIndex((u) => u.id === target.userId);
+      if (uIdx !== -1) {
+        if (target.name) users[uIdx].name = target.name;
+        if (target.email && target.email.includes("@")) users[uIdx].email = target.email;
+        serverDb2.setUsers(users);
+        userSynced = true;
+      }
+      await Promise.all([
+        instituteStore.flushCriticalSync(),
+        instituteStore.flushMemberCrmMetaOnly(),
+        ...userSynced ? [serverDb2.flushCriticalSync()] : []
+      ]);
+      return res.json({ success: true, member: target });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to update CRM member profile." });
+    }
+  });
+  app2.get("/api/institute/:instituteId/crm/students/:memberId", async (req, res) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase()
+      ]);
+      const members = instituteStore.getMembers();
+      const student = members.find(
+        (m) => m.instituteId === instituteId && m.status !== "deleted" && m.role === "institute_student" && (m.id === memberId || m.userId === memberId)
+      );
+      if (!student) {
+        return res.status(404).json({ success: false, error: "Student not found in this institute." });
+      }
+      const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === instituteId);
+      const studentBatchIds = new Set(student.batchIds || []);
+      for (const b of allBatches) {
+        if ((b.studentIds || []).includes(student.userId)) studentBatchIds.add(b.id);
+      }
+      if (ctx.effectiveRole === "teacher") {
+        const teacherBatchIds = new Set(ctx.member?.batchIds || []);
+        const sharesBatch = Array.from(studentBatchIds).some((bId) => teacherBatchIds.has(bId));
+        if (!sharesBatch) {
+          return res.status(403).json({
+            success: false,
+            error: "Access Denied: Student is not in your assigned batches."
+          });
+        }
+      }
+      const assignedBatches = allBatches.filter((b) => studentBatchIds.has(b.id));
+      const batchMap = new Map(allBatches.map((b) => [b.id, b.name]));
+      const studentTimetable = instituteStore.getTimetable().filter((t) => t.instituteId === instituteId && studentBatchIds.has(t.batchId));
+      const allExams = instituteStore.getExams().filter((e) => e.instituteId === instituteId && e.status !== "archived");
+      const examMap = new Map(allExams.map((e) => [e.id, e]));
+      const candidateStudentIds = new Set(
+        [student.id, student.userId, student.loginId].filter(Boolean)
+      );
+      const allAttempts = instituteStore.getExamAttempts().filter(
+        (att) => att.instituteId === instituteId && (candidateStudentIds.has(att.studentUserId) || att.studentLoginId && student.loginId && att.studentLoginId.toLowerCase() === student.loginId.toLowerCase())
+      ).map((att) => {
+        const exam = examMap.get(att.examId);
+        return {
+          id: att.id,
+          examId: att.examId,
+          examTitle: exam?.title || "Institute Test",
+          subject: exam?.subject || "General",
+          roomCode: exam?.roomCode || "",
+          score: att.score,
+          totalMarks: exam?.totalMarks || att.totalQuestions,
+          totalQuestions: att.totalQuestions,
+          percentage: att.percentage,
+          submittedAt: att.submittedAt || att.admittedAt,
+          status: att.status
+        };
+      }).sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+      const avgTestPercentage = allAttempts.length > 0 ? Math.round(allAttempts.reduce((sum, a) => sum + Number(a.percentage || 0), 0) / allAttempts.length) : 0;
+      const bestTestPercentage = allAttempts.length > 0 ? Math.max(...allAttempts.map((a) => Number(a.percentage || 0))) : 0;
+      const rawRecords = Array.from(candidateStudentIds).flatMap((id) => instituteStore.getAttendanceRecordsForStudent(id));
+      const uniqueRecords = Array.from(
+        new Map(rawRecords.filter((r) => r.instituteId === instituteId).map((r) => [r.id, r])).values()
+      );
+      const recordBySessionId = /* @__PURE__ */ new Map();
+      for (const r of uniqueRecords) if (r.sessionId) recordBySessionId.set(r.sessionId, r);
+      const allSessions = instituteStore.listAttendanceSessions(instituteId);
+      const sessionMap = new Map(allSessions.map((s) => [s.id, s]));
+      const nowMs = Date.now();
+      const relevantSessions = allSessions.filter((s) => studentBatchIds.has(s.batchId) || recordBySessionId.has(s.id));
+      const entries = [];
+      const coveredRecIds = /* @__PURE__ */ new Set();
+      for (const sess of relevantSessions) {
+        const rec = recordBySessionId.get(sess.id);
+        const tsIso = rec?.timestamp || sess.createdAt;
+        const tsDate = new Date(tsIso);
+        const isoDate = !Number.isNaN(tsDate.getTime()) ? tsDate.toISOString().slice(0, 10) : "";
+        const isOpen = sess.status === "active" && (!sess.expiresAt || new Date(sess.expiresAt).getTime() > nowMs);
+        if (rec) coveredRecIds.add(rec.id);
+        entries.push({
+          id: rec?.id || `sess-entry-${sess.id}`,
+          sessionId: sess.id,
+          date: isoDate,
+          timestamp: tsIso,
+          subject: rec?.subject || sess.subject || sess.batchName || batchMap.get(sess.batchId) || "General",
+          batchId: sess.batchId,
+          batchName: rec?.batchName || sess.batchName || batchMap.get(sess.batchId) || "General",
+          teacherId: rec?.teacherId || sess.teacherId || "",
+          teacherName: rec?.teacherName || sess.teacherName || "Faculty",
+          status: rec ? rec.status : isOpen ? "pending" : "absent",
+          verificationMethod: rec?.verificationMethod,
+          distanceMeters: rec?.distanceMeters,
+          faceConfidenceScore: rec?.faceConfidenceScore
+        });
+      }
+      for (const rec of uniqueRecords) {
+        if (coveredRecIds.has(rec.id)) continue;
+        const sess = sessionMap.get(rec.sessionId);
+        const tsDate = new Date(rec.timestamp);
+        const isoDate = !Number.isNaN(tsDate.getTime()) ? tsDate.toISOString().slice(0, 10) : "";
+        entries.push({
+          id: rec.id,
+          sessionId: rec.sessionId,
+          date: isoDate,
+          timestamp: rec.timestamp,
+          subject: rec.subject || sess?.subject || rec.batchName || batchMap.get(rec.batchId) || "General",
+          batchId: rec.batchId,
+          batchName: rec.batchName || sess?.batchName || batchMap.get(rec.batchId) || "General",
+          teacherId: rec.teacherId || sess?.teacherId || "",
+          teacherName: rec.teacherName || sess?.teacherName || "Faculty",
+          status: rec.status,
+          verificationMethod: rec.verificationMethod,
+          distanceMeters: rec.distanceMeters,
+          faceConfidenceScore: rec.faceConfidenceScore
+        });
+      }
+      entries.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      const subjectSet = /* @__PURE__ */ new Set();
+      for (const e of entries) if (e.subject?.trim()) subjectSet.add(e.subject.trim());
+      for (const t of studentTimetable) if (t.subject?.trim()) subjectSet.add(t.subject.trim());
+      let totalSessions = 0;
+      let presentCount = 0;
+      let absentCount = 0;
+      const bySubject = /* @__PURE__ */ new Map();
+      for (const subj of subjectSet) {
+        bySubject.set(subj.toLowerCase(), { subject: subj, total: 0, present: 0, absent: 0 });
+      }
+      for (const e of entries) {
+        if (e.status === "pending") continue;
+        totalSessions += 1;
+        const isPresent = e.status === "present";
+        if (isPresent) presentCount += 1;
+        else absentCount += 1;
+        const key = (e.subject || "General").trim().toLowerCase();
+        if (!bySubject.has(key)) bySubject.set(key, { subject: e.subject || "General", total: 0, present: 0, absent: 0 });
+        const bkt = bySubject.get(key);
+        bkt.total += 1;
+        if (isPresent) bkt.present += 1;
+        else bkt.absent += 1;
+      }
+      const subjectStats = Array.from(bySubject.values()).map((s) => ({ ...s, percentage: s.total > 0 ? Math.round(s.present / s.total * 100) : 0 })).sort((a, b) => a.subject.localeCompare(b.subject));
+      const assignments = instituteStore.getAssignments().filter(
+        (a) => a.instituteId === instituteId && a.status === "active" && (Array.isArray(a.studentUserIds) && a.studentUserIds.some((id) => candidateStudentIds.has(id)) || Array.isArray(a.batchIds) && a.batchIds.some((bId) => studentBatchIds.has(bId)))
+      );
+      const masterMap = new Map(instituteStore.getMasterContents().filter((m) => m.instituteId === instituteId).map((m) => [m.id, m]));
+      const progressByAssign = new Map(
+        instituteStore.getStudentProgress().filter((p) => p.instituteId === instituteId && candidateStudentIds.has(p.studentUserId)).map((p) => [p.assignmentId, p])
+      );
+      const learningItems = assignments.map((a) => {
+        const mc = masterMap.get(a.masterContentId);
+        const prog = progressByAssign.get(a.id);
+        return {
+          assignmentId: a.id,
+          title: mc?.title || "Assigned Note",
+          subject: mc?.subject || "General",
+          completionStatus: prog?.completionStatus || "not_started",
+          completedAt: prog?.completedAt,
+          assignedAt: a.createdAt
+        };
+      });
+      const totalPortalMinutes = Number(student.totalPortalMinutes || 0);
+      const activeDaysCount = Array.isArray(student.activePortalDays) ? student.activePortalDays.length : 0;
+      const avgDailyPortalMinutes = activeDaysCount > 0 ? Math.round(totalPortalMinutes / activeDaysCount) : totalPortalMinutes;
+      return res.json({
+        success: true,
+        student: {
+          ...student,
+          batchIds: Array.from(studentBatchIds),
+          totalPortalMinutes,
+          activeDaysCount,
+          avgDailyPortalMinutes,
+          lastLoginAt: student.lastLoginAt || null
+        },
+        batches: assignedBatches,
+        timetable: studentTimetable,
+        testReports: allAttempts,
+        testSummary: {
+          totalTests: allAttempts.length,
+          avgPercentage: avgTestPercentage,
+          bestPercentage: bestTestPercentage
+        },
+        attendance: {
+          entries,
+          summary: {
+            totalSessions,
+            presentCount,
+            absentCount,
+            attendancePercent: totalSessions > 0 ? Math.round(presentCount / totalSessions * 100) : 0
+          },
+          subjectStats,
+          subjects: Array.from(subjectSet).sort((a, b) => a.localeCompare(b))
+        },
+        learningProgress: {
+          totalAssigned: learningItems.length,
+          completedCount: learningItems.filter((i) => i.completionStatus === "completed").length,
+          inProgressCount: learningItems.filter((i) => i.completionStatus === "in_progress").length,
+          items: learningItems
+        }
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to load student CRM dossier." });
+    }
+  });
+  app2.get("/api/institute/:instituteId/crm/teachers/:memberId", async (req, res) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin"
+      ]);
+      if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase()
+      ]);
+      const members = instituteStore.getMembers();
+      const teacher = members.find(
+        (m) => m.instituteId === instituteId && m.status !== "deleted" && m.role === "teacher" && (m.id === memberId || m.userId === memberId)
+      );
+      if (!teacher) {
+        return res.status(404).json({ success: false, error: "Teacher not found in this institute." });
+      }
+      const teacherIds = new Set([teacher.id, teacher.userId].filter(Boolean));
+      const teacherNameLower = (teacher.name || "").trim().toLowerCase();
+      const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === instituteId);
+      const teacherBatchIds = new Set(teacher.batchIds || []);
+      for (const b of allBatches) {
+        if ((b.teacherIds || []).some((id) => teacherIds.has(id))) teacherBatchIds.add(b.id);
+      }
+      const assignedBatches = allBatches.filter((b) => teacherBatchIds.has(b.id)).map((b) => ({
+        ...b,
+        studentCount: members.filter(
+          (m) => m.instituteId === instituteId && m.role === "institute_student" && m.status !== "deleted" && (m.batchIds || []).includes(b.id)
+        ).length
+      }));
+      const batchMap = new Map(allBatches.map((b) => [b.id, b.name]));
+      const allMasterContents = instituteStore.getMasterContents().filter((c) => c.instituteId === instituteId && c.status !== "archived");
+      const allFolders = instituteStore.getFolders().filter((f) => f.instituteId === instituteId && f.status !== "archived").map((f) => ({
+        ...f,
+        noteCount: allMasterContents.filter((c) => c.folderId === f.id).length
+      }));
+      const teacherFolderIds = new Set(teacher.folderIds || []);
+      const foldersAssigned = allFolders.filter((f) => teacherFolderIds.has(f.id));
+      const foldersCreated = allFolders.filter(
+        (f) => teacherIds.has(f.createdByUserId) || f.createdBy && f.createdBy.trim().toLowerCase() === teacherNameLower
+      );
+      const notesCreated = allMasterContents.filter(
+        (c) => teacherIds.has(c.createdByUserId) || c.createdByName && c.createdByName.trim().toLowerCase() === teacherNameLower
+      ).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const masterMap = new Map(allMasterContents.map((m) => [m.id, m]));
+      const allProgress = instituteStore.getStudentProgress().filter((p) => p.instituteId === instituteId);
+      const notesAssigned = instituteStore.getAssignments().filter(
+        (a) => a.instituteId === instituteId && a.status === "active" && teacherIds.has(a.assignedByUserId)
+      ).map((a) => {
+        const mc = masterMap.get(a.masterContentId);
+        const completedCount = allProgress.filter(
+          (p) => p.assignmentId === a.id && p.completionStatus === "completed"
+        ).length;
+        return {
+          id: a.id,
+          masterContentId: a.masterContentId,
+          title: mc?.title || "Study Material",
+          subject: mc?.subject || "General",
+          batchNames: (a.batchIds || []).map((bId) => batchMap.get(bId) || bId),
+          studentCount: (a.studentUserIds || []).length,
+          completedCount,
+          dueDate: a.dueDate,
+          createdAt: a.createdAt
+        };
+      }).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const allAttempts = instituteStore.getExamAttempts().filter((att) => att.instituteId === instituteId);
+      const testsCreated = instituteStore.getExams().filter(
+        (e) => e.instituteId === instituteId && e.status !== "archived" && (teacherIds.has(e.createdByUserId) || e.createdByName && e.createdByName.trim().toLowerCase() === teacherNameLower)
+      ).map((e) => {
+        const attempts = allAttempts.filter((att) => att.examId === e.id);
+        const avgScorePercent = attempts.length > 0 ? Math.round(attempts.reduce((sum, a) => sum + Number(a.percentage || 0), 0) / attempts.length) : 0;
+        return {
+          id: e.id,
+          title: e.title,
+          subject: e.subject || "General",
+          roomCode: e.roomCode,
+          questionCount: e.actualQuestionCount || e.requestedQuestionCount || (e.questions || []).length,
+          durationMinutes: e.durationMinutes,
+          status: e.status,
+          attemptsCount: attempts.length,
+          avgScorePercent,
+          createdAt: e.createdAt
+        };
+      }).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const attendanceSessions = instituteStore.listAttendanceSessions(instituteId).filter(
+        (s) => teacherIds.has(s.teacherId) || s.teacherName && s.teacherName.trim().toLowerCase() === teacherNameLower
+      ).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const totalPortalMinutes = Number(teacher.totalPortalMinutes || 0);
+      const activeDaysCount = Array.isArray(teacher.activePortalDays) ? teacher.activePortalDays.length : 0;
+      const avgDailyPortalMinutes = activeDaysCount > 0 ? Math.round(totalPortalMinutes / activeDaysCount) : totalPortalMinutes;
+      return res.json({
+        success: true,
+        teacher: {
+          ...teacher,
+          batchIds: Array.from(teacherBatchIds),
+          totalPortalMinutes,
+          activeDaysCount,
+          avgDailyPortalMinutes,
+          lastLoginAt: teacher.lastLoginAt || null
+        },
+        batches: assignedBatches,
+        foldersCreated,
+        foldersAssigned,
+        notesCreated,
+        notesAssigned,
+        testsCreated,
+        attendanceSessionsCount: attendanceSessions.length,
+        metrics: {
+          batchesCount: assignedBatches.length,
+          foldersCreatedCount: foldersCreated.length,
+          foldersAssignedCount: foldersAssigned.length,
+          notesCreatedCount: notesCreated.length,
+          notesAssignedCount: notesAssigned.length,
+          testsCreatedCount: testsCreated.length,
+          attendanceSessionsCount: attendanceSessions.length
+        }
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to load teacher CRM dossier." });
     }
   });
 }
@@ -31621,7 +32322,11 @@ function registerAuthRoutes(app2, deps) {
         }
       }
       const sessionPair = serverDb.issueSessionPair(instUser.id, { tokenPrefix: "inst-sess-" });
-      await serverDb.flushCriticalSync();
+      instituteStore.recordMemberLogin(matchedInstMember.id, matchedInstMember.instituteId);
+      await Promise.all([
+        serverDb.flushCriticalSync(),
+        instituteStore.flushMemberCrmMetaOnly()
+      ]);
       const enriched = await enrichUser2(instUser);
       return res.json({
         token: sessionPair.token,

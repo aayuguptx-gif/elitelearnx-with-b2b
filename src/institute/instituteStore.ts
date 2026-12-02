@@ -59,6 +59,8 @@ export class InstituteDataStore {
   private pendingFlushAfterActive = false;
   private attendanceFlushPromise: Promise<boolean> | null = null;
   private pendingAttendanceFlushAfterActive = false;
+  private crmMetaFlushPromise: Promise<boolean> | null = null;
+  private pendingCrmMetaFlushAfterActive = false;
   private pendingResetFaceMemberIds: Set<string> = new Set();
   private pendingDeletedInstituteIds: Set<string> = new Set();
   public hydratedFromSupabase = false;
@@ -1577,6 +1579,8 @@ export class InstituteDataStore {
               m.faceEnrolledAt = profile.faceEnrolledAt || m.faceEnrolledAt;
             }
           }
+        } else if (row.key === 'institute_member_crm_meta') {
+          this.mergeCrmMetaMapIntoMembers(parsed as Record<string, any>);
         } else if (row.key === 'institute_attendance_state') {
           const sessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
           const records = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
@@ -1653,7 +1657,8 @@ export class InstituteDataStore {
         client.from('system_configs').select('*').in('key', [
           'institute_system_settings',
           'institute_face_profiles',
-          'institute_attendance_state'
+          'institute_attendance_state',
+          'institute_member_crm_meta'
         ])
       ]);
 
@@ -1942,7 +1947,8 @@ export class InstituteDataStore {
         client.from('system_configs').select('*').in('key', [
           'institute_system_settings',
           'institute_face_profiles',
-          'institute_attendance_state'
+          'institute_attendance_state',
+          'institute_member_crm_meta'
         ])
       ]);
 
@@ -2310,6 +2316,238 @@ export class InstituteDataStore {
     member.updatedAt = new Date().toISOString();
     this.writeLocalDiskCache();
     return member;
+  }
+
+  private mergeCrmMetaMapIntoMembers(byMemberId: Record<string, any>, overwriteMeta = false): void {
+    if (!byMemberId || typeof byMemberId !== 'object') return;
+    const byUserId = new Map<string, any>();
+    for (const meta of Object.values(byMemberId)) {
+      if (meta && typeof meta === 'object' && meta.userId) {
+        byUserId.set(meta.userId, meta);
+      }
+    }
+    for (const m of (this.data.members || [])) {
+      const meta = byMemberId[m.id] || byUserId.get(m.userId);
+      if (!meta || typeof meta !== 'object') continue;
+      if (meta.parentName !== undefined && (overwriteMeta || !m.parentName)) m.parentName = meta.parentName;
+      if (meta.parentEmail !== undefined && (overwriteMeta || !m.parentEmail)) m.parentEmail = meta.parentEmail;
+      if (meta.parentPhone !== undefined && (overwriteMeta || !m.parentPhone)) m.parentPhone = meta.parentPhone;
+      if (meta.phone !== undefined && (overwriteMeta || !m.phone)) m.phone = meta.phone;
+      if (meta.crmNotes !== undefined && (overwriteMeta || !m.crmNotes)) m.crmNotes = meta.crmNotes;
+      if (meta.specialization !== undefined && (overwriteMeta || !m.specialization)) m.specialization = meta.specialization;
+
+      if (meta.lastLoginAt) {
+        if (!m.lastLoginAt || new Date(meta.lastLoginAt).getTime() > new Date(m.lastLoginAt).getTime()) {
+          m.lastLoginAt = meta.lastLoginAt;
+        }
+      }
+      if (meta.lastPortalHeartbeatAt) {
+        if (
+          !m.lastPortalHeartbeatAt ||
+          new Date(meta.lastPortalHeartbeatAt).getTime() > new Date(m.lastPortalHeartbeatAt).getTime()
+        ) {
+          m.lastPortalHeartbeatAt = meta.lastPortalHeartbeatAt;
+        }
+      }
+      const cloudMins = Number(meta.totalPortalMinutes || 0);
+      const localMins = Number(m.totalPortalMinutes || 0);
+      if (cloudMins > localMins) {
+        m.totalPortalMinutes = cloudMins;
+      }
+      const daySet = new Set<string>([
+        ...(Array.isArray(m.activePortalDays) ? m.activePortalDays : []),
+        ...(Array.isArray(meta.activePortalDays) ? meta.activePortalDays : [])
+      ]);
+      if (daySet.size > 0) {
+        m.activePortalDays = Array.from(daySet).sort();
+      }
+    }
+  }
+
+  public recordMemberLogin(memberIdOrUserId: string, instituteId?: string): InstituteMember | null {
+    this.reloadIfChanged();
+    const member = (this.data.members || []).find(
+      m =>
+        m.status !== 'deleted' &&
+        (!instituteId || m.instituteId === instituteId) &&
+        (m.id === memberIdOrUserId || m.userId === memberIdOrUserId)
+    );
+    if (!member) return null;
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const todayKey = nowIso.slice(0, 10);
+    member.lastLoginAt = nowIso;
+    const days = new Set<string>(Array.isArray(member.activePortalDays) ? member.activePortalDays : []);
+    days.add(todayKey);
+    member.activePortalDays = Array.from(days).sort();
+    member.updatedAt = nowIso;
+    this.writeLocalDiskCache();
+    return member;
+  }
+
+  public recordMemberPortalHeartbeat(
+    memberIdOrUserId: string,
+    instituteId: string,
+    deltaMinutes = 2
+  ): InstituteMember | null {
+    this.reloadIfChanged();
+    const member = (this.data.members || []).find(
+      m =>
+        m.status !== 'deleted' &&
+        m.instituteId === instituteId &&
+        (m.id === memberIdOrUserId || m.userId === memberIdOrUserId)
+    );
+    if (!member) return null;
+    const clamped = Math.max(1, Math.min(5, Math.round(Number(deltaMinutes) || 2)));
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const todayKey = nowIso.slice(0, 10);
+
+    member.totalPortalMinutes = Number(member.totalPortalMinutes || 0) + clamped;
+    member.lastPortalHeartbeatAt = nowIso;
+    if (!member.lastLoginAt) {
+      member.lastLoginAt = nowIso;
+    }
+    const days = new Set<string>(Array.isArray(member.activePortalDays) ? member.activePortalDays : []);
+    days.add(todayKey);
+    member.activePortalDays = Array.from(days).sort();
+    this.writeLocalDiskCache();
+    return member;
+  }
+
+  public async refreshMemberCrmMetaFromSupabase(): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      const { data: row, error } = await client
+        .from('system_configs')
+        .select('value')
+        .eq('key', 'institute_member_crm_meta')
+        .maybeSingle();
+      if (error || !row?.value) return;
+      const parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+      if (parsed && typeof parsed === 'object') {
+        this.mergeCrmMetaMapIntoMembers(parsed, true);
+      }
+    } catch (err: any) {
+      console.warn('[InstituteStore] refreshMemberCrmMetaFromSupabase warning:', err?.message || err);
+    }
+  }
+
+  public async flushMemberCrmMetaOnly(maxRetries = 2): Promise<boolean> {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+
+    if (this.crmMetaFlushPromise) {
+      this.pendingCrmMetaFlushAfterActive = true;
+      await this.crmMetaFlushPromise;
+      return this.flushMemberCrmMetaOnly(maxRetries);
+    }
+
+    const executeFlush = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const { data: existingRow, error: readErr } = await client
+            .from('system_configs')
+            .select('value')
+            .eq('key', 'institute_member_crm_meta')
+            .maybeSingle();
+          if (readErr) throw readErr;
+
+          let cloudMap: Record<string, any> = {};
+          if (existingRow?.value) {
+            const parsed = typeof existingRow.value === 'string' ? JSON.parse(existingRow.value) : existingRow.value;
+            if (parsed && typeof parsed === 'object') cloudMap = parsed;
+          }
+
+          const deletedIds = new Set<string>();
+          for (const m of (this.data.members || [])) {
+            if (m.status === 'deleted' || this.pendingDeletedInstituteIds.has(m.instituteId)) {
+              deletedIds.add(m.id);
+            }
+          }
+
+          const merged: Record<string, any> = {};
+          for (const [id, meta] of Object.entries(cloudMap)) {
+            if (!deletedIds.has(id) && meta && typeof meta === 'object') {
+              merged[id] = meta;
+            }
+          }
+
+          for (const m of (this.data.members || [])) {
+            if (m.status === 'deleted' || this.pendingDeletedInstituteIds.has(m.instituteId)) continue;
+            const prev = merged[m.id] || {};
+            const daySet = new Set<string>([
+              ...(Array.isArray(prev.activePortalDays) ? prev.activePortalDays : []),
+              ...(Array.isArray(m.activePortalDays) ? m.activePortalDays : [])
+            ]);
+            const newerLogin =
+              prev.lastLoginAt && m.lastLoginAt
+                ? new Date(prev.lastLoginAt).getTime() > new Date(m.lastLoginAt).getTime()
+                  ? prev.lastLoginAt
+                  : m.lastLoginAt
+                : m.lastLoginAt || prev.lastLoginAt;
+            const newerHeartbeat =
+              prev.lastPortalHeartbeatAt && m.lastPortalHeartbeatAt
+                ? new Date(prev.lastPortalHeartbeatAt).getTime() > new Date(m.lastPortalHeartbeatAt).getTime()
+                  ? prev.lastPortalHeartbeatAt
+                  : m.lastPortalHeartbeatAt
+                : m.lastPortalHeartbeatAt || prev.lastPortalHeartbeatAt;
+
+            merged[m.id] = {
+              userId: m.userId,
+              parentName: m.parentName ?? prev.parentName ?? '',
+              parentEmail: m.parentEmail ?? prev.parentEmail ?? '',
+              parentPhone: m.parentPhone ?? prev.parentPhone ?? '',
+              phone: m.phone ?? prev.phone ?? '',
+              crmNotes: m.crmNotes ?? prev.crmNotes ?? '',
+              specialization: m.specialization ?? prev.specialization ?? '',
+              lastLoginAt: newerLogin || undefined,
+              lastPortalHeartbeatAt: newerHeartbeat || undefined,
+              totalPortalMinutes: Math.max(Number(m.totalPortalMinutes || 0), Number(prev.totalPortalMinutes || 0)),
+              activePortalDays: Array.from(daySet).sort()
+            };
+          }
+
+          const { error: upsertErr } = await client
+            .from('system_configs')
+            .upsert(
+              [
+                {
+                  key: 'institute_member_crm_meta',
+                  value: JSON.stringify(merged),
+                  updated_at: new Date().toISOString()
+                }
+              ],
+              { onConflict: 'key' }
+            );
+          if (upsertErr) throw upsertErr;
+
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err: any) {
+          if (attempt >= maxRetries) {
+            console.warn('[InstituteStore Sync] CRM meta flush failed:', err?.message || err);
+            return false;
+          }
+          await new Promise(r => setTimeout(r, 120 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+
+    this.crmMetaFlushPromise = executeFlush();
+    try {
+      return await this.crmMetaFlushPromise;
+    } finally {
+      this.crmMetaFlushPromise = null;
+      if (this.pendingCrmMetaFlushAfterActive) {
+        this.pendingCrmMetaFlushAfterActive = false;
+        await this.flushMemberCrmMetaOnly(maxRetries).catch(() => false);
+      }
+    }
   }
 }
 

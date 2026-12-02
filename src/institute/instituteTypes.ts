@@ -102,7 +102,15 @@ export interface InstituteMember {
   phone?: string;
   enrollmentRef?: string;
   rollNumber?: string;
+  parentName?: string;
+  parentEmail?: string;
   parentPhone?: string;
+  crmNotes?: string;
+  specialization?: string;
+  lastLoginAt?: string;
+  totalPortalMinutes?: number;
+  activePortalDays?: string[];
+  lastPortalHeartbeatAt?: string;
   batchIds: string[];
   folderIds?: string[]; // Academic folders assigned by Admin to Teacher
   // Student subscription/plan lifecycle
