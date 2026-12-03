@@ -1099,34 +1099,52 @@ export default function App() {
     }
   };
 
-  // If unauthenticated, allow public shared-note route and institute portal, otherwise render Auth
+  // Single unified mount point for Institute Portal (prevents unmount/remount flash on login)
+  if (activePage === 'institute') {
+    return (
+      <div className="min-h-screen bg-[#FCF8F5] text-[#171613] font-sans antialiased selection:bg-[#E9DFFF]">
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          <InstitutePortalView
+            user={user || null}
+            onNavigateHome={handleSwitchToB2c}
+            onOpenNoteInWorkspace={handleOpenInstituteNoteInWorkspace}
+            onOpenGamification={() => setGamificationModalOpen(true)}
+            onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
+            onOpenHistory={() => {
+              window.history.pushState({}, '', '/history');
+              setActivePage('history');
+            }}
+            onUserUpdated={handleInstituteUserUpdated}
+          />
+        </Suspense>
+        {user && (
+          <>
+            <GamificationModal
+              isOpen={gamificationModalOpen}
+              onClose={() => setGamificationModalOpen(false)}
+              user={user}
+              onUpdateUser={(updated) => setUser(updated)}
+            />
+            <WeakTopicsModal
+              isOpen={weakTopicsModalOpen}
+              onClose={() => setWeakTopicsModalOpen(false)}
+              user={user}
+              onNavigateToNote={handleOpenNoteById}
+              onUpdateUser={(updated) => setUser(updated)}
+            />
+          </>
+        )}
+      </div>
+    );
+  }
+
+  // If unauthenticated, allow public shared-note route, otherwise render Auth
   if (!user) {
     if (activePage === 'shared-note' && shareSlug) {
       return (
         <div className="min-h-screen bg-[#FCF8F5] text-[#171613] font-sans antialiased selection:bg-[#E9DFFF]">
           <Suspense fallback={<RouteSuspenseFallback />}>
             <SharedNotePage shareSlug={shareSlug} onNavigate={handleNavigateHome} />
-          </Suspense>
-        </div>
-      );
-    }
-
-    if (activePage === 'institute') {
-      return (
-        <div className="min-h-screen bg-[#FCF8F5] text-[#171613] font-sans antialiased selection:bg-[#E9DFFF]">
-          <Suspense fallback={<RouteSuspenseFallback />}>
-            <InstitutePortalView
-              user={null}
-              onNavigateHome={handleSwitchToB2c}
-              onOpenNoteInWorkspace={handleOpenInstituteNoteInWorkspace}
-              onOpenGamification={() => setGamificationModalOpen(true)}
-              onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
-              onOpenHistory={() => {
-                window.history.pushState({}, '', '/history');
-                setActivePage('history');
-              }}
-              onUserUpdated={handleInstituteUserUpdated}
-            />
           </Suspense>
         </div>
       );
@@ -1785,24 +1803,6 @@ export default function App() {
             onNavigate={(target) => {
               handleNavigateHome();
             }}
-          />
-        </Suspense>
-      )}
-
-      {/* 2c. INSTITUTE MODE PORTAL (Admin, Teacher & Student Portal) */}
-      {activePage === 'institute' && (
-        <Suspense fallback={<RouteSuspenseFallback />}>
-          <InstitutePortalView
-            user={currentUser}
-            onNavigateHome={handleSwitchToB2c}
-            onOpenNoteInWorkspace={handleOpenInstituteNoteInWorkspace}
-            onOpenGamification={() => setGamificationModalOpen(true)}
-            onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
-            onOpenHistory={() => {
-              window.history.pushState({}, '', '/history');
-              setActivePage('history');
-            }}
-            onUserUpdated={handleInstituteUserUpdated}
           />
         </Suspense>
       )}

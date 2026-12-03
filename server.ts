@@ -250,7 +250,7 @@ app.use((req, res, next) => {
       "img-src 'self' data: blob: https: http:",
       "media-src 'self' data: blob: https:",
       `connect-src ${connectSrc}`,
-      "frame-src 'self' https://accounts.google.com https://www.youtube.com https://www.youtube-nocookie.com https://*.phonepe.com https://mercury.phonepe.com https://mercury-t2.phonepe.com",
+      "frame-src 'self' blob: https://*.supabase.co https://accounts.google.com https://www.youtube.com https://www.youtube-nocookie.com https://*.phonepe.com https://mercury.phonepe.com https://mercury-t2.phonepe.com",
       "object-src 'none'",
       "base-uri 'self'"
     ].join("; ")

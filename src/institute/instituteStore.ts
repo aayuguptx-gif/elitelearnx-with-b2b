@@ -21,7 +21,11 @@ import type {
   ShuffledStudentQuestionView,
   ExamQuestionItem,
   AttendanceSession,
-  AttendanceRecord
+  AttendanceRecord,
+  InstituteClassroomPost,
+  InstituteClassroomComment,
+  InstituteNotificationLog,
+  ParentNotificationEventType
 } from './instituteTypes';
 
 const INSTITUTE_DB_PATH = path.join(process.cwd(), 'data', 'institute_db.json');
@@ -41,6 +45,9 @@ const defaultInstituteState: InstituteDatabaseState = {
   walletTransactions: [],
   attendanceSessions: [],
   attendanceRecords: [],
+  classroomPosts: [],
+  classroomComments: [],
+  notificationLogs: [],
   systemSettings: {
     defaultMinStudentsToActivateBatch: 20,
     defaultPricePerStudentPerMonthInr: 200
@@ -49,6 +56,61 @@ const defaultInstituteState: InstituteDatabaseState = {
 
 function sanitizeForPostgres<T>(val: T): T {
   return sanitizeDeep(val);
+}
+
+const MANUAL_ATT_META_PREFIX = '__MANUAL_META__:';
+
+export function encodeAttendanceDeviceInfo(r: AttendanceRecord): string {
+  const plainOrig =
+    r.deviceInfo && !String(r.deviceInfo).startsWith(MANUAL_ATT_META_PREFIX)
+      ? String(r.deviceInfo)
+      : '';
+  if (!r.isManualOverride && !r.manualRemark && r.verificationMethod !== 'manual_override') {
+    return plainOrig;
+  }
+  return (
+    MANUAL_ATT_META_PREFIX +
+    JSON.stringify({
+      remark: r.manualRemark || '',
+      updatedById: r.manualUpdatedById || '',
+      updatedByName: r.manualUpdatedByName || '',
+      updatedByRole: r.manualUpdatedByRole || '',
+      updatedAt: r.manualUpdatedAt || '',
+      previousStatus: r.previousStatus || '',
+      origDevice: plainOrig
+    })
+  );
+}
+
+export function decodeAttendanceManualMeta(rawDeviceInfo?: string): {
+  deviceInfo: string;
+  isManualOverride: boolean;
+  manualRemark?: string;
+  manualUpdatedById?: string;
+  manualUpdatedByName?: string;
+  manualUpdatedByRole?: string;
+  manualUpdatedAt?: string;
+  previousStatus?: 'present' | 'flagged' | 'absent' | 'pending';
+} {
+  const raw = String(rawDeviceInfo || '');
+  if (!raw.startsWith(MANUAL_ATT_META_PREFIX)) {
+    return { deviceInfo: raw, isManualOverride: false };
+  }
+  try {
+    const parsed = JSON.parse(raw.slice(MANUAL_ATT_META_PREFIX.length));
+    return {
+      deviceInfo: String(parsed?.origDevice || ''),
+      isManualOverride: true,
+      manualRemark: parsed?.remark || '',
+      manualUpdatedById: parsed?.updatedById || undefined,
+      manualUpdatedByName: parsed?.updatedByName || undefined,
+      manualUpdatedByRole: parsed?.updatedByRole || undefined,
+      manualUpdatedAt: parsed?.updatedAt || undefined,
+      previousStatus: parsed?.previousStatus || undefined
+    };
+  } catch {
+    return { deviceInfo: raw, isManualOverride: false };
+  }
 }
 
 /**
@@ -219,14 +281,21 @@ export class InstituteDataStore {
   private pendingFlushAfterActive = false;
   private attendanceFlushPromise: Promise<boolean> | null = null;
   private pendingAttendanceFlushAfterActive = false;
+  private classroomFlushPromise: Promise<boolean> | null = null;
+  private pendingClassroomFlushAfterActive = false;
   private crmMetaFlushPromise: Promise<boolean> | null = null;
   private pendingCrmMetaFlushAfterActive = false;
   private examReportsFlushPromise: Promise<boolean> | null = null;
   private pendingExamReportsFlushAfterActive = false;
+  private notificationLogsFlushPromise: Promise<boolean> | null = null;
+  private pendingNotificationLogsFlushAfterActive = false;
   private pendingResetFaceMemberIds: Set<string> = new Set();
   private pendingDeletedInstituteIds: Set<string> = new Set();
+  private pendingDeletedBatchIds: Set<string> = new Set();
   private pendingDeletedAttemptIds: Set<string> = new Set();
   private pendingDeletedExamIds: Set<string> = new Set();
+  private pendingDeletedClassroomPostIds: Set<string> = new Set();
+  private pendingDeletedClassroomCommentIds: Set<string> = new Set();
   public hydratedFromSupabase = false;
 
   constructor() {
@@ -348,9 +417,12 @@ export class InstituteDataStore {
       }
 
       // 2. Sync Batches (Classes & Sections)
-      if (Array.isArray(this.data.batches) && this.data.batches.length > 0) {
+      const batchesToSync = (this.data.batches || []).filter(
+        b => !this.pendingDeletedBatchIds.has(b.id) && !this.pendingDeletedInstituteIds.has(b.instituteId)
+      );
+      if (batchesToSync.length > 0) {
         try {
-          const rows = this.data.batches.map(b => ({
+          const rows = batchesToSync.map(b => ({
             id: String(b.id),
             institute_id: String(b.instituteId),
             name: String(b.name || ''),
@@ -507,7 +579,25 @@ export class InstituteDataStore {
             created_at: p.createdAt || new Date().toISOString(),
             updated_at: p.updatedAt || new Date().toISOString()
           }));
-          await client.from('institute_student_progress').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+          const { error: progErr } = await client
+            .from('institute_student_progress')
+            .upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+          if (progErr && this.isMissingTableOrColumnError(progErr)) {
+            const baseRows = this.data.studentProgress.map(p => ({
+              id: String(p.id),
+              institute_id: String(p.instituteId),
+              student_user_id: String(p.studentUserId),
+              assignment_id: String(p.assignmentId),
+              master_content_id: String(p.masterContentId),
+              status: p.status || 'not_started',
+              progress_percent: Number(p.progressPercent || 0),
+              personal_notes: p.personalNotes || '',
+              added_to_workspace: Boolean(p.addedToWorkspace),
+              last_accessed_at: p.lastAccessedAt || new Date().toISOString(),
+              completed_at: p.completedAt || null
+            }));
+            await client.from('institute_student_progress').upsert(sanitizeForPostgres(baseRows), { onConflict: 'id' });
+          }
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing studentProgress:', (e as any)?.message || e);
         }
@@ -554,21 +644,49 @@ export class InstituteDataStore {
         }
       }
 
-      // 10. Sync Notices
+      // 10. Sync Notices (fixes description/batchIds loss + graceful fallback pre-migration)
       if (Array.isArray(this.data.notices) && this.data.notices.length > 0) {
         try {
-          const rows = this.data.notices.map(n => ({
-            id: String(n.id),
-            institute_id: String(n.instituteId),
-            title: String(n.title || ''),
-            content: String(n.content || n.body || ''),
-            target_role: n.targetRole || 'all',
-            target_batch_ids: Array.isArray(n.targetBatchIds) ? n.targetBatchIds : [],
-            priority: n.priority || 'normal',
-            created_by_name: n.createdByName || '',
-            created_at: n.createdAt || new Date().toISOString()
-          }));
-          await client.from('institute_notices').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+          const fullRows = this.data.notices.map(n => {
+            const bIds = Array.isArray(n.targetBatchIds) && n.targetBatchIds.length > 0
+              ? n.targetBatchIds
+              : (Array.isArray(n.batchIds) ? n.batchIds : []);
+            return {
+              id: String(n.id),
+              institute_id: String(n.instituteId),
+              title: String(n.title || ''),
+              content: String(n.content || n.description || n.body || ''),
+              target_role: n.targetRole || 'all',
+              target_batch_ids: bIds,
+              target_scope: n.targetScope || (bIds.length > 0 ? 'batch' : 'institute'),
+              category: n.category || 'general',
+              attachment_link: n.attachmentLink || '',
+              is_pinned: Boolean(n.isPinned),
+              read_by_user_ids: Array.isArray(n.readByUserIds) ? n.readByUserIds : [],
+              created_by_user_id: n.createdByUserId || '',
+              created_by_role: n.createdByRole || '',
+              priority: n.priority || 'normal',
+              created_by_name: n.createdByName || '',
+              created_at: n.createdAt || new Date().toISOString()
+            };
+          });
+          const { error: nErr } = await client
+            .from('institute_notices')
+            .upsert(sanitizeForPostgres(fullRows), { onConflict: 'id' });
+          if (nErr && this.isMissingTableOrColumnError(nErr)) {
+            const baseRows = fullRows.map(r => ({
+              id: r.id,
+              institute_id: r.institute_id,
+              title: r.title,
+              content: r.content,
+              target_role: r.target_role,
+              target_batch_ids: r.target_batch_ids,
+              priority: r.priority,
+              created_by_name: r.created_by_name,
+              created_at: r.created_at
+            }));
+            await client.from('institute_notices').upsert(sanitizeForPostgres(baseRows), { onConflict: 'id' });
+          }
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing notices:', (e as any)?.message || e);
         }
@@ -577,19 +695,39 @@ export class InstituteDataStore {
       // 11. Sync Timetable
       if (Array.isArray(this.data.timetable) && this.data.timetable.length > 0) {
         try {
-          const rows = this.data.timetable.map(t => ({
+          const fullRows = this.data.timetable.map(t => ({
             id: String(t.id),
             institute_id: String(t.instituteId),
             batch_id: t.batchId || null,
+            batch_name: t.batchName || '',
             day_of_week: t.dayOfWeek || 'Monday',
             start_time: t.startTime || '',
             end_time: t.endTime || '',
             subject: t.subject || '',
+            topic_title: t.topicTitle || '',
+            teacher_user_id: t.teacherUserId || '',
             teacher_name: t.teacherName || '',
             room: t.room || t.roomOrLink || '',
             created_at: t.createdAt || new Date().toISOString()
           }));
-          await client.from('institute_timetable').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+          const { error: ttErr } = await client
+            .from('institute_timetable')
+            .upsert(sanitizeForPostgres(fullRows), { onConflict: 'id' });
+          if (ttErr && this.isMissingTableOrColumnError(ttErr)) {
+            const baseRows = fullRows.map(r => ({
+              id: r.id,
+              institute_id: r.institute_id,
+              batch_id: r.batch_id,
+              day_of_week: r.day_of_week,
+              start_time: r.start_time,
+              end_time: r.end_time,
+              subject: r.subject,
+              teacher_name: r.teacher_name,
+              room: r.room,
+              created_at: r.created_at
+            }));
+            await client.from('institute_timetable').upsert(sanitizeForPostgres(baseRows), { onConflict: 'id' });
+          }
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing timetable:', (e as any)?.message || e);
         }
@@ -655,6 +793,8 @@ export class InstituteDataStore {
           ...JSON.parse(JSON.stringify(defaultInstituteState)),
           ...parsed
         };
+        if (!Array.isArray(this.data.classroomPosts)) this.data.classroomPosts = [];
+        if (!Array.isArray(this.data.classroomComments)) this.data.classroomComments = [];
         // Defensive sanitation: ensure members have valid string loginId, email, and name
         if (Array.isArray(this.data.members)) {
           for (const m of this.data.members) {
@@ -830,6 +970,9 @@ export class InstituteDataStore {
     this.pendingDeletedInstituteIds.add(instituteId);
     this.data.attendanceSessions = (this.data.attendanceSessions || []).filter(s => s.instituteId !== instituteId);
     this.data.attendanceRecords = (this.data.attendanceRecords || []).filter(r => r.instituteId !== instituteId);
+    this.data.classroomPosts = (this.data.classroomPosts || []).filter(p => p.instituteId !== instituteId);
+    this.data.classroomComments = (this.data.classroomComments || []).filter(c => c.instituteId !== instituteId);
+    this.data.notificationLogs = (this.data.notificationLogs || []).filter(l => l.instituteId !== instituteId);
 
     // Cancel any pending debounced upsert so deleted rows aren't re-upserted
     if (this.syncDebounceTimer) {
@@ -841,6 +984,12 @@ export class InstituteDataStore {
     const client = this.getSupabaseClient();
     if (client) {
       await Promise.allSettled([
+        client.from('institute_notification_logs').delete().eq('institute_id', instituteId),
+        client.from('institute_attendance_records').delete().eq('institute_id', instituteId),
+        client.from('institute_attendance_sessions').delete().eq('institute_id', instituteId),
+        client.from('institute_face_profiles').delete().eq('institute_id', instituteId),
+        client.from('institute_classroom_comments').delete().eq('institute_id', instituteId),
+        client.from('institute_classroom_posts').delete().eq('institute_id', instituteId),
         client.from('institute_exam_attempts').delete().eq('institute_id', instituteId),
         client.from('institute_scheduled_exams').delete().eq('institute_id', instituteId),
         client.from('institute_student_progress').delete().eq('institute_id', instituteId),
@@ -857,6 +1006,7 @@ export class InstituteDataStore {
         await client.from('institutes').delete().eq('id', instituteId);
       } catch (_) {}
       await this.flushAttendanceAndFacesOnly().catch(() => {});
+      await this.flushClassroomOnly().catch(() => {});
     }
     return Array.from(affectedUserIds);
   }
@@ -930,6 +1080,76 @@ export class InstituteDataStore {
     this.save();
   }
 
+  /**
+   * Targeted 1-row Supabase update for a member's must_reset_password (and optional user_id),
+   * avoiding a heavy 13-table full sync on login / first-login password setup.
+   */
+  public async syncSingleMemberMustResetToSupabase(
+    memberId: string,
+    mustResetPassword: boolean,
+    userId?: string
+  ): Promise<boolean> {
+    if (!memberId) return true;
+    const target = (this.data.members || []).find(m => m.id === memberId);
+    if (target) {
+      target.mustResetPassword = mustResetPassword;
+      if (userId) target.userId = userId;
+      target.updatedAt = new Date().toISOString();
+      this.writeLocalDiskCache();
+    }
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    try {
+      const patch: Record<string, any> = {
+        must_reset_password: mustResetPassword,
+        updated_at: new Date().toISOString()
+      };
+      if (userId) patch.user_id = userId;
+      const { error } = await client
+        .from('institute_members')
+        .update(patch)
+        .eq('id', memberId);
+      if (error) {
+        console.warn('[InstituteStore] Targeted member must_reset_password update warning:', error.message);
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      console.warn('[InstituteStore] Targeted member update error:', err?.message || err);
+      return false;
+    }
+  }
+
+  /**
+   * Reads a single member's live must_reset_password flag from Supabase so stale
+   * serverless instances never trap a user in a password-reset loop after setting a new password.
+   */
+  public async checkFreshMemberMustResetFromSupabase(memberId: string): Promise<boolean | null> {
+    if (!USE_SUPABASE || !memberId || memberId.startsWith('mem-admin-') || memberId.startsWith('owner-')) {
+      return null;
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return null;
+    try {
+      const { data, error } = await client
+        .from('institute_members')
+        .select('must_reset_password')
+        .eq('id', memberId)
+        .maybeSingle();
+      if (error || !data) return null;
+      const freshVal = Boolean(data.must_reset_password);
+      const localMember = (this.data.members || []).find(m => m.id === memberId);
+      if (localMember && Boolean(localMember.mustResetPassword) !== freshVal) {
+        localMember.mustResetPassword = freshVal;
+        this.writeLocalDiskCache();
+      }
+      return freshVal;
+    } catch (_) {
+      return null;
+    }
+  }
+
   public getBatches(): InstituteBatch[] {
     this.reloadIfChanged();
     return this.data.batches;
@@ -938,6 +1158,155 @@ export class InstituteDataStore {
   public setBatches(list: InstituteBatch[]) {
     this.data.batches = list;
     this.save();
+  }
+
+  /**
+   * Permanently deletes a batch for an institute, unassigning its members (without deleting user accounts),
+   * stripping its references from assignments/notices/exams, and removing its timetable and classroom posts/comments.
+   * Historical exam attempts and attendance logs are preserved so student scorecards/records stay intact.
+   */
+  public async deleteBatchFromCloud(
+    instituteId: string,
+    batchId: string
+  ): Promise<{
+    batch: InstituteBatch;
+    unassignedMembersCount: number;
+    deletedTimetableCount: number;
+    deletedClassroomPostsCount: number;
+    orphanedAttachments: Array<{ storagePath: string; storageBackend?: 'supabase' | 'local' }>;
+  } | null> {
+    this.reloadIfChanged();
+    const batch = (this.data.batches || []).find(
+      b => b.id === batchId && b.instituteId === instituteId
+    );
+    if (!batch) return null;
+
+    this.pendingDeletedBatchIds.add(batchId);
+    const nowIso = new Date().toISOString();
+
+    // 1. Remove the batch record itself
+    this.data.batches = (this.data.batches || []).filter(
+      b => !(b.id === batchId && b.instituteId === instituteId)
+    );
+
+    // 2. Unassign members (students & teachers) from this batch without deleting their accounts
+    let unassignedMembersCount = 0;
+    for (const m of (this.data.members || [])) {
+      if (m.instituteId !== instituteId || !Array.isArray(m.batchIds)) continue;
+      if (m.batchIds.includes(batchId)) {
+        m.batchIds = m.batchIds.filter(id => id !== batchId);
+        m.updatedAt = nowIso;
+        unassignedMembersCount++;
+      }
+    }
+
+    // 3. Strip batch references from assignments, notices, and exams
+    for (const a of (this.data.assignments || [])) {
+      if (a.instituteId === instituteId && Array.isArray(a.batchIds) && a.batchIds.includes(batchId)) {
+        a.batchIds = a.batchIds.filter(id => id !== batchId);
+      }
+    }
+    for (const n of (this.data.notices || [])) {
+      if (n.instituteId !== instituteId) continue;
+      if (Array.isArray(n.batchIds) && n.batchIds.includes(batchId)) {
+        n.batchIds = n.batchIds.filter(id => id !== batchId);
+      }
+      if (Array.isArray(n.targetBatchIds) && n.targetBatchIds.includes(batchId)) {
+        n.targetBatchIds = n.targetBatchIds.filter(id => id !== batchId);
+      }
+    }
+    for (const ex of (this.data.exams || [])) {
+      if (ex.instituteId === instituteId && Array.isArray(ex.batchIds) && ex.batchIds.includes(batchId)) {
+        ex.batchIds = ex.batchIds.filter(id => id !== batchId);
+      }
+    }
+
+    // 4. Remove timetable entries for this batch
+    const beforeTt = (this.data.timetable || []).length;
+    this.data.timetable = (this.data.timetable || []).filter(
+      t => !(t.instituteId === instituteId && t.batchId === batchId)
+    );
+    const deletedTimetableCount = beforeTt - this.data.timetable.length;
+
+    // 5. Remove classroom posts & comments for this batch and identify unreferenced attachment files
+    const removedPosts = (this.data.classroomPosts || []).filter(
+      p => p.instituteId === instituteId && p.batchId === batchId
+    );
+    const removedPostIds = new Set(removedPosts.map(p => p.id));
+    for (const p of removedPosts) {
+      this.pendingDeletedClassroomPostIds.add(p.id);
+    }
+    this.data.classroomPosts = (this.data.classroomPosts || []).filter(
+      p => !(p.instituteId === instituteId && p.batchId === batchId)
+    );
+
+    const removedComments = (this.data.classroomComments || []).filter(
+      c => c.instituteId === instituteId && (c.batchId === batchId || removedPostIds.has(c.postId))
+    );
+    for (const c of removedComments) {
+      this.pendingDeletedClassroomCommentIds.add(c.id);
+    }
+    this.data.classroomComments = (this.data.classroomComments || []).filter(
+      c => !(c.instituteId === instituteId && (c.batchId === batchId || removedPostIds.has(c.postId)))
+    );
+
+    const remainingPaths = new Set<string>();
+    for (const p of (this.data.classroomPosts || [])) {
+      for (const att of (p.attachments || [])) {
+        if (att.storagePath) remainingPaths.add(att.storagePath);
+      }
+    }
+    const orphanedMap = new Map<string, { storagePath: string; storageBackend?: 'supabase' | 'local' }>();
+    for (const p of removedPosts) {
+      for (const att of (p.attachments || [])) {
+        if (!att.storagePath || remainingPaths.has(att.storagePath) || orphanedMap.has(att.storagePath)) continue;
+        orphanedMap.set(att.storagePath, {
+          storagePath: att.storagePath,
+          storageBackend: att.storageBackend
+        });
+      }
+    }
+
+    this.writeLocalDiskCache();
+
+    const client = this.getSupabaseClient();
+    if (client) {
+      let batchDelErr: any = null;
+      try {
+        const res = await client
+          .from('institute_batches')
+          .delete()
+          .match({ institute_id: instituteId, id: batchId });
+        batchDelErr = res.error;
+      } catch (err) {
+        batchDelErr = err;
+      }
+      if (deletedTimetableCount > 0) {
+        try {
+          await client
+            .from('institute_timetable')
+            .delete()
+            .match({ institute_id: instituteId, batch_id: batchId });
+        } catch (_) {}
+      }
+      await this.flushCriticalSync().catch(() => false);
+      if (removedPosts.length > 0 || removedComments.length > 0) {
+        await this.flushClassroomOnly().catch(() => false);
+      }
+      if (!batchDelErr) {
+        this.pendingDeletedBatchIds.delete(batchId);
+      }
+    } else {
+      this.pendingDeletedBatchIds.delete(batchId);
+    }
+
+    return {
+      batch,
+      unassignedMembersCount,
+      deletedTimetableCount,
+      deletedClassroomPostsCount: removedPosts.length,
+      orphanedAttachments: Array.from(orphanedMap.values())
+    };
   }
 
   public getSystemSettings(): InstituteSystemSettings {
@@ -1338,6 +1707,34 @@ export class InstituteDataStore {
     return false;
   }
 
+  public async deleteNoticeFromCloud(instituteId: string, noticeId: string): Promise<boolean> {
+    this.reloadIfChanged();
+    const initialLen = (this.data.notices || []).length;
+    this.data.notices = (this.data.notices || []).filter(
+      n => !(n.id === noticeId && n.instituteId === instituteId)
+    );
+    const client = this.getSupabaseClient();
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: delRows, error } = await client
+          .from('institute_notices')
+          .delete()
+          .match({ institute_id: instituteId, id: noticeId })
+          .select('id');
+        if (!error && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInCloud = true;
+        }
+      } catch (_) {}
+    }
+    if (this.data.notices.length !== initialLen || deletedInCloud) {
+      this.writeLocalDiskCache();
+      await this.flushCriticalSync().catch(() => false);
+      return true;
+    }
+    return false;
+  }
+
   public getTimetable(): InstituteTimetableEntry[] {
     this.reloadIfChanged();
     return this.data.timetable;
@@ -1364,6 +1761,34 @@ export class InstituteDataStore {
           .then(() => {})
           .catch(() => {});
       }
+      return true;
+    }
+    return false;
+  }
+
+  public async deleteTimetableEntryFromCloud(instituteId: string, entryId: string): Promise<boolean> {
+    this.reloadIfChanged();
+    const initialLen = (this.data.timetable || []).length;
+    this.data.timetable = (this.data.timetable || []).filter(
+      t => !(t.id === entryId && t.instituteId === instituteId)
+    );
+    const client = this.getSupabaseClient();
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: delRows, error } = await client
+          .from('institute_timetable')
+          .delete()
+          .match({ institute_id: instituteId, id: entryId })
+          .select('id');
+        if (!error && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInCloud = true;
+        }
+      } catch (_) {}
+    }
+    if (this.data.timetable.length !== initialLen || deletedInCloud) {
+      this.writeLocalDiskCache();
+      await this.flushCriticalSync().catch(() => false);
       return true;
     }
     return false;
@@ -1664,11 +2089,11 @@ export class InstituteDataStore {
     for (const s of cloudSessions || []) addSession(s);
     for (const s of localSessions || []) addSession(s);
 
-    const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const retentionMs = Date.now() - 365 * 24 * 60 * 60 * 1000;
     return Array.from(byId.values())
-      .filter(s => s.status === 'active' || new Date(s.createdAt).getTime() >= sevenDaysAgoMs)
+      .filter(s => s.status === 'active' || new Date(s.createdAt).getTime() >= retentionMs)
       .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
-      .slice(0, 500);
+      .slice(0, 5000);
   }
 
   private mergeAttendanceRecords(
@@ -1687,8 +2112,14 @@ export class InstituteDataStore {
         byKey.set(key, r);
         return;
       }
-      const existingTs = new Date(existing.timestamp || 0).getTime();
-      const incomingTs = new Date(r.timestamp || 0).getTime();
+      const existingTs = Math.max(
+        new Date(existing.manualUpdatedAt || 0).getTime(),
+        new Date(existing.timestamp || 0).getTime()
+      );
+      const incomingTs = Math.max(
+        new Date(r.manualUpdatedAt || 0).getTime(),
+        new Date(r.timestamp || 0).getTime()
+      );
       if (incomingTs >= existingTs) {
         byKey.set(key, r);
       }
@@ -1698,7 +2129,173 @@ export class InstituteDataStore {
 
     return Array.from(byKey.values())
       .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
-      .slice(0, 3000);
+      .slice(0, 25000);
+  }
+
+  private mergeClassroomPosts(
+    localPosts: InstituteClassroomPost[],
+    cloudPosts: InstituteClassroomPost[],
+    validInstituteIds?: Set<string>
+  ): InstituteClassroomPost[] {
+    const byId = new Map<string, InstituteClassroomPost>();
+    const addPost = (p: InstituteClassroomPost) => {
+      if (!p || !p.id) return;
+      if (this.pendingDeletedInstituteIds.has(p.instituteId)) return;
+      if (this.pendingDeletedClassroomPostIds.has(p.id)) return;
+      if (validInstituteIds && !validInstituteIds.has(p.instituteId)) return;
+      const existing = byId.get(p.id);
+      if (!existing) {
+        byId.set(p.id, p);
+        return;
+      }
+      const existingUpdated = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      const incomingUpdated = new Date(p.updatedAt || p.createdAt || 0).getTime();
+      if (incomingUpdated >= existingUpdated) {
+        byId.set(p.id, p);
+      }
+    };
+    for (const p of cloudPosts || []) addPost(p);
+    for (const p of localPosts || []) addPost(p);
+
+    return Array.from(byId.values())
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  }
+
+  private mergeClassroomComments(
+    localComments: InstituteClassroomComment[],
+    cloudComments: InstituteClassroomComment[],
+    validInstituteIds?: Set<string>,
+    validPostIds?: Set<string>
+  ): InstituteClassroomComment[] {
+    const byId = new Map<string, InstituteClassroomComment>();
+    const addComment = (c: InstituteClassroomComment) => {
+      if (!c || !c.id) return;
+      if (this.pendingDeletedInstituteIds.has(c.instituteId)) return;
+      if (this.pendingDeletedClassroomPostIds.has(c.postId)) return;
+      if (this.pendingDeletedClassroomCommentIds.has(c.id)) return;
+      if (validInstituteIds && !validInstituteIds.has(c.instituteId)) return;
+      if (validPostIds && !validPostIds.has(c.postId)) return;
+      if (!byId.has(c.id)) {
+        byId.set(c.id, c);
+      }
+    };
+    for (const c of cloudComments || []) addComment(c);
+    for (const c of localComments || []) addComment(c);
+
+    return Array.from(byId.values())
+      .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+  }
+
+  private isMissingTableOrColumnError(err: any): boolean {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || '').toLowerCase();
+    return (
+      code === '42P01' ||
+      code === '42703' ||
+      code === 'PGRST204' ||
+      code === 'PGRST205' ||
+      msg.includes('does not exist') ||
+      msg.includes('could not find the table') ||
+      msg.includes('could not find the') ||
+      msg.includes('schema cache')
+    );
+  }
+
+  private isMissingClassroomTableError(err: any): boolean {
+    return this.isMissingTableOrColumnError(err);
+  }
+
+  private mapSupabaseAttendanceSessionRow(r: any): AttendanceSession {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      teacherId: String(r.teacher_id || ''),
+      teacherName: String(r.teacher_name || ''),
+      batchId: String(r.batch_id || ''),
+      batchName: String(r.batch_name || ''),
+      subject: String(r.subject || ''),
+      status: r.status === 'ended' ? 'ended' : 'active',
+      instituteLat: Number(r.institute_lat || 0),
+      instituteLng: Number(r.institute_lng || 0),
+      allowedRadiusMeters: Number(r.allowed_radius_meters || 100),
+      qrRotationIntervalSeconds: Number(r.qr_rotation_interval_seconds || 60),
+      secretToken: String(r.secret_token || ''),
+      expiresAt: r.expires_at || undefined,
+      createdAt: r.created_at || new Date().toISOString(),
+      updatedAt: r.updated_at || r.created_at || new Date().toISOString()
+    };
+  }
+
+  private mapSupabaseAttendanceRecordRow(r: any): AttendanceRecord {
+    const decoded = decodeAttendanceManualMeta(r.device_info);
+    return {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      instituteId: String(r.institute_id),
+      batchId: String(r.batch_id || ''),
+      batchName: r.batch_name || '',
+      subject: r.subject || '',
+      teacherId: r.teacher_id || '',
+      teacherName: r.teacher_name || '',
+      studentId: String(r.student_id),
+      studentName: String(r.student_name || ''),
+      studentLoginId: String(r.student_login_id || ''),
+      timestamp: r.recorded_at || r.timestamp || new Date().toISOString(),
+      status: (r.status || 'present') as any,
+      verificationMethod: (r.verification_method || 'sequential_camera') as any,
+      studentLat: Number(r.student_lat || 0),
+      studentLng: Number(r.student_lng || 0),
+      distanceMeters: Number(r.distance_meters || 0),
+      faceVerified: Boolean(r.face_verified),
+      faceConfidenceScore: Number(r.face_confidence_score || 0),
+      capturedFacePhotoUrl: r.captured_face_photo_url || '',
+      deviceInfo: decoded.deviceInfo,
+      ipAddress: r.ip_address || '',
+      isManualOverride: decoded.isManualOverride || r.verification_method === 'manual_override',
+      manualRemark: decoded.manualRemark,
+      manualUpdatedById: decoded.manualUpdatedById,
+      manualUpdatedByName: decoded.manualUpdatedByName,
+      manualUpdatedByRole: decoded.manualUpdatedByRole,
+      manualUpdatedAt: decoded.manualUpdatedAt,
+      previousStatus: decoded.previousStatus
+    };
+  }
+
+  private mapSupabaseClassroomPostRow(r: any): InstituteClassroomPost {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      batchId: String(r.batch_id),
+      subject: String(r.subject || 'General'),
+      postType: (r.post_type || 'material') as any,
+      title: String(r.title || ''),
+      bodyText: String(r.body_text || ''),
+      attachments: Array.isArray(r.attachments) ? r.attachments : [],
+      links: Array.isArray(r.links) ? r.links : [],
+      dueDate: r.due_date || null,
+      isPinned: Boolean(r.is_pinned),
+      status: (r.status || 'published') as any,
+      createdByUserId: String(r.created_by_user_id || ''),
+      createdByName: String(r.created_by_name || ''),
+      createdByRole: String(r.created_by_role || 'teacher'),
+      createdAt: r.created_at || new Date().toISOString(),
+      updatedAt: r.updated_at || r.created_at || new Date().toISOString()
+    };
+  }
+
+  private mapSupabaseClassroomCommentRow(r: any): InstituteClassroomComment {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      postId: String(r.post_id),
+      batchId: String(r.batch_id),
+      authorUserId: String(r.author_user_id || ''),
+      authorName: String(r.author_name || 'Member'),
+      authorRole: String(r.author_role || 'institute_student'),
+      body: String(r.body || ''),
+      createdAt: r.created_at || new Date().toISOString()
+    };
   }
 
   private applyHydratedSystemConfigs(configRows: any[] | null | undefined, validInstituteIds?: Set<string>): void {
@@ -1753,6 +2350,28 @@ export class InstituteDataStore {
           this.data.attendanceRecords = this.mergeAttendanceRecords(
             this.data.attendanceRecords || [],
             records,
+            validInstituteIds
+          );
+        } else if (row.key === 'institute_classroom_state') {
+          const posts = Array.isArray(parsed.classroomPosts) ? parsed.classroomPosts : [];
+          const comments = Array.isArray(parsed.classroomComments) ? parsed.classroomComments : [];
+          this.data.classroomPosts = this.mergeClassroomPosts(
+            this.data.classroomPosts || [],
+            posts,
+            validInstituteIds
+          );
+          const validPostIds = new Set((this.data.classroomPosts || []).map(p => p.id));
+          this.data.classroomComments = this.mergeClassroomComments(
+            this.data.classroomComments || [],
+            comments,
+            validInstituteIds,
+            validPostIds
+          );
+        } else if (row.key === 'institute_notification_logs') {
+          const logs = Array.isArray(parsed.logs) ? parsed.logs : Array.isArray(parsed) ? parsed : [];
+          this.data.notificationLogs = this.mergeNotificationLogs(
+            this.data.notificationLogs || [],
+            logs,
             validInstituteIds
           );
         }
@@ -1819,8 +2438,10 @@ export class InstituteDataStore {
           'institute_system_settings',
           'institute_face_profiles',
           'institute_attendance_state',
+          'institute_classroom_state',
           'institute_member_crm_meta',
-          'institute_exam_reports_archive'
+          'institute_exam_reports_archive',
+          'institute_notification_logs'
         ])
       ]);
 
@@ -1829,7 +2450,9 @@ export class InstituteDataStore {
       this.data.institutes = instRows.map((r: any) => this.mapSupabaseInstituteRow(r));
 
       if (Array.isArray(batchesRes.data)) {
-        this.data.batches = batchesRes.data.map((b: any) => this.mapSupabaseBatchRow(b));
+        this.data.batches = batchesRes.data
+          .filter((b: any) => !this.pendingDeletedBatchIds.has(b.id) && !this.pendingDeletedInstituteIds.has(b.institute_id))
+          .map((b: any) => this.mapSupabaseBatchRow(b));
       }
 
       if (Array.isArray(membersRes.data)) {
@@ -1844,7 +2467,15 @@ export class InstituteDataStore {
           name: m.full_name || 'Member',
           email: m.email || '',
           phone: m.phone || '',
+          parentName: m.parent_name || undefined,
+          parentEmail: m.parent_email || undefined,
           parentPhone: m.parent_phone || '',
+          crmNotes: m.crm_notes || undefined,
+          specialization: m.specialization || undefined,
+          lastLoginAt: m.last_login_at || undefined,
+          lastPortalHeartbeatAt: m.last_portal_heartbeat_at || undefined,
+          totalPortalMinutes: m.total_portal_minutes !== undefined ? Number(m.total_portal_minutes || 0) : undefined,
+          activePortalDays: Array.isArray(m.active_portal_days) ? m.active_portal_days : undefined,
           batchIds: Array.isArray(m.batch_ids) ? m.batch_ids : [],
           folderIds: Array.isArray(m.folder_ids) ? m.folder_ids : [],
           planDurationMonths: m.plan_duration_months || 3,
@@ -2023,12 +2654,16 @@ export class InstituteDataStore {
             : Array.isArray(n.target_batch_ids)
             ? n.target_batch_ids
             : [];
+          const textVal = n.content || n.description || n.body || '';
           return {
             id: n.id,
             instituteId: n.institute_id,
             title: n.title,
-            content: n.content || n.body || '',
-            body: n.content || n.body || '',
+            description: textVal,
+            content: textVal,
+            body: textVal,
+            category: n.category || 'general',
+            attachmentLink: n.attachment_link || '',
             targetRole: n.target_role || 'all',
             targetScope: n.target_scope || (bIds.length > 0 ? 'batch' : 'institute'),
             batchIds: bIds,
@@ -2036,7 +2671,9 @@ export class InstituteDataStore {
             readByUserIds: Array.isArray(n.read_by_user_ids) ? n.read_by_user_ids : [],
             isPinned: Boolean(n.is_pinned),
             priority: n.priority || 'normal',
+            createdByUserId: n.created_by_user_id || '',
             createdByName: n.created_by_name || '',
+            createdByRole: n.created_by_role || 'teacher',
             createdAt: n.created_at
           } as any;
         });
@@ -2047,11 +2684,15 @@ export class InstituteDataStore {
           id: t.id,
           instituteId: t.institute_id,
           batchId: t.batch_id,
+          batchName: t.batch_name || '',
           dayOfWeek: t.day_of_week,
           startTime: t.start_time,
           endTime: t.end_time,
           subject: t.subject,
+          topicTitle: t.topic_title || t.subject || '',
+          teacherUserId: t.teacher_user_id || '',
           teacherName: t.teacher_name || '',
+          roomOrLink: t.room || t.room_or_link || '',
           room: t.room || t.room_or_link || '',
           createdAt: t.created_at
         } as any));
@@ -2081,6 +2722,10 @@ export class InstituteDataStore {
         } catch (_) {}
       }
       this.hydratedFromSupabase = true;
+      await Promise.all([
+        this.refreshAttendanceAndFacesFromSupabase().catch(() => {}),
+        this.refreshClassroomFromSupabase().catch(() => {})
+      ]);
       console.log('[InstituteStore Hydrate] Successfully hydrated full B2B state from Supabase cloud!');
     } catch (e: any) {
       console.warn('[InstituteStore Hydrate] Non-fatal error hydrating from Supabase:', e?.message || e);
@@ -2115,8 +2760,10 @@ export class InstituteDataStore {
           'institute_system_settings',
           'institute_face_profiles',
           'institute_attendance_state',
+          'institute_classroom_state',
           'institute_member_crm_meta',
-          'institute_exam_reports_archive'
+          'institute_exam_reports_archive',
+          'institute_notification_logs'
         ])
       ]);
 
@@ -2177,10 +2824,10 @@ export class InstituteDataStore {
 
       if (Array.isArray(batchesRes.data)) {
         this.data.batches = batchesRes.data
-          .filter((b: any) => dbInstIds.has(b.institute_id))
+          .filter((b: any) => dbInstIds.has(b.institute_id) && !this.pendingDeletedBatchIds.has(b.id))
           .map((b: any) => this.mapSupabaseBatchRow(b));
       } else {
-        this.data.batches = (this.data.batches || []).filter(b => dbInstIds.has(b.instituteId));
+        this.data.batches = (this.data.batches || []).filter(b => dbInstIds.has(b.instituteId) && !this.pendingDeletedBatchIds.has(b.id));
       }
 
       this.applyHydratedSystemConfigs(sysConfigRes?.data, dbInstIds);
@@ -2194,6 +2841,8 @@ export class InstituteDataStore {
       this.data.notices = (this.data.notices || []).filter(n => dbInstIds.has(n.instituteId));
       this.data.timetable = (this.data.timetable || []).filter(t => dbInstIds.has(t.instituteId));
       this.data.walletTransactions = (this.data.walletTransactions || []).filter(w => dbInstIds.has(w.instituteId));
+      this.data.classroomPosts = (this.data.classroomPosts || []).filter(p => dbInstIds.has(p.instituteId));
+      this.data.classroomComments = (this.data.classroomComments || []).filter(c => dbInstIds.has(c.instituteId));
 
       // Update disk cache without triggering redundant sync
       if (process.env.DISABLE_LOCAL_DISK_DB !== 'true') {
@@ -2216,14 +2865,63 @@ export class InstituteDataStore {
   }
 
   /**
-   * Lightweight ~40ms Supabase refresh specifically for live attendance sessions,
-   * attendance records, and enrolled student Face IDs across serverless instances.
+   * Lightweight Supabase refresh specifically for live attendance sessions,
+   * attendance records (calendar), and enrolled student Face IDs across serverless instances.
+   * Uses dedicated SQL tables when migrated, with automatic fallback/carry-over from system_configs.
    */
   public async refreshAttendanceAndFacesFromSupabase(): Promise<void> {
     if (!USE_SUPABASE) return;
     const client = this.getSupabaseClient();
     if (!client) return;
     try {
+      const [sessRes, recRes, faceRes] = await Promise.all([
+        client.from('institute_attendance_sessions').select('*'),
+        client.from('institute_attendance_records').select('*'),
+        client.from('institute_face_profiles').select('*')
+      ]);
+
+      const relMissing =
+        this.isMissingTableOrColumnError(sessRes.error) ||
+        this.isMissingTableOrColumnError(recRes.error) ||
+        this.isMissingTableOrColumnError(faceRes.error);
+
+      if (!relMissing && !sessRes.error && !recRes.error && !faceRes.error) {
+        const cloudSessions = (sessRes.data || []).map((r: any) => this.mapSupabaseAttendanceSessionRow(r));
+        const cloudRecords = (recRes.data || []).map((r: any) => this.mapSupabaseAttendanceRecordRow(r));
+        const cloudFaces = Array.isArray(faceRes.data) ? faceRes.data : [];
+
+        if (cloudSessions.length > 0 || cloudRecords.length > 0 || cloudFaces.length > 0) {
+          this.data.attendanceSessions = this.mergeAttendanceSessions(
+            this.data.attendanceSessions || [],
+            cloudSessions
+          );
+          this.data.attendanceRecords = this.mergeAttendanceRecords(
+            this.data.attendanceRecords || [],
+            cloudRecords
+          );
+
+          const faceByMemberId = new Map<string, any>();
+          const faceByUserId = new Map<string, any>();
+          for (const f of cloudFaces) {
+            if (!f?.registered_face_photo) continue;
+            faceByMemberId.set(String(f.member_id), f);
+            if (f.user_id) faceByUserId.set(String(f.user_id), f);
+          }
+          for (const m of (this.data.members || [])) {
+            if (this.pendingResetFaceMemberIds.has(m.id)) continue;
+            const profile = faceByMemberId.get(m.id) || faceByUserId.get(m.userId);
+            if (profile?.registered_face_photo) {
+              m.registeredFacePhoto = profile.registered_face_photo;
+              m.faceEnrolled = true;
+              m.faceEnrolledAt = profile.face_enrolled_at || m.faceEnrolledAt;
+            }
+          }
+          this.writeLocalDiskCache();
+          return;
+        }
+      }
+
+      // Fallback / pre-migration carry-over via system_configs
       const { data, error } = await client
         .from('system_configs')
         .select('key, value')
@@ -2237,7 +2935,8 @@ export class InstituteDataStore {
 
   /**
    * Fast atomic read-merge-write persistence specifically for live attendance sessions,
-   * attendance records, and enrolled student Face IDs (~50-80ms vs ~6s full 13-table sync).
+   * attendance records (calendar), and enrolled student Face IDs.
+   * Writes to dedicated SQL tables when migrated, with seamless system_configs fallback.
    */
   public async flushAttendanceAndFacesOnly(maxRetries = 2): Promise<boolean> {
     if (!USE_SUPABASE) return true;
@@ -2253,25 +2952,57 @@ export class InstituteDataStore {
     const executeFlush = async (): Promise<boolean> => {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          const { data: existingRows, error: readErr } = await client
-            .from('system_configs')
-            .select('key, value')
-            .in('key', ['institute_attendance_state', 'institute_face_profiles']);
-          if (readErr) throw readErr;
-
           let cloudSessions: AttendanceSession[] = [];
           let cloudRecords: AttendanceRecord[] = [];
           let cloudFaceProfiles: Record<string, any> = {};
+          let useSystemConfigFallback = false;
 
-          for (const row of existingRows || []) {
-            if (!row?.key || !row?.value) continue;
-            const parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
-            if (!parsed || typeof parsed !== 'object') continue;
-            if (row.key === 'institute_attendance_state') {
-              cloudSessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
-              cloudRecords = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
-            } else if (row.key === 'institute_face_profiles') {
-              cloudFaceProfiles = parsed;
+          // 1. Read existing cloud state from dedicated relational tables first
+          const [sessRes, recRes, faceRes] = await Promise.all([
+            client.from('institute_attendance_sessions').select('*'),
+            client.from('institute_attendance_records').select('*'),
+            client.from('institute_face_profiles').select('*')
+          ]);
+
+          const relMissing =
+            this.isMissingTableOrColumnError(sessRes.error) ||
+            this.isMissingTableOrColumnError(recRes.error) ||
+            this.isMissingTableOrColumnError(faceRes.error);
+
+          if (relMissing) {
+            useSystemConfigFallback = true;
+            const { data: existingRows, error: readErr } = await client
+              .from('system_configs')
+              .select('key, value')
+              .in('key', ['institute_attendance_state', 'institute_face_profiles']);
+            if (readErr) throw readErr;
+
+            for (const row of existingRows || []) {
+              if (!row?.key || !row?.value) continue;
+              const parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+              if (!parsed || typeof parsed !== 'object') continue;
+              if (row.key === 'institute_attendance_state') {
+                cloudSessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
+                cloudRecords = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
+              } else if (row.key === 'institute_face_profiles') {
+                cloudFaceProfiles = parsed;
+              }
+            }
+          } else {
+            if (sessRes.error) throw sessRes.error;
+            if (recRes.error) throw recRes.error;
+            if (faceRes.error) throw faceRes.error;
+
+            cloudSessions = (sessRes.data || []).map((r: any) => this.mapSupabaseAttendanceSessionRow(r));
+            cloudRecords = (recRes.data || []).map((r: any) => this.mapSupabaseAttendanceRecordRow(r));
+            for (const f of (faceRes.data || [])) {
+              if (!f?.member_id || !f?.registered_face_photo) continue;
+              cloudFaceProfiles[String(f.member_id)] = {
+                userId: String(f.user_id || ''),
+                registeredFacePhoto: f.registered_face_photo,
+                faceEnrolled: Boolean(f.face_enrolled !== false),
+                faceEnrolledAt: f.face_enrolled_at
+              };
             }
           }
 
@@ -2293,7 +3024,12 @@ export class InstituteDataStore {
             }
           }
 
-          const mergedFaceProfiles: Record<string, { userId: string; registeredFacePhoto: string; faceEnrolled: boolean; faceEnrolledAt?: string }> = {};
+          const memberInstById = new Map<string, string>();
+          for (const m of (this.data.members || [])) {
+            memberInstById.set(m.id, m.instituteId);
+          }
+
+          const mergedFaceProfiles: Record<string, { instituteId?: string; userId: string; registeredFacePhoto: string; faceEnrolled: boolean; faceEnrolledAt?: string }> = {};
           for (const [memberId, profile] of Object.entries(cloudFaceProfiles)) {
             if (
               !profile?.registeredFacePhoto ||
@@ -2302,7 +3038,13 @@ export class InstituteDataStore {
             ) {
               continue;
             }
-            mergedFaceProfiles[memberId] = profile;
+            mergedFaceProfiles[memberId] = {
+              instituteId: memberInstById.get(memberId),
+              userId: profile.userId,
+              registeredFacePhoto: profile.registeredFacePhoto,
+              faceEnrolled: true,
+              faceEnrolledAt: profile.faceEnrolledAt
+            };
           }
           for (const m of (this.data.members || [])) {
             if (
@@ -2312,6 +3054,7 @@ export class InstituteDataStore {
               m.registeredFacePhoto
             ) {
               mergedFaceProfiles[m.id] = {
+                instituteId: m.instituteId,
                 userId: m.userId,
                 registeredFacePhoto: m.registeredFacePhoto,
                 faceEnrolled: true,
@@ -2321,27 +3064,170 @@ export class InstituteDataStore {
           }
 
           const nowSyncIso = new Date().toISOString();
-          const { error: upsertErr } = await client
-            .from('system_configs')
-            .upsert(
-              [
-                {
-                  key: 'institute_attendance_state',
-                  value: JSON.stringify({
-                    attendanceSessions: mergedSessions,
-                    attendanceRecords: mergedRecords
-                  }),
-                  updated_at: nowSyncIso
-                },
-                {
-                  key: 'institute_face_profiles',
-                  value: JSON.stringify(mergedFaceProfiles),
-                  updated_at: nowSyncIso
+
+          if (!useSystemConfigFallback) {
+            if (this.pendingResetFaceMemberIds.size > 0) {
+              const resetIds = Array.from(this.pendingResetFaceMemberIds);
+              await client
+                .from('institute_face_profiles')
+                .delete()
+                .in('member_id', resetIds);
+
+              // Also prune from legacy system_configs['institute_face_profiles'] so reset faces never resurrect
+              try {
+                const { data: legacyFaceRow } = await client
+                  .from('system_configs')
+                  .select('value')
+                  .eq('key', 'institute_face_profiles')
+                  .maybeSingle();
+                if (legacyFaceRow?.value) {
+                  const parsedLegacy =
+                    typeof legacyFaceRow.value === 'string'
+                      ? JSON.parse(legacyFaceRow.value)
+                      : legacyFaceRow.value;
+                  if (parsedLegacy && typeof parsedLegacy === 'object') {
+                    let changed = false;
+                    for (const rid of resetIds) {
+                      if (rid in parsedLegacy) {
+                        delete parsedLegacy[rid];
+                        changed = true;
+                      }
+                    }
+                    if (changed) {
+                      await client.from('system_configs').upsert(
+                        [
+                          {
+                            key: 'institute_face_profiles',
+                            value: JSON.stringify(parsedLegacy),
+                            updated_at: nowSyncIso
+                          }
+                        ],
+                        { onConflict: 'key' }
+                      );
+                    }
+                  }
                 }
-              ],
-              { onConflict: 'key' }
-            );
-          if (upsertErr) throw upsertErr;
+              } catch (_) {}
+            }
+
+            if (mergedSessions.length > 0) {
+              const sessRows = mergedSessions.map(s => ({
+                id: String(s.id),
+                institute_id: String(s.instituteId),
+                teacher_id: String(s.teacherId || ''),
+                teacher_name: String(s.teacherName || ''),
+                batch_id: String(s.batchId || ''),
+                batch_name: String(s.batchName || ''),
+                subject: String(s.subject || ''),
+                status: s.status === 'ended' ? 'ended' : 'active',
+                institute_lat: Number(s.instituteLat || 0),
+                institute_lng: Number(s.instituteLng || 0),
+                allowed_radius_meters: Math.round(Number(s.allowedRadiusMeters || 100)),
+                qr_rotation_interval_seconds: Math.round(Number(s.qrRotationIntervalSeconds || 60)),
+                secret_token: String(s.secretToken || ''),
+                expires_at: s.expiresAt || null,
+                created_at: s.createdAt || nowSyncIso,
+                updated_at: s.updatedAt || nowSyncIso
+              }));
+              const { error: upSessErr } = await client
+                .from('institute_attendance_sessions')
+                .upsert(sanitizeForPostgres(sessRows), { onConflict: 'id' });
+              if (upSessErr) {
+                if (this.isMissingTableOrColumnError(upSessErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  throw upSessErr;
+                }
+              }
+            }
+
+            if (!useSystemConfigFallback && mergedRecords.length > 0) {
+              const recRows = mergedRecords.map(r => ({
+                id: String(r.id),
+                session_id: String(r.sessionId),
+                institute_id: String(r.instituteId),
+                batch_id: String(r.batchId || ''),
+                batch_name: String(r.batchName || ''),
+                subject: String(r.subject || ''),
+                teacher_id: String(r.teacherId || ''),
+                teacher_name: String(r.teacherName || ''),
+                student_id: String(r.studentId),
+                student_name: String(r.studentName || ''),
+                student_login_id: String(r.studentLoginId || ''),
+                recorded_at: r.timestamp || nowSyncIso,
+                status: r.status || 'present',
+                verification_method: r.verificationMethod || 'sequential_camera',
+                student_lat: Number(r.studentLat || 0),
+                student_lng: Number(r.studentLng || 0),
+                distance_meters: Number(r.distanceMeters || 0),
+                face_verified: Boolean(r.faceVerified),
+                face_confidence_score: Number(r.faceConfidenceScore || 0),
+                captured_face_photo_url: String(r.capturedFacePhotoUrl || ''),
+                device_info: encodeAttendanceDeviceInfo(r),
+                ip_address: String(r.ipAddress || '')
+              }));
+              const { error: upRecErr } = await client
+                .from('institute_attendance_records')
+                .upsert(sanitizeForPostgres(recRows), { onConflict: 'id' });
+              if (upRecErr) {
+                if (this.isMissingTableOrColumnError(upRecErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  throw upRecErr;
+                }
+              }
+            }
+
+            if (!useSystemConfigFallback) {
+              const faceRows = Object.entries(mergedFaceProfiles)
+                .filter(([, p]) => Boolean(p.instituteId && p.registeredFacePhoto))
+                .map(([memberId, p]) => ({
+                  member_id: memberId,
+                  institute_id: String(p.instituteId),
+                  user_id: String(p.userId || ''),
+                  registered_face_photo: p.registeredFacePhoto,
+                  face_enrolled: true,
+                  face_enrolled_at: p.faceEnrolledAt || nowSyncIso,
+                  updated_at: nowSyncIso
+                }));
+              if (faceRows.length > 0) {
+                const { error: upFaceErr } = await client
+                  .from('institute_face_profiles')
+                  .upsert(sanitizeForPostgres(faceRows), { onConflict: 'member_id' });
+                if (upFaceErr) {
+                  if (this.isMissingTableOrColumnError(upFaceErr)) {
+                    useSystemConfigFallback = true;
+                  } else {
+                    throw upFaceErr;
+                  }
+                }
+              }
+            }
+          }
+
+          if (useSystemConfigFallback) {
+            const { error: upsertErr } = await client
+              .from('system_configs')
+              .upsert(
+                [
+                  {
+                    key: 'institute_attendance_state',
+                    value: JSON.stringify({
+                      attendanceSessions: mergedSessions,
+                      attendanceRecords: mergedRecords
+                    }),
+                    updated_at: nowSyncIso
+                  },
+                  {
+                    key: 'institute_face_profiles',
+                    value: JSON.stringify(mergedFaceProfiles),
+                    updated_at: nowSyncIso
+                  }
+                ],
+                { onConflict: 'key' }
+              );
+            if (upsertErr) throw upsertErr;
+          }
 
           this.pendingResetFaceMemberIds.clear();
           this.writeLocalDiskCache();
@@ -2693,6 +3579,42 @@ export class InstituteDataStore {
             );
           if (upsertErr) throw upsertErr;
 
+          // Best-effort relational sync of CRM columns on institute_members (once master SQL is applied)
+          try {
+            const activeMembers = (this.data.members || []).filter(
+              m => m.status !== 'deleted' && !this.pendingDeletedInstituteIds.has(m.instituteId) && !m.id.startsWith('mem-admin-')
+            );
+            if (activeMembers.length > 0) {
+              const memberCrmRows = activeMembers.map(m => {
+                const meta = merged[m.id] || {};
+                return {
+                  id: String(m.id),
+                  institute_id: String(m.instituteId),
+                  user_id: String(m.userId),
+                  role: m.role || 'institute_student',
+                  status: m.status || 'active',
+                  login_id: String(m.loginId || ''),
+                  full_name: String(m.name || 'Member'),
+                  email: String(m.email || ''),
+                  phone: meta.phone ?? m.phone ?? '',
+                  parent_name: meta.parentName ?? m.parentName ?? '',
+                  parent_email: meta.parentEmail ?? m.parentEmail ?? '',
+                  parent_phone: meta.parentPhone ?? m.parentPhone ?? '',
+                  crm_notes: meta.crmNotes ?? m.crmNotes ?? '',
+                  specialization: meta.specialization ?? m.specialization ?? '',
+                  last_login_at: meta.lastLoginAt || m.lastLoginAt || null,
+                  last_portal_heartbeat_at: meta.lastPortalHeartbeatAt || m.lastPortalHeartbeatAt || null,
+                  total_portal_minutes: Number(meta.totalPortalMinutes ?? m.totalPortalMinutes ?? 0),
+                  active_portal_days: Array.isArray(meta.activePortalDays) ? meta.activePortalDays : (m.activePortalDays || []),
+                  updated_at: new Date().toISOString()
+                };
+              });
+              await client
+                .from('institute_members')
+                .upsert(sanitizeForPostgres(memberCrmRows), { onConflict: 'id' });
+            }
+          } catch (_) {}
+
           this.writeLocalDiskCache();
           return true;
         } catch (err: any) {
@@ -3030,6 +3952,550 @@ export class InstituteDataStore {
       if (this.pendingExamReportsFlushAfterActive) {
         this.pendingExamReportsFlushAfterActive = false;
         await this.flushExamReportsToSupabase(targetAttemptIds, maxRetries).catch(() => false);
+      }
+    }
+  }
+
+  // ==========================================================================
+  // CLASSROOM POSTS & DOUBT COMMENTS (Dual Relational + Serverless Fallback)
+  // ==========================================================================
+
+  public getClassroomPosts(): InstituteClassroomPost[] {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomPosts)) {
+      this.data.classroomPosts = [];
+    }
+    return this.data.classroomPosts;
+  }
+
+  public setClassroomPosts(list: InstituteClassroomPost[]): void {
+    this.data.classroomPosts = Array.isArray(list) ? list : [];
+    this.writeLocalDiskCache();
+  }
+
+  public getClassroomComments(): InstituteClassroomComment[] {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomComments)) {
+      this.data.classroomComments = [];
+    }
+    return this.data.classroomComments;
+  }
+
+  public setClassroomComments(list: InstituteClassroomComment[]): void {
+    this.data.classroomComments = Array.isArray(list) ? list : [];
+    this.writeLocalDiskCache();
+  }
+
+  public upsertClassroomPost(post: InstituteClassroomPost): InstituteClassroomPost {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomPosts)) {
+      this.data.classroomPosts = [];
+    }
+    this.pendingDeletedClassroomPostIds.delete(post.id);
+    const idx = this.data.classroomPosts.findIndex(p => p.id === post.id);
+    if (idx >= 0) {
+      this.data.classroomPosts[idx] = post;
+    } else {
+      this.data.classroomPosts.unshift(post);
+    }
+    this.writeLocalDiskCache();
+    return post;
+  }
+
+  public deleteClassroomPost(instituteId: string, postId: string): InstituteClassroomPost | null {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomPosts)) return null;
+    const target = this.data.classroomPosts.find(p => p.id === postId && p.instituteId === instituteId);
+    if (!target) return null;
+    this.pendingDeletedClassroomPostIds.add(postId);
+    this.data.classroomPosts = this.data.classroomPosts.filter(p => !(p.id === postId && p.instituteId === instituteId));
+    if (Array.isArray(this.data.classroomComments)) {
+      for (const c of this.data.classroomComments) {
+        if (c.postId === postId && c.instituteId === instituteId) {
+          this.pendingDeletedClassroomCommentIds.add(c.id);
+        }
+      }
+      this.data.classroomComments = this.data.classroomComments.filter(
+        c => !(c.postId === postId && c.instituteId === instituteId)
+      );
+    }
+    this.writeLocalDiskCache();
+    return target;
+  }
+
+  public addClassroomComment(comment: InstituteClassroomComment): InstituteClassroomComment {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomComments)) {
+      this.data.classroomComments = [];
+    }
+    this.pendingDeletedClassroomCommentIds.delete(comment.id);
+    this.data.classroomComments.push(comment);
+    this.writeLocalDiskCache();
+    return comment;
+  }
+
+  public deleteClassroomComment(instituteId: string, commentId: string): boolean {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomComments)) return false;
+    const idx = this.data.classroomComments.findIndex(c => c.id === commentId && c.instituteId === instituteId);
+    if (idx === -1) return false;
+    this.pendingDeletedClassroomCommentIds.add(commentId);
+    this.data.classroomComments.splice(idx, 1);
+    this.writeLocalDiskCache();
+    return true;
+  }
+
+  public async refreshClassroomFromSupabase(instituteId?: string): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+
+    try {
+      let postsQuery = client.from('institute_classroom_posts').select('*');
+      let commentsQuery = client.from('institute_classroom_comments').select('*');
+      if (instituteId) {
+        postsQuery = postsQuery.eq('institute_id', instituteId);
+        commentsQuery = commentsQuery.eq('institute_id', instituteId);
+      }
+
+      const [postsRes, commentsRes] = await Promise.all([postsQuery, commentsQuery]);
+
+      const relMissing =
+        this.isMissingClassroomTableError(postsRes.error) ||
+        this.isMissingClassroomTableError(commentsRes.error);
+
+      if (!relMissing && !postsRes.error && !commentsRes.error) {
+        const cloudPosts = (postsRes.data || []).map((r: any) => this.mapSupabaseClassroomPostRow(r));
+        const cloudComments = (commentsRes.data || []).map((r: any) => this.mapSupabaseClassroomCommentRow(r));
+
+        // If relational tables exist and returned data, treat them as primary for queried scope
+        if (cloudPosts.length > 0 || cloudComments.length > 0) {
+          this.data.classroomPosts = this.mergeClassroomPosts(
+            this.data.classroomPosts || [],
+            cloudPosts
+          );
+          const validPostIds = new Set((this.data.classroomPosts || []).map(p => p.id));
+          this.data.classroomComments = this.mergeClassroomComments(
+            this.data.classroomComments || [],
+            cloudComments,
+            undefined,
+            validPostIds
+          );
+          this.writeLocalDiskCache();
+          return;
+        }
+      }
+
+      // Fallback / pre-migration check via system_configs['institute_classroom_state']
+      const { data: cfgRow, error: cfgErr } = await client
+        .from('system_configs')
+        .select('key, value')
+        .eq('key', 'institute_classroom_state')
+        .maybeSingle();
+
+      if (!cfgErr && cfgRow?.value) {
+        const parsed = typeof cfgRow.value === 'string' ? JSON.parse(cfgRow.value) : cfgRow.value;
+        if (parsed && typeof parsed === 'object') {
+          const cloudPosts = Array.isArray(parsed.classroomPosts) ? parsed.classroomPosts : [];
+          const cloudComments = Array.isArray(parsed.classroomComments) ? parsed.classroomComments : [];
+          this.data.classroomPosts = this.mergeClassroomPosts(this.data.classroomPosts || [], cloudPosts);
+          const validPostIds = new Set((this.data.classroomPosts || []).map(p => p.id));
+          this.data.classroomComments = this.mergeClassroomComments(
+            this.data.classroomComments || [],
+            cloudComments,
+            undefined,
+            validPostIds
+          );
+          this.writeLocalDiskCache();
+        }
+      }
+    } catch (e: any) {
+      console.warn('[InstituteStore Classroom Refresh] Warning:', e?.message || e);
+    }
+  }
+
+  public async flushClassroomOnly(maxRetries = 2): Promise<boolean> {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+
+    if (this.classroomFlushPromise) {
+      this.pendingClassroomFlushAfterActive = true;
+      await this.classroomFlushPromise;
+      return this.flushClassroomOnly(maxRetries);
+    }
+
+    const executeFlush = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const localPosts = (this.data.classroomPosts || []).filter(
+            p => !this.pendingDeletedInstituteIds.has(p.instituteId) && !this.pendingDeletedClassroomPostIds.has(p.id)
+          );
+          const localComments = (this.data.classroomComments || []).filter(
+            c =>
+              !this.pendingDeletedInstituteIds.has(c.instituteId) &&
+              !this.pendingDeletedClassroomPostIds.has(c.postId) &&
+              !this.pendingDeletedClassroomCommentIds.has(c.id)
+          );
+
+          // 1. Try dedicated relational tables first
+          let useSystemConfigFallback = false;
+          try {
+            if (this.pendingDeletedClassroomPostIds.size > 0) {
+              const delIds = Array.from(this.pendingDeletedClassroomPostIds);
+              const { error: delPostErr } = await client
+                .from('institute_classroom_posts')
+                .delete()
+                .in('id', delIds);
+              if (delPostErr && this.isMissingClassroomTableError(delPostErr)) {
+                useSystemConfigFallback = true;
+              }
+            }
+            if (!useSystemConfigFallback && this.pendingDeletedClassroomCommentIds.size > 0) {
+              const delCommentIds = Array.from(this.pendingDeletedClassroomCommentIds);
+              const { error: delComErr } = await client
+                .from('institute_classroom_comments')
+                .delete()
+                .in('id', delCommentIds);
+              if (delComErr && this.isMissingClassroomTableError(delComErr)) {
+                useSystemConfigFallback = true;
+              }
+            }
+
+            if (!useSystemConfigFallback && localPosts.length > 0) {
+              const postRows = localPosts.map(p => ({
+                id: String(p.id),
+                institute_id: String(p.instituteId),
+                batch_id: String(p.batchId),
+                subject: String(p.subject || 'General'),
+                post_type: String(p.postType || 'material'),
+                title: String(p.title || ''),
+                body_text: String(p.bodyText || ''),
+                attachments: Array.isArray(p.attachments) ? p.attachments : [],
+                links: Array.isArray(p.links) ? p.links : [],
+                due_date: p.dueDate || null,
+                is_pinned: Boolean(p.isPinned),
+                status: String(p.status || 'published'),
+                created_by_user_id: String(p.createdByUserId || ''),
+                created_by_name: String(p.createdByName || ''),
+                created_by_role: String(p.createdByRole || 'teacher'),
+                created_at: p.createdAt || new Date().toISOString(),
+                updated_at: p.updatedAt || new Date().toISOString()
+              }));
+              const { error: upPostErr } = await client
+                .from('institute_classroom_posts')
+                .upsert(sanitizeForPostgres(postRows), { onConflict: 'id' });
+              if (upPostErr) {
+                if (this.isMissingClassroomTableError(upPostErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  console.warn('[InstituteStore Classroom] Post relational upsert warning:', upPostErr.message);
+                }
+              }
+            }
+
+            if (!useSystemConfigFallback && localComments.length > 0) {
+              const commentRows = localComments.map(c => ({
+                id: String(c.id),
+                institute_id: String(c.instituteId),
+                post_id: String(c.postId),
+                batch_id: String(c.batchId),
+                author_user_id: String(c.authorUserId || ''),
+                author_name: String(c.authorName || 'Member'),
+                author_role: String(c.authorRole || 'institute_student'),
+                body: String(c.body || ''),
+                created_at: c.createdAt || new Date().toISOString()
+              }));
+              const { error: upComErr } = await client
+                .from('institute_classroom_comments')
+                .upsert(sanitizeForPostgres(commentRows), { onConflict: 'id' });
+              if (upComErr) {
+                if (this.isMissingClassroomTableError(upComErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  console.warn('[InstituteStore Classroom] Comment relational upsert warning:', upComErr.message);
+                }
+              }
+            }
+          } catch (relEx: any) {
+            if (this.isMissingClassroomTableError(relEx)) {
+              useSystemConfigFallback = true;
+            }
+          }
+
+          // 2. Always keep system_configs['institute_classroom_state'] synchronized as read-merge-write
+          // fallback if relational tables aren't migrated yet (or for cross-instance resilience).
+          if (useSystemConfigFallback || localPosts.length > 0 || localComments.length > 0 || this.pendingDeletedClassroomPostIds.size > 0 || this.pendingDeletedClassroomCommentIds.size > 0) {
+            const { data: existingRow } = await client
+              .from('system_configs')
+              .select('key, value')
+              .eq('key', 'institute_classroom_state')
+              .maybeSingle();
+
+            let cloudPosts: InstituteClassroomPost[] = [];
+            let cloudComments: InstituteClassroomComment[] = [];
+            if (existingRow?.value) {
+              const parsed = typeof existingRow.value === 'string' ? JSON.parse(existingRow.value) : existingRow.value;
+              if (parsed && typeof parsed === 'object') {
+                cloudPosts = Array.isArray(parsed.classroomPosts) ? parsed.classroomPosts : [];
+                cloudComments = Array.isArray(parsed.classroomComments) ? parsed.classroomComments : [];
+              }
+            }
+
+            const mergedPosts = this.mergeClassroomPosts(localPosts, cloudPosts);
+            const validPostIds = new Set(mergedPosts.map(p => p.id));
+            const mergedComments = this.mergeClassroomComments(localComments, cloudComments, undefined, validPostIds);
+
+            this.data.classroomPosts = mergedPosts;
+            this.data.classroomComments = mergedComments;
+
+            const { error: cfgUpsertErr } = await client
+              .from('system_configs')
+              .upsert(
+                [
+                  {
+                    key: 'institute_classroom_state',
+                    value: JSON.stringify(
+                      sanitizeForPostgres({
+                        classroomPosts: mergedPosts,
+                        classroomComments: mergedComments
+                      })
+                    ),
+                    updated_at: new Date().toISOString()
+                  }
+                ],
+                { onConflict: 'key' }
+              );
+            if (cfgUpsertErr && useSystemConfigFallback) {
+              throw cfgUpsertErr;
+            }
+          }
+
+          this.pendingDeletedClassroomPostIds.clear();
+          this.pendingDeletedClassroomCommentIds.clear();
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err: any) {
+          if (attempt >= maxRetries) {
+            console.error('[InstituteStore Classroom] Flush failed after retries:', err?.message || err);
+            return false;
+          }
+          await new Promise(r => setTimeout(r, 150 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+
+    this.classroomFlushPromise = executeFlush();
+    try {
+      return await this.classroomFlushPromise;
+    } finally {
+      this.classroomFlushPromise = null;
+      if (this.pendingClassroomFlushAfterActive) {
+        this.pendingClassroomFlushAfterActive = false;
+        await this.flushClassroomOnly(maxRetries).catch(() => false);
+      }
+    }
+  }
+
+  private mapSupabaseNotificationLogRow(r: any): InstituteNotificationLog {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      studentMemberId: String(r.student_member_id || ''),
+      studentName: String(r.student_name || 'Student'),
+      channel: r.channel === 'whatsapp' ? 'whatsapp' : 'email',
+      eventType: (r.event_type || 'daily_digest') as ParentNotificationEventType,
+      referenceKey: String(r.reference_key || ''),
+      recipient: String(r.recipient || ''),
+      status: (['sent', 'simulated', 'failed', 'skipped'].includes(r.status) ? r.status : 'sent') as InstituteNotificationLog['status'],
+      subjectOrSummary: String(r.subject_or_summary || ''),
+      attachmentFileName: r.attachment_file_name || undefined,
+      pdfStoragePath: r.pdf_storage_path || undefined,
+      providerMessageId: r.provider_message_id || undefined,
+      errorMessage: r.error_message || undefined,
+      createdAt: r.created_at || new Date().toISOString()
+    };
+  }
+
+  private mergeNotificationLogs(
+    localList: InstituteNotificationLog[],
+    cloudList: InstituteNotificationLog[],
+    validInstituteIds?: Set<string>
+  ): InstituteNotificationLog[] {
+    const cutoffMs = Date.now() - 180 * 24 * 60 * 60 * 1000;
+    const byId = new Map<string, InstituteNotificationLog>();
+    for (const item of [...(localList || []), ...(cloudList || [])]) {
+      if (!item?.id || !item?.instituteId) continue;
+      if (this.pendingDeletedInstituteIds.has(item.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(item.instituteId)) continue;
+      const ts = new Date(item.createdAt || 0).getTime();
+      if (!Number.isNaN(ts) && ts > 0 && ts < cutoffMs) continue;
+      const existing = byId.get(item.id);
+      if (!existing || new Date(item.createdAt || 0).getTime() >= new Date(existing.createdAt || 0).getTime()) {
+        byId.set(item.id, item);
+      }
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+      .slice(0, 10_000);
+  }
+
+  public getNotificationLogs(instituteId?: string): InstituteNotificationLog[] {
+    this.reloadIfChanged();
+    const list = Array.isArray(this.data.notificationLogs) ? this.data.notificationLogs : [];
+    const sorted = [...list].sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+    return instituteId ? sorted.filter(l => l.instituteId === instituteId) : sorted;
+  }
+
+  public hasDeliveredNotification(
+    instituteId: string,
+    studentMemberId: string,
+    eventType: ParentNotificationEventType,
+    referenceKey: string,
+    channel: 'email' | 'whatsapp'
+  ): boolean {
+    const list = this.getNotificationLogs(instituteId);
+    return list.some(
+      l =>
+        l.status === 'sent' &&
+        l.studentMemberId === studentMemberId &&
+        l.eventType === eventType &&
+        l.referenceKey === referenceKey &&
+        l.channel === channel
+    );
+  }
+
+  public appendNotificationLogs(entries: InstituteNotificationLog[]): void {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    this.reloadIfChanged();
+    this.data.notificationLogs = this.mergeNotificationLogs(
+      this.data.notificationLogs || [],
+      entries
+    );
+    this.writeLocalDiskCache();
+  }
+
+  public async refreshNotificationLogsFromSupabase(instituteId?: string): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      let query = client
+        .from('institute_notification_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(1000);
+      if (instituteId) query = query.eq('institute_id', instituteId);
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        const cloudLogs = data.map((r: any) => this.mapSupabaseNotificationLogRow(r));
+        this.data.notificationLogs = this.mergeNotificationLogs(this.data.notificationLogs || [], cloudLogs);
+        this.writeLocalDiskCache();
+        return;
+      }
+      const { data: cfgRow, error: cfgErr } = await client
+        .from('system_configs')
+        .select('key, value')
+        .eq('key', 'institute_notification_logs')
+        .maybeSingle();
+      if (!cfgErr && cfgRow?.value) {
+        const parsed = typeof cfgRow.value === 'string' ? JSON.parse(cfgRow.value) : cfgRow.value;
+        const logs = Array.isArray(parsed?.logs) ? parsed.logs : Array.isArray(parsed) ? parsed : [];
+        this.data.notificationLogs = this.mergeNotificationLogs(this.data.notificationLogs || [], logs);
+        this.writeLocalDiskCache();
+      }
+    } catch (e: any) {
+      console.warn('[InstituteStore Notifications Refresh] Warning:', e?.message || e);
+    }
+  }
+
+  public async flushNotificationLogsOnly(maxRetries = 2): Promise<boolean> {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+
+    if (this.notificationLogsFlushPromise) {
+      this.pendingNotificationLogsFlushAfterActive = true;
+      await this.notificationLogsFlushPromise;
+      return this.flushNotificationLogsOnly(maxRetries);
+    }
+
+    const executeFlush = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const logs = (this.data.notificationLogs || []).filter(
+            l => !this.pendingDeletedInstituteIds.has(l.instituteId)
+          );
+          let useFallback = false;
+          if (logs.length > 0) {
+            const rows = logs.slice(0, 500).map(l => ({
+              id: String(l.id),
+              institute_id: String(l.instituteId),
+              student_member_id: String(l.studentMemberId || ''),
+              student_name: String(l.studentName || 'Student'),
+              channel: String(l.channel || 'email'),
+              event_type: String(l.eventType || 'daily_digest'),
+              reference_key: String(l.referenceKey || ''),
+              recipient: String(l.recipient || ''),
+              status: String(l.status || 'sent'),
+              subject_or_summary: String(l.subjectOrSummary || ''),
+              attachment_file_name: l.attachmentFileName || null,
+              pdf_storage_path: l.pdfStoragePath || null,
+              provider_message_id: l.providerMessageId || null,
+              error_message: l.errorMessage || null,
+              created_at: l.createdAt || new Date().toISOString()
+            }));
+            const { error: upErr } = await client
+              .from('institute_notification_logs')
+              .upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+            if (upErr) {
+              if (this.isMissingClassroomTableError(upErr)) {
+                useFallback = true;
+              } else {
+                console.warn('[InstituteStore Notifications] Upsert warning:', upErr.message);
+              }
+            }
+          }
+
+          if (useFallback && logs.length > 0) {
+            await client
+              .from('system_configs')
+              .upsert(
+                [
+                  {
+                    key: 'institute_notification_logs',
+                    value: JSON.stringify(sanitizeForPostgres({ logs: logs.slice(0, 500) })),
+                    updated_at: new Date().toISOString()
+                  }
+                ],
+                { onConflict: 'key' }
+              );
+          }
+
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err: any) {
+          if (attempt >= maxRetries) {
+            console.warn('[InstituteStore Notifications] Flush failed:', err?.message || err);
+            return false;
+          }
+          await new Promise(r => setTimeout(r, 150 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+
+    this.notificationLogsFlushPromise = executeFlush();
+    try {
+      return await this.notificationLogsFlushPromise;
+    } finally {
+      this.notificationLogsFlushPromise = null;
+      if (this.pendingNotificationLogsFlushAfterActive) {
+        this.pendingNotificationLogsFlushAfterActive = false;
+        await this.flushNotificationLogsOnly(maxRetries).catch(() => false);
       }
     }
   }

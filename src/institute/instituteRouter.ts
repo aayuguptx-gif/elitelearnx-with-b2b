@@ -1,6 +1,8 @@
 import type { Express, Request, Response } from 'express';
 import crypto from 'crypto';
-import { supabase, USE_SUPABASE } from '../lib/supabase';
+import fs from 'fs';
+import path from 'path';
+import { supabase, getSupabaseAdmin, USE_SUPABASE } from '../lib/supabase';
 import { hashPassword, verifyPassword } from '../utils/password';
 import { sanitizeUserForClient } from '../utils/userSerializer';
 import { validateStrongPassword } from '../utils/validation';
@@ -33,8 +35,34 @@ import type {
   SharedContentType,
   StudentPlanDurationMonths,
   AttendanceSession,
-  AttendanceRecord
+  AttendanceRecord,
+  ClassroomAttachment,
+  ClassroomAttachmentKind,
+  ClassroomExternalLink,
+  ClassroomPostType,
+  InstituteClassroomComment,
+  InstituteClassroomPost,
+  ParentNotificationChannel,
+  ParentNotificationEventType,
+  ParentNotificationSettings
 } from './instituteTypes';
+import { buildStudentMonthlyReportData } from './reports/monthlyReportBuilder';
+import { detectPdfEngineReadiness } from './notifications/serverPdfRenderer';
+import { isEmailProviderConfigured } from './notifications/emailProvider';
+import { normalizeIndianWhatsAppPhone, resolveWhatsAppCredentials } from './notifications/whatsappProvider';
+import {
+  getEffectiveParentNotificationSettings,
+  getIstDateTimeParts,
+  getPreviousMonthKey,
+  maskParentNotificationSettingsForClient,
+  runDailyDigestForInstitute,
+  runMonthlyPdfBatchForInstitute,
+  runScheduledParentNotifications,
+  sendInstantAbsentAlertsForSession,
+  sendMonthlyPdfForStudent,
+  sendTestPreviewNotification,
+  sendTestReportAlertsForExam
+} from './notifications/parentNotificationService';
 import {
   computeRollingQrToken,
   computeRollingPasscode,
@@ -755,13 +783,18 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     }
 
     if (member && member.mustResetPassword && effectiveRole !== 'platform_admin') {
-      res.status(403).json({
-        success: false,
-        errorCode: 'MUST_RESET_PASSWORD',
-        mustResetPassword: true,
-        error: 'For your security, please replace your temporary password before accessing institute resources.'
-      });
-      return null;
+      const freshMustReset = await instituteStore.checkFreshMemberMustResetFromSupabase(member.id);
+      if (freshMustReset === false) {
+        member.mustResetPassword = false;
+      } else {
+        res.status(403).json({
+          success: false,
+          errorCode: 'MUST_RESET_PASSWORD',
+          mustResetPassword: true,
+          error: 'For your security, please replace your temporary password before accessing institute resources.'
+        });
+        return null;
+      }
     }
 
     return {
@@ -877,6 +910,19 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       m => (m.userId === auth.userId || (userEmailClean && m.email && m.email.toLowerCase().trim() === userEmailClean)) && m.status !== 'deleted'
     );
 
+    // Verify stale serverless cache for any member still flagged mustResetPassword
+    const membersNeedingFreshCheck = members.filter(m => m.mustResetPassword);
+    if (membersNeedingFreshCheck.length > 0) {
+      await Promise.all(
+        membersNeedingFreshCheck.map(async (m) => {
+          const freshFlag = await instituteStore.checkFreshMemberMustResetFromSupabase(m.id);
+          if (freshFlag !== null) {
+            m.mustResetPassword = freshFlag;
+          }
+        })
+      );
+    }
+
     const memberships = members
       .map(m => {
         const inst = institutes.find(i => i.id === m.instituteId);
@@ -913,64 +959,78 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       }
     }
 
-    // Teacher's personal saved B2C artifacts so they can import/promote them into Content Library
-    const mySavedNotes = serverDb
-      .getNotes()
-      .filter((n: any) => n.userId === auth.userId && !n.isDeleted)
-      .slice(0, 50)
-      .map((n: any) => ({
-        id: n.id,
-        title: n.title,
-        hasHandwritten: Boolean(n.handwrittenText),
-        createdAt: n.date || n.createdAt
-      }));
+    // Teacher's personal saved B2C artifacts (skip scanning 5 B2C tables for pure students)
+    const hasTeacherOrAdminRole =
+      auth.isPlatformAdmin ||
+      memberships.some((item: any) => item?.member?.role === 'teacher' || item?.member?.role === 'institute_admin');
 
-    const mySavedQuizzes = serverDb
-      .getQuizzes()
-      .filter((q: any) => q.userId === auth.userId)
-      .slice(0, 50)
-      .map((q: any) => ({
-        id: q.id,
-        noteId: q.noteId,
-        title: q.title,
-        questionCount: Array.isArray(q.questions) ? q.questions.length : 0,
-        createdAt: q.createdAt
-      }));
+    const mySavedNotes = hasTeacherOrAdminRole
+      ? serverDb
+          .getNotes()
+          .filter((n: any) => n.userId === auth.userId && !n.isDeleted)
+          .slice(0, 50)
+          .map((n: any) => ({
+            id: n.id,
+            title: n.title,
+            hasHandwritten: Boolean(n.handwrittenText),
+            createdAt: n.date || n.createdAt
+          }))
+      : [];
 
-    const mySavedFlashcards = serverDb
-      .getFlashcardSets()
-      .filter((f: any) => f.userId === auth.userId)
-      .slice(0, 50)
-      .map((f: any) => ({
-        id: f.id,
-        noteId: f.noteId,
-        title: f.title,
-        cardCount: Array.isArray(f.cards) ? f.cards.length : 0,
-        createdAt: f.createdAt
-      }));
+    const mySavedQuizzes = hasTeacherOrAdminRole
+      ? serverDb
+          .getQuizzes()
+          .filter((q: any) => q.userId === auth.userId)
+          .slice(0, 50)
+          .map((q: any) => ({
+            id: q.id,
+            noteId: q.noteId,
+            title: q.title,
+            questionCount: Array.isArray(q.questions) ? q.questions.length : 0,
+            createdAt: q.createdAt
+          }))
+      : [];
 
-    const mySavedMindmaps = serverDb
-      .getMindMaps()
-      .filter((m: any) => m.userId === auth.userId)
-      .slice(0, 50)
-      .map((m: any) => ({
-        id: m.id,
-        noteId: m.noteId,
-        title: m.title,
-        createdAt: m.createdAt
-      }));
+    const mySavedFlashcards = hasTeacherOrAdminRole
+      ? serverDb
+          .getFlashcardSets()
+          .filter((f: any) => f.userId === auth.userId)
+          .slice(0, 50)
+          .map((f: any) => ({
+            id: f.id,
+            noteId: f.noteId,
+            title: f.title,
+            cardCount: Array.isArray(f.cards) ? f.cards.length : 0,
+            createdAt: f.createdAt
+          }))
+      : [];
 
-    const mySavedLearningPaths = serverDb
-      .getLearningPathCourses()
-      .filter((lp: any) => lp.userId === auth.userId)
-      .slice(0, 50)
-      .map((lp: any) => ({
-        id: lp.id,
-        noteId: lp.noteId,
-        title: lp.title,
-        lessonCount: Array.isArray(lp.lessons) ? lp.lessons.length : 0,
-        createdAt: lp.createdAt
-      }));
+    const mySavedMindmaps = hasTeacherOrAdminRole
+      ? serverDb
+          .getMindMaps()
+          .filter((m: any) => m.userId === auth.userId)
+          .slice(0, 50)
+          .map((m: any) => ({
+            id: m.id,
+            noteId: m.noteId,
+            title: m.title,
+            createdAt: m.createdAt
+          }))
+      : [];
+
+    const mySavedLearningPaths = hasTeacherOrAdminRole
+      ? serverDb
+          .getLearningPathCourses()
+          .filter((lp: any) => lp.userId === auth.userId)
+          .slice(0, 50)
+          .map((lp: any) => ({
+            id: lp.id,
+            noteId: lp.noteId,
+            title: lp.title,
+            lessonCount: Array.isArray(lp.lessons) ? lp.lessons.length : 0,
+            createdAt: lp.createdAt
+          }))
+      : [];
 
     return res.json({
       success: true,
@@ -1504,22 +1564,28 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
         }
 
         if (!isValidPassword && inst && matchedMember) {
-          const customStudentPass = (inst.defaultStudentPassword || 'Student@123').trim();
-          const customTeacherPass = (inst.defaultTeacherPassword || 'Teacher@123').trim();
+          // Only allow default temporary-password fallback for students/teachers who haven't set a personal password yet
+          const eligibleForDefaultFallback =
+            (matchedMember.role === 'institute_student' || matchedMember.role === 'teacher') &&
+            (!targetUser.passwordHash || matchedMember.mustResetPassword === true);
 
-          if (matchedMember.role === 'institute_student') {
-            if (rawPassword === customStudentPass || rawPassword === 'Student@123') isValidPassword = true;
-          } else if (matchedMember.role === 'teacher' || matchedMember.role === 'institute_admin') {
-            if (rawPassword === customTeacherPass || rawPassword === 'Teacher@123') isValidPassword = true;
-          }
+          if (eligibleForDefaultFallback) {
+            const customStudentPass = (inst.defaultStudentPassword || 'Student@123').trim();
+            const customTeacherPass = (inst.defaultTeacherPassword || 'Teacher@123').trim();
 
-          if (isValidPassword) {
-            targetUser.passwordHash = hashPassword(rawPassword);
-            serverDb.setUsers(users);
-            usersMutated = true;
-            matchedMember.mustResetPassword = true;
-            instituteStore.setMembers(members);
-            membersMutated = true;
+            if (matchedMember.role === 'institute_student') {
+              if (rawPassword === customStudentPass || rawPassword === 'Student@123') isValidPassword = true;
+            } else if (matchedMember.role === 'teacher') {
+              if (rawPassword === customTeacherPass || rawPassword === 'Teacher@123') isValidPassword = true;
+            }
+
+            if (isValidPassword) {
+              targetUser.passwordHash = hashPassword(rawPassword);
+              serverDb.setUsers(users);
+              usersMutated = true;
+              matchedMember.mustResetPassword = true;
+              membersMutated = true;
+            }
           }
         }
 
@@ -1592,17 +1658,17 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       if (matchedMember?.id) {
         instituteStore.recordMemberLogin(matchedMember.id, matchedMember.instituteId);
       }
-      if (usersMutated) {
-        await serverDb.flushCriticalSync();
-      } else {
-        await serverDb.syncSessionsToSupabase(true);
-      }
-      if (membersMutated) {
-        await instituteStore.flushCriticalSync();
-      }
-      if (matchedMember?.id) {
-        await instituteStore.flushMemberCrmMetaOnly();
-      }
+      await Promise.all([
+        usersMutated ? serverDb.flushCriticalSync() : serverDb.syncSessionsToSupabase(true),
+        membersMutated && matchedMember?.id && !String(matchedMember.id).startsWith('mem-admin-')
+          ? instituteStore.syncSingleMemberMustResetToSupabase(
+              matchedMember.id,
+              Boolean(matchedMember.mustResetPassword),
+              matchedMember.userId
+            )
+          : Promise.resolve(),
+        matchedMember?.id ? instituteStore.flushMemberCrmMetaOnly() : Promise.resolve()
+      ]);
 
       const safeUser = sanitizeUserForClient(targetUser);
       const enrichedUser = {
@@ -1626,22 +1692,25 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     }
   });
 
-  // Student first-login password onboarding reset
+  // Student/Teacher first-login password onboarding reset
   app.post('/api/institute/student-onboarding-password', async (req, res) => {
     const auth = await getAuthenticatedUser(req);
     if (!auth) {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
 
-    const { newPassword, confirmPassword } = req.body;
-    const passCheck = validateStrongPassword(String(newPassword || ''));
+    const { newPassword, confirmPassword } = req.body || {};
+    const cleanNewPass = String(newPassword || '').trim();
+    const cleanConfirm = String(confirmPassword || '').trim();
+
+    const passCheck = validateStrongPassword(cleanNewPass);
     if (!passCheck.isValid) {
       return res.status(400).json({
         success: false,
         error: passCheck.reason
       });
     }
-    if (newPassword !== confirmPassword) {
+    if (cleanNewPass !== cleanConfirm) {
       return res.status(400).json({ success: false, error: 'Passwords do not match.' });
     }
 
@@ -1650,7 +1719,6 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     if (uIdx === -1) {
       return res.status(404).json({ success: false, error: 'User not found.' });
     }
-    const cleanNewPass = String(newPassword || '').trim();
     if (users[uIdx].passwordHash && verifyPassword(cleanNewPass, users[uIdx].passwordHash).valid) {
       return res.status(400).json({
         success: false,
@@ -1662,6 +1730,8 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
 
     const authEmailClean = (auth.userObj?.email || users[uIdx]?.email || '').toLowerCase().trim();
     const members = instituteStore.getMembers();
+    const updatedMemberIds: string[] = [];
+    let primaryUpdatedMember: any = null;
     for (const m of members) {
       if (
         m.userId === auth.userId ||
@@ -1669,21 +1739,29 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
       ) {
         m.mustResetPassword = false;
         m.updatedAt = new Date().toISOString();
+        if (!m.id.startsWith('mem-admin-')) {
+          updatedMemberIds.push(m.id);
+        }
+        if (!primaryUpdatedMember) primaryUpdatedMember = m;
       }
     }
-    instituteStore.setMembers(members);
+
     await serverDb.refreshSessionsFromSupabase();
     // Revoke old default-password sessions and issue a fresh session pair
     serverDb.revokeUserSessions(auth.userId);
     const freshSession = serverDb.issueSessionPair(auth.userId, { tokenPrefix: 'inst-sess-' });
-    await serverDb.flushCriticalSync();
-    await instituteStore.flushCriticalSync();
+
+    await Promise.all([
+      serverDb.flushCriticalSync(),
+      ...updatedMemberIds.map(id => instituteStore.syncSingleMemberMustResetToSupabase(id, false))
+    ]);
 
     return res.json({
       success: true,
       token: freshSession.token,
       refreshToken: freshSession.refreshToken,
       expiresAt: freshSession.expiresAt,
+      member: primaryUpdatedMember,
       message: 'Your personal password has been set successfully.'
     });
   });
@@ -3332,6 +3410,52 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
         studentsNeededToActivate: Math.max(0, effectiveThreshold - batch.studentIds.length)
       }
     });
+  });
+
+  app.delete('/api/institute/:instituteId/batches/:batchId', async (req, res) => {
+    const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+      'platform_admin',
+      'institute_admin'
+    ]);
+    if (!ctx) return;
+
+    try {
+      const result = await instituteStore.deleteBatchFromCloud(ctx.institute.id, req.params.batchId);
+      if (!result) {
+        return res.status(404).json({ success: false, error: 'Batch not found.' });
+      }
+
+      const supabasePathsToDelete: string[] = [];
+      for (const att of result.orphanedAttachments) {
+        if (att.storageBackend === 'local' || att.storagePath.startsWith('local:')) {
+          const diskPath = resolveSafeLocalUploadPath(att.storagePath);
+          if (diskPath && fs.existsSync(diskPath)) {
+            try { fs.unlinkSync(diskPath); } catch (_) {}
+          }
+        } else {
+          supabasePathsToDelete.push(att.storagePath);
+        }
+      }
+
+      if (supabasePathsToDelete.length > 0 && USE_SUPABASE) {
+        const adminClient = getSupabaseAdmin();
+        if (adminClient?.storage) {
+          await adminClient.storage.from(CLASSROOM_STORAGE_BUCKET).remove(supabasePathsToDelete).catch(() => {});
+        }
+      }
+
+      return res.json({
+        success: true,
+        batchId: req.params.batchId,
+        batchName: result.batch.name,
+        unassignedMembersCount: result.unassignedMembersCount,
+        deletedTimetableCount: result.deletedTimetableCount,
+        deletedClassroomPostsCount: result.deletedClassroomPostsCount,
+        message: `Batch "${result.batch.name}" permanently deleted.`
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to delete batch.' });
+    }
   });
 
   // ==========================================================================
@@ -5233,6 +5357,7 @@ ${combinedContent}
           createdAt: nowIso
         });
         instituteStore.setNotices(notices);
+        await instituteStore.flushCriticalSync();
       }
 
       return res.json({
@@ -5773,6 +5898,15 @@ ${combinedContent}
     } catch (wtErr) {}
 
     const canSeeDetails = exam.resultsReleased || exam.resultReleaseMode === 'immediate';
+    if (canSeeDetails) {
+      const notifCfg = getEffectiveParentNotificationSettings(ctx.institute);
+      if (notifCfg.enabled && notifCfg.testReport.channel !== 'off' && notifCfg.testReport.autoSendOnSubmit) {
+        sendTestReportAlertsForExam(ctx.institute, exam, {
+          studentMemberId: ctx.member?.id || ctx.userId
+        }).catch(() => {});
+      }
+    }
+
     return res.json({
       success: true,
       duplicate: false,
@@ -5868,6 +6002,13 @@ ${combinedContent}
     exam.updatedAt = new Date().toISOString();
     instituteStore.setExams(exams);
     await instituteStore.flushExamReportsToSupabase();
+
+    if (resultsReleased === true) {
+      const notifCfg = getEffectiveParentNotificationSettings(ctx.institute);
+      if (notifCfg.enabled && notifCfg.testReport.channel !== 'off' && notifCfg.testReport.autoSendOnRelease) {
+        sendTestReportAlertsForExam(ctx.institute, exam).catch(() => {});
+      }
+    }
 
     return res.json({ success: true, exam });
   });
@@ -6644,6 +6785,7 @@ ${combinedContent}
 
     notices.unshift(notice);
     instituteStore.setNotices(notices);
+    await instituteStore.flushCriticalSync();
 
     return res.json({ success: true, notice });
   });
@@ -6656,7 +6798,7 @@ ${combinedContent}
     ]);
     if (!ctx) return;
 
-    const deleted = instituteStore.deleteNotice(ctx.institute.id, req.params.noticeId);
+    const deleted = await instituteStore.deleteNoticeFromCloud(ctx.institute.id, req.params.noticeId);
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Notice not found.' });
     }
@@ -6682,6 +6824,7 @@ ${combinedContent}
     if (!notice.readByUserIds.includes(ctx.userId)) {
       notice.readByUserIds.push(ctx.userId);
       instituteStore.setNotices(notices);
+      await instituteStore.flushCriticalSync();
     }
     return res.json({ success: true });
   });
@@ -6748,6 +6891,7 @@ ${combinedContent}
 
     timetable.push(entry);
     instituteStore.setTimetable(timetable);
+    await instituteStore.flushCriticalSync();
 
     return res.json({ success: true, entry });
   });
@@ -6760,7 +6904,7 @@ ${combinedContent}
     ]);
     if (!ctx) return;
 
-    const deleted = instituteStore.deleteTimetableEntry(ctx.institute.id, req.params.timetableId);
+    const deleted = await instituteStore.deleteTimetableEntryFromCloud(ctx.institute.id, req.params.timetableId);
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Timetable entry not found.' });
     }
@@ -8160,6 +8304,11 @@ ${combinedContent}
       }
       await instituteStore.flushAttendanceAndFacesOnly();
 
+      const notifCfg = getEffectiveParentNotificationSettings(ctx.institute);
+      if (notifCfg.enabled && notifCfg.instantAbsent.channel !== 'off') {
+        sendInstantAbsentAlertsForSession(ctx.institute, ended).catch(() => {});
+      }
+
       return res.json({ success: true, session: ended, message: 'Attendance session successfully ended.' });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Failed to end session.' });
@@ -8842,6 +8991,12 @@ ${combinedContent}
         verificationMethod?: string;
         distanceMeters?: number;
         faceConfidenceScore?: number;
+        isManualOverride?: boolean;
+        manualRemark?: string;
+        manualUpdatedByName?: string;
+        manualUpdatedByRole?: string;
+        manualUpdatedAt?: string;
+        previousStatus?: string;
       }
 
       const entries: StudentAttendanceEntry[] = [];
@@ -8873,7 +9028,13 @@ ${combinedContent}
           status: rec ? rec.status : isStillOpen ? 'pending' : 'absent',
           verificationMethod: rec?.verificationMethod,
           distanceMeters: rec?.distanceMeters,
-          faceConfidenceScore: rec?.faceConfidenceScore
+          faceConfidenceScore: rec?.faceConfidenceScore,
+          isManualOverride: Boolean(rec?.isManualOverride || rec?.verificationMethod === 'manual_override'),
+          manualRemark: rec?.manualRemark,
+          manualUpdatedByName: rec?.manualUpdatedByName,
+          manualUpdatedByRole: rec?.manualUpdatedByRole,
+          manualUpdatedAt: rec?.manualUpdatedAt,
+          previousStatus: rec?.previousStatus
         });
       }
 
@@ -8894,7 +9055,13 @@ ${combinedContent}
           status: rec.status,
           verificationMethod: rec.verificationMethod,
           distanceMeters: rec.distanceMeters,
-          faceConfidenceScore: rec.faceConfidenceScore
+          faceConfidenceScore: rec.faceConfidenceScore,
+          isManualOverride: Boolean(rec.isManualOverride || rec.verificationMethod === 'manual_override'),
+          manualRemark: rec.manualRemark,
+          manualUpdatedByName: rec.manualUpdatedByName,
+          manualUpdatedByRole: rec.manualUpdatedByRole,
+          manualUpdatedAt: rec.manualUpdatedAt,
+          previousStatus: rec.previousStatus
         });
       }
 
@@ -9276,7 +9443,13 @@ ${combinedContent}
           status: rec ? rec.status : isOpen ? 'pending' : 'absent',
           verificationMethod: rec?.verificationMethod,
           distanceMeters: rec?.distanceMeters,
-          faceConfidenceScore: rec?.faceConfidenceScore
+          faceConfidenceScore: rec?.faceConfidenceScore,
+          isManualOverride: Boolean(rec?.isManualOverride || rec?.verificationMethod === 'manual_override'),
+          manualRemark: rec?.manualRemark,
+          manualUpdatedByName: rec?.manualUpdatedByName,
+          manualUpdatedByRole: rec?.manualUpdatedByRole,
+          manualUpdatedAt: rec?.manualUpdatedAt,
+          previousStatus: rec?.previousStatus
         });
       }
       for (const rec of uniqueRecords) {
@@ -9297,7 +9470,13 @@ ${combinedContent}
           status: rec.status,
           verificationMethod: rec.verificationMethod,
           distanceMeters: rec.distanceMeters,
-          faceConfidenceScore: rec.faceConfidenceScore
+          faceConfidenceScore: rec.faceConfidenceScore,
+          isManualOverride: Boolean(rec.isManualOverride || rec.verificationMethod === 'manual_override'),
+          manualRemark: rec.manualRemark,
+          manualUpdatedByName: rec.manualUpdatedByName,
+          manualUpdatedByRole: rec.manualUpdatedByRole,
+          manualUpdatedAt: rec.manualUpdatedAt,
+          previousStatus: rec.previousStatus
         });
       }
       entries.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -9402,6 +9581,233 @@ ${combinedContent}
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Failed to load student CRM dossier.' });
+    }
+  });
+
+  // CRM Manual Attendance Status Override (Teacher on assigned batch or Institute/Platform Admin + mandatory Remark)
+  app.post('/api/institute/:instituteId/crm/students/:memberId/attendance/manual-override', async (req: Request, res: Response) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+
+      const members = instituteStore.getMembers();
+      const student = members.find(
+        m =>
+          m.instituteId === instituteId &&
+          m.status !== 'deleted' &&
+          m.role === 'institute_student' &&
+          (m.id === memberId || m.userId === memberId)
+      );
+      if (!student) {
+        return res.status(404).json({ success: false, error: 'Student not found in this institute.' });
+      }
+
+      const allBatches = instituteStore.getBatches().filter(b => b.instituteId === instituteId);
+      const studentBatchIds = new Set<string>(student.batchIds || []);
+      for (const b of allBatches) {
+        if ((b.studentIds || []).includes(student.userId)) studentBatchIds.add(b.id);
+      }
+
+      if (ctx.effectiveRole === 'teacher') {
+        const teacherBatchIds = new Set<string>(ctx.member?.batchIds || []);
+        for (const b of allBatches) {
+          if ((b.teacherIds || []).includes(ctx.userId)) teacherBatchIds.add(b.id);
+        }
+        const sharesBatch = Array.from(studentBatchIds).some(bId => teacherBatchIds.has(bId));
+        if (!sharesBatch) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access Denied: You can only update attendance for students in your assigned batches.'
+          });
+        }
+      }
+
+      const rawSessionId = String(req.body?.sessionId || '').trim();
+      const rawStatus = String(req.body?.status || '').trim().toLowerCase();
+      const cleanRemark = String(req.body?.remark || '').trim().replace(/\s+/g, ' ');
+
+      if (!rawSessionId) {
+        return res.status(400).json({ success: false, error: 'sessionId is required.' });
+      }
+      if (rawStatus !== 'present' && rawStatus !== 'absent') {
+        return res.status(400).json({ success: false, error: 'Status must be either present or absent.' });
+      }
+      if (cleanRemark.length < 3 || cleanRemark.length > 500) {
+        return res.status(400).json({
+          success: false,
+          error: 'Please provide a valid remark/reason (3 to 500 characters) explaining why attendance was changed manually.'
+        });
+      }
+
+      const candidateStudentIds = new Set<string>(
+        [student.id, student.userId, student.loginId].filter(Boolean) as string[]
+      );
+
+      const sessionObj = instituteStore
+        .listAttendanceSessions(instituteId)
+        .find(s => s.id === rawSessionId);
+
+      const existing = instituteStore
+        .getAttendanceRecordsForSession(rawSessionId)
+        .find(r => r.instituteId === instituteId && candidateStudentIds.has(r.studentId));
+
+      if (!sessionObj && !existing) {
+        return res.status(404).json({
+          success: false,
+          error: 'Attendance session or record not found for manual update.'
+        });
+      }
+
+      const batchMap = new Map<string, string>(allBatches.map(b => [b.id, b.name]));
+      const nowIso = new Date().toISOString();
+      const updaterName =
+        ctx.member?.name ||
+        ctx.userObj?.name ||
+        (ctx.effectiveRole === 'teacher' ? 'Teacher' : 'Institute Admin');
+
+      const resolvedBatchId = existing?.batchId || sessionObj?.batchId || Array.from(studentBatchIds)[0] || '';
+      const resolvedBatchName =
+        existing?.batchName || sessionObj?.batchName || batchMap.get(resolvedBatchId) || 'General';
+      const resolvedSubject =
+        existing?.subject || sessionObj?.subject || resolvedBatchName || 'General';
+      const resolvedTimestamp = existing?.timestamp || sessionObj?.createdAt || nowIso;
+
+      const updatedRecord: AttendanceRecord = {
+        id: existing?.id || genId('att'),
+        sessionId: rawSessionId,
+        instituteId,
+        batchId: resolvedBatchId,
+        batchName: resolvedBatchName,
+        subject: resolvedSubject,
+        teacherId: existing?.teacherId || sessionObj?.teacherId || ctx.userId,
+        teacherName: existing?.teacherName || sessionObj?.teacherName || updaterName,
+        studentId: existing?.studentId || student.id || student.userId,
+        studentName: existing?.studentName || student.name || 'Student',
+        studentLoginId: existing?.studentLoginId || student.loginId || '',
+        timestamp: resolvedTimestamp,
+        status: rawStatus as 'present' | 'absent',
+        verificationMethod: 'manual_override',
+        studentLat: existing?.studentLat || 0,
+        studentLng: existing?.studentLng || 0,
+        distanceMeters: existing?.distanceMeters || 0,
+        faceVerified: existing?.faceVerified || false,
+        faceConfidenceScore: existing?.faceConfidenceScore || 0,
+        capturedFacePhotoUrl: existing?.capturedFacePhotoUrl || '',
+        deviceInfo: existing?.deviceInfo || '',
+        ipAddress: existing?.ipAddress || '',
+        isManualOverride: true,
+        manualRemark: cleanRemark,
+        manualUpdatedById: ctx.userId,
+        manualUpdatedByName: updaterName,
+        manualUpdatedByRole: ctx.effectiveRole,
+        manualUpdatedAt: nowIso,
+        previousStatus: existing?.status || 'absent'
+      };
+
+      instituteStore.recordAttendance(updatedRecord);
+      await instituteStore.flushAttendanceAndFacesOnly();
+
+      return res.json({
+        success: true,
+        message: `Attendance updated to ${rawStatus.toUpperCase()} manually.`,
+        record: updatedRecord
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to update attendance manually.' });
+    }
+  });
+
+  // Student Monthly Comprehensive Report (Admin, Teacher, and Student)
+  app.get('/api/institute/:instituteId/reports/student-monthly', async (req: Request, res: Response) => {
+    try {
+      const { instituteId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher',
+        'institute_student'
+      ]);
+      if (!ctx) return;
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase()
+      ]);
+      const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
+      if (autoCount > 0) {
+        await instituteStore.flushExamReportsToSupabase();
+      }
+
+      const members = instituteStore.getMembers();
+      let student: InstituteMember | undefined;
+
+      if (ctx.effectiveRole === 'institute_student') {
+        student =
+          (ctx.member && ctx.member.instituteId === instituteId && ctx.member.status !== 'deleted'
+            ? ctx.member
+            : undefined) ||
+          members.find(
+            m =>
+              m.instituteId === instituteId &&
+              m.status !== 'deleted' &&
+              m.role === 'institute_student' &&
+              (m.userId === ctx.userId || m.id === ctx.userId)
+          );
+      } else {
+        const requestedId = String(req.query.studentMemberId || '').trim();
+        if (!requestedId) {
+          return res.status(400).json({ success: false, error: 'studentMemberId query parameter is required.' });
+        }
+        student = members.find(
+          m =>
+            m.instituteId === instituteId &&
+            m.status !== 'deleted' &&
+            m.role === 'institute_student' &&
+            (m.id === requestedId || m.userId === requestedId)
+        );
+      }
+
+      if (!student) {
+        return res.status(404).json({ success: false, error: 'Student not found in this institute.' });
+      }
+
+      const allBatches = instituteStore.getBatches().filter(b => b.instituteId === instituteId);
+      const studentBatchIds = new Set<string>(student.batchIds || []);
+      for (const b of allBatches) {
+        if ((b.studentIds || []).includes(student.userId)) studentBatchIds.add(b.id);
+      }
+
+      if (ctx.effectiveRole === 'teacher') {
+        const teacherBatchIds = new Set<string>(ctx.member?.batchIds || []);
+        const sharesBatch = Array.from(studentBatchIds).some(bId => teacherBatchIds.has(bId));
+        if (!sharesBatch) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access Denied: Student is not in your assigned batches.'
+          });
+        }
+      }
+
+      const payload = buildStudentMonthlyReportData(ctx.institute, student, {
+        rawMonth: String(req.query.month || ''),
+        forStudentViewer: ctx.effectiveRole === 'institute_student'
+      });
+
+      return res.json(payload);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err.message || 'Failed to generate student monthly report.'
+      });
     }
   });
 
@@ -9583,4 +9989,1299 @@ ${combinedContent}
       return res.status(500).json({ success: false, error: err.message || 'Failed to load teacher CRM dossier.' });
     }
   });
+
+  // ==========================================================================
+  // 13. BATCH CLASSROOM (SUBJECT MATERIALS, ASSIGNMENTS & DOUBT COMMENTS)
+  // ==========================================================================
+
+  const CLASSROOM_STORAGE_BUCKET = 'institute-classroom-files';
+  const CLASSROOM_MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per file
+  const CLASSROOM_LOCAL_UPLOAD_DIR = path.join(process.cwd(), 'data', 'classroom_uploads');
+  let classroomBucketVerified = false;
+
+  const CLASSROOM_ALLOWED_EXTENSIONS = new Set([
+    '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif',
+    '.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.csv', '.txt'
+  ]);
+
+  const CLASSROOM_ALLOWED_MIME_TYPES = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'text/csv',
+    'application/csv',
+    'text/plain',
+    'application/octet-stream'
+  ]);
+
+  function sanitizeClassroomFileName(rawName: string): string {
+    const base = path.basename(String(rawName || 'document')).replace(/[\0<>:"/\\|?*]+/g, '_').trim();
+    const cleaned = base.replace(/\s+/g, '_').slice(0, 120);
+    return cleaned || 'document';
+  }
+
+  function classifyAttachmentKind(mimeType: string, fileName: string): ClassroomAttachmentKind {
+    const mime = String(mimeType || '').toLowerCase();
+    const ext = path.extname(String(fileName || '')).toLowerCase();
+    if (mime === 'application/pdf' || ext === '.pdf') return 'pdf';
+    if (mime.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) return 'image';
+    if (mime.includes('word') || ext === '.doc' || ext === '.docx' || ext === '.txt') return 'doc';
+    if (mime.includes('presentation') || mime.includes('powerpoint') || ext === '.ppt' || ext === '.pptx') return 'slide';
+    if (mime.includes('spreadsheet') || mime.includes('excel') || mime.includes('csv') || ['.xls', '.xlsx', '.csv'].includes(ext)) return 'sheet';
+    return 'other';
+  }
+
+  function isAllowedClassroomFile(fileName: string, mimeType: string): boolean {
+    const ext = path.extname(String(fileName || '')).toLowerCase();
+    const mime = String(mimeType || '').toLowerCase().split(';')[0].trim();
+    if (!CLASSROOM_ALLOWED_EXTENSIONS.has(ext)) return false;
+    if (mime && !CLASSROOM_ALLOWED_MIME_TYPES.has(mime)) return false;
+    return true;
+  }
+
+  function validateClassroomExternalLinks(rawLinks: any): ClassroomExternalLink[] {
+    if (!Array.isArray(rawLinks)) return [];
+    const out: ClassroomExternalLink[] = [];
+    for (const item of rawLinks.slice(0, 10)) {
+      if (!item || typeof item !== 'object') continue;
+      const rawUrl = String(item.url || '').trim();
+      if (!rawUrl) continue;
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+        const title = String(item.title || parsed.hostname || 'Reference Link').trim().slice(0, 120);
+        out.push({
+          id: String(item.id || genId('clnk')).slice(0, 64),
+          title,
+          url: parsed.toString()
+        });
+      } catch {
+        // Skip malformed URLs
+      }
+    }
+    return out;
+  }
+
+  function sanitizeClassroomAttachments(rawAttachments: any, instituteId: string): ClassroomAttachment[] {
+    if (!Array.isArray(rawAttachments)) return [];
+    const out: ClassroomAttachment[] = [];
+    for (const att of rawAttachments.slice(0, 15)) {
+      if (!att || typeof att !== 'object') continue;
+      const storagePath = String(att.storagePath || '').trim();
+      const backend: 'supabase' | 'local' = att.storageBackend === 'local' || storagePath.startsWith('local:') ? 'local' : 'supabase';
+      const expectedPrefix = backend === 'local' ? `local:${instituteId}/` : `${instituteId}/`;
+      if (!storagePath.startsWith(expectedPrefix) || storagePath.includes('..')) {
+        continue; // Enforce strict tenant path ownership
+      }
+      const fileName = sanitizeClassroomFileName(att.fileName || 'file');
+      const mimeType = String(att.mimeType || 'application/octet-stream').slice(0, 120);
+      if (!isAllowedClassroomFile(fileName, mimeType)) continue;
+      const fileSize = Math.max(0, Math.min(CLASSROOM_MAX_FILE_BYTES, Number(att.fileSize || 0)));
+      out.push({
+        id: String(att.id || genId('catt')).slice(0, 64),
+        fileName,
+        mimeType,
+        fileSize,
+        storagePath,
+        storageBackend: backend,
+        kind: classifyAttachmentKind(mimeType, fileName),
+        uploadedAt: String(att.uploadedAt || new Date().toISOString())
+      });
+    }
+    return out;
+  }
+
+  function resolveSafeLocalUploadPath(storagePath: string): string | null {
+    if (!storagePath.startsWith('local:')) return null;
+    const rel = storagePath.slice('local:'.length);
+    if (!rel || rel.includes('..') || path.isAbsolute(rel)) return null;
+    const baseDir = path.resolve(CLASSROOM_LOCAL_UPLOAD_DIR);
+    const resolved = path.resolve(baseDir, rel);
+    if (!resolved.startsWith(baseDir + path.sep)) return null;
+    return resolved;
+  }
+
+  async function ensureClassroomStorageBucket(adminClient: any): Promise<void> {
+    if (classroomBucketVerified || !adminClient?.storage) return;
+    try {
+      const { data, error } = await adminClient.storage.getBucket(CLASSROOM_STORAGE_BUCKET);
+      if (data && !error) {
+        classroomBucketVerified = true;
+        return;
+      }
+      const { error: createErr } = await adminClient.storage.createBucket(CLASSROOM_STORAGE_BUCKET, {
+        public: false,
+        fileSizeLimit: CLASSROOM_MAX_FILE_BYTES
+      });
+      if (!createErr || String(createErr.message || '').toLowerCase().includes('already exists')) {
+        classroomBucketVerified = true;
+      } else {
+        console.warn('[Classroom Storage] Could not auto-create bucket:', createErr.message);
+      }
+    } catch (e: any) {
+      console.warn('[Classroom Storage] Bucket check warning:', e?.message || e);
+    }
+  }
+
+  function getAllowedBatchesForActor(ctx: {
+    institute: Institute;
+    member: InstituteMember | null;
+    userId: string;
+    effectiveRole: 'platform_admin' | 'institute_admin' | 'teacher' | 'institute_student';
+  }): InstituteBatch[] {
+    const allBatches = instituteStore
+      .getBatches()
+      .filter(b => b.instituteId === ctx.institute.id && !b.archived && b.status !== 'archived');
+
+    if (ctx.effectiveRole === 'platform_admin' || ctx.effectiveRole === 'institute_admin') {
+      return allBatches;
+    }
+
+    const memberBatchSet = new Set(Array.isArray(ctx.member?.batchIds) ? ctx.member!.batchIds : []);
+    if (ctx.effectiveRole === 'teacher') {
+      return allBatches.filter(
+        b => memberBatchSet.has(b.id) || (Array.isArray(b.teacherIds) && b.teacherIds.includes(ctx.userId))
+      );
+    }
+    return allBatches.filter(
+      b => memberBatchSet.has(b.id) || (Array.isArray(b.studentIds) && b.studentIds.includes(ctx.userId))
+    );
+  }
+
+  // 13a. Generate Signed Upload URL (Supabase Storage primary, local fallback)
+  app.post('/api/institute/:instituteId/classroom/upload-url', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      const { batchId, fileName, mimeType = 'application/octet-stream', fileSize = 0 } = req.body || {};
+      if (!batchId || !fileName) {
+        return res.status(400).json({ success: false, error: 'batchId and fileName are required.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some(b => b.id === batchId)) {
+        return res.status(403).json({
+          success: false,
+          error: 'You do not have permission to upload classroom files to this batch.'
+        });
+      }
+
+      const safeName = sanitizeClassroomFileName(fileName);
+      const cleanMime = String(mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      if (!isAllowedClassroomFile(safeName, cleanMime)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Unsupported file type. Allowed: PDF, Images (PNG/JPG/WEBP), Word, PowerPoint, Excel, CSV, TXT.'
+        });
+      }
+
+      const sizeNum = Number(fileSize || 0);
+      if (sizeNum > CLASSROOM_MAX_FILE_BYTES) {
+        return res.status(400).json({
+          success: false,
+          error: 'File exceeds the 25 MB maximum upload size.'
+        });
+      }
+
+      const attachmentId = genId('catt');
+      const relativeStoragePath = `${ctx.institute.id}/${batchId}/${attachmentId}_${safeName}`;
+      const kind = classifyAttachmentKind(cleanMime, safeName);
+
+      const adminClient = USE_SUPABASE ? getSupabaseAdmin() : null;
+      if (adminClient?.storage) {
+        await ensureClassroomStorageBucket(adminClient);
+        const { data, error } = await adminClient.storage
+          .from(CLASSROOM_STORAGE_BUCKET)
+          .createSignedUploadUrl(relativeStoragePath);
+        if (!error && data?.signedUrl && data?.token) {
+          return res.json({
+            success: true,
+            mode: 'supabase',
+            bucket: CLASSROOM_STORAGE_BUCKET,
+            attachmentId,
+            fileName: safeName,
+            mimeType: cleanMime || 'application/octet-stream',
+            storagePath: data.path || relativeStoragePath,
+            signedUrl: data.signedUrl,
+            token: data.token,
+            kind
+          });
+        }
+        console.warn('[Classroom Upload URL] Supabase signed upload fallback to local:', error?.message);
+      }
+
+      const localStoragePath = `local:${relativeStoragePath}`;
+      return res.json({
+        success: true,
+        mode: 'local',
+        attachmentId,
+        fileName: safeName,
+        mimeType: cleanMime || 'application/octet-stream',
+        storagePath: localStoragePath,
+        uploadUrl: `/api/institute/${ctx.institute.id}/classroom/upload-local`,
+        kind
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to prepare file upload.' });
+    }
+  });
+
+  // 13b. Local Disk Upload Fallback (when Supabase admin storage is unavailable)
+  app.post('/api/institute/:instituteId/classroom/upload-local', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      const { storagePath, fileBase64, mimeType = '', fileName = '' } = req.body || {};
+      if (!storagePath || !fileBase64 || typeof storagePath !== 'string' || typeof fileBase64 !== 'string') {
+        return res.status(400).json({ success: false, error: 'storagePath and fileBase64 are required.' });
+      }
+      if (!storagePath.startsWith(`local:${ctx.institute.id}/`)) {
+        return res.status(403).json({ success: false, error: 'Invalid tenant storage path.' });
+      }
+      const targetPath = resolveSafeLocalUploadPath(storagePath);
+      if (!targetPath) {
+        return res.status(400).json({ success: false, error: 'Unsafe storage path.' });
+      }
+
+      const safeName = sanitizeClassroomFileName(fileName || path.basename(targetPath));
+      if (!isAllowedClassroomFile(safeName, mimeType)) {
+        return res.status(400).json({ success: false, error: 'Unsupported file type.' });
+      }
+
+      const cleanB64 = fileBase64.includes(',') ? fileBase64.split(',').pop()! : fileBase64;
+      const buf = Buffer.from(cleanB64, 'base64');
+      if (buf.length === 0 || buf.length > CLASSROOM_MAX_FILE_BYTES) {
+        return res.status(400).json({ success: false, error: 'Invalid or oversized file payload (max 25 MB).' });
+      }
+
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, buf);
+      return res.json({ success: true, storagePath, fileSize: buf.length });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Local file upload failed.' });
+    }
+  });
+
+  // 13c. List Classroom Posts (Role-scoped, Subject/Batch/Type/Search Filterable)
+  app.get('/api/institute/:instituteId/classroom/posts', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher',
+        'institute_student'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      const allowedBatchMap = new Map(allowedBatches.map(b => [b.id, b]));
+
+      const filterBatchId = String(req.query.batchId || '').trim();
+      const filterSubject = String(req.query.subject || '').trim().toLowerCase();
+      const filterPostType = String(req.query.postType || '').trim();
+      const searchQ = String(req.query.search || '').trim().toLowerCase();
+
+      const allPosts = instituteStore.getClassroomPosts().filter(p => {
+        if (p.instituteId !== ctx.institute.id) return false;
+        if (!allowedBatchMap.has(p.batchId)) return false;
+        if (p.status === 'archived') return false;
+        if (ctx.effectiveRole === 'institute_student') {
+          return p.status === 'published';
+        }
+        if (ctx.effectiveRole === 'teacher' && p.status === 'draft') {
+          return p.createdByUserId === ctx.userId;
+        }
+        return true;
+      });
+
+      const batchScopedPosts = filterBatchId && filterBatchId !== 'all'
+        ? allPosts.filter(p => p.batchId === filterBatchId)
+        : allPosts;
+
+      const subjectSet = new Set<string>();
+      for (const p of batchScopedPosts) {
+        if (p.subject && p.subject.trim()) subjectSet.add(p.subject.trim());
+      }
+      const subjects = Array.from(subjectSet).sort((a, b) => a.localeCompare(b));
+
+      const filteredPosts = batchScopedPosts.filter(p => {
+        if (filterSubject && filterSubject !== 'all' && p.subject.trim().toLowerCase() !== filterSubject) {
+          return false;
+        }
+        if (filterPostType && filterPostType !== 'all' && p.postType !== filterPostType) {
+          return false;
+        }
+        if (searchQ) {
+          const haystack = [
+            p.title,
+            p.subject,
+            p.bodyText,
+            p.createdByName,
+            ...(p.attachments || []).map(a => a.fileName),
+            ...(p.links || []).map(l => l.title)
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(searchQ)) return false;
+        }
+        return true;
+      });
+
+      filteredPosts.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+
+      const allComments = instituteStore.getClassroomComments().filter(c => c.instituteId === ctx.institute.id);
+      const commentCountByPost = new Map<string, number>();
+      for (const c of allComments) {
+        commentCountByPost.set(c.postId, (commentCountByPost.get(c.postId) || 0) + 1);
+      }
+
+      const enrichedPosts = filteredPosts.map(p => ({
+        ...p,
+        batchName: allowedBatchMap.get(p.batchId)?.name || p.batchName || 'Batch',
+        commentCount: commentCountByPost.get(p.id) || 0
+      }));
+
+      return res.json({
+        success: true,
+        posts: enrichedPosts,
+        subjects,
+        batches: allowedBatches.map(b => ({
+          id: b.id,
+          name: b.name,
+          courseOrSubject: b.courseOrSubject || b.subject || ''
+        }))
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to load classroom posts.' });
+    }
+  });
+
+  // 13d. Create & Publish (or Draft) Classroom Post across 1 or more batches
+  app.post('/api/institute/:instituteId/classroom/posts', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      const {
+        batchIds,
+        batchId,
+        subject,
+        postType = 'material',
+        title,
+        bodyText = '',
+        attachments = [],
+        links = [],
+        dueDate = null,
+        isPinned = false,
+        status = 'published'
+      } = req.body || {};
+
+      const targetBatchIds: string[] = Array.isArray(batchIds) && batchIds.length > 0
+        ? Array.from(new Set(batchIds.map((id: any) => String(id).trim()).filter(Boolean)))
+        : (batchId ? [String(batchId).trim()] : []);
+
+      if (targetBatchIds.length === 0) {
+        return res.status(400).json({ success: false, error: 'Select at least one target batch.' });
+      }
+
+      const cleanSubject = String(subject || '').trim().slice(0, 80);
+      const cleanTitle = String(title || '').trim().slice(0, 200);
+      if (!cleanSubject) {
+        return res.status(400).json({ success: false, error: 'Subject is required.' });
+      }
+      if (!cleanTitle) {
+        return res.status(400).json({ success: false, error: 'Title is required.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      const allowedBatchMap = new Map(allowedBatches.map(b => [b.id, b]));
+      for (const bId of targetBatchIds) {
+        if (!allowedBatchMap.has(bId)) {
+          return res.status(403).json({
+            success: false,
+            error: 'You can only publish to your assigned active batches.'
+          });
+        }
+      }
+
+      const validPostType: ClassroomPostType = ['material', 'assignment', 'announcement'].includes(postType)
+        ? postType
+        : 'material';
+      const validStatus: 'published' | 'draft' = status === 'draft' ? 'draft' : 'published';
+      const cleanAttachments = sanitizeClassroomAttachments(attachments, ctx.institute.id);
+      const cleanLinks = validateClassroomExternalLinks(links);
+      let cleanDueDate: string | null = null;
+      if (dueDate) {
+        const d = new Date(dueDate);
+        if (!isNaN(d.getTime())) cleanDueDate = d.toISOString();
+      }
+
+      const nowIso = new Date().toISOString();
+      const authorName = ctx.member?.name || ctx.userObj?.name || 'Instructor';
+      const createdPosts: InstituteClassroomPost[] = [];
+
+      for (const bId of targetBatchIds) {
+        const post: InstituteClassroomPost = {
+          id: genId('cpost'),
+          instituteId: ctx.institute.id,
+          batchId: bId,
+          batchName: allowedBatchMap.get(bId)?.name || 'Batch',
+          subject: cleanSubject,
+          postType: validPostType,
+          title: cleanTitle,
+          bodyText: String(bodyText || '').trim().slice(0, 15000),
+          attachments: cleanAttachments.map(a => ({ ...a })),
+          links: cleanLinks.map(l => ({ ...l })),
+          dueDate: cleanDueDate,
+          isPinned: Boolean(isPinned),
+          status: validStatus,
+          createdByUserId: ctx.userId,
+          createdByName: authorName,
+          createdByRole: ctx.effectiveRole,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        instituteStore.upsertClassroomPost(post);
+        createdPosts.push(post);
+      }
+
+      await instituteStore.flushClassroomOnly();
+
+      return res.json({
+        success: true,
+        posts: createdPosts.map(p => ({ ...p, commentCount: 0 }))
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to publish classroom post.' });
+    }
+  });
+
+  // 13e. Update / Pin / Publish Draft Classroom Post
+  app.patch('/api/institute/:instituteId/classroom/posts/:postId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const existing = instituteStore
+        .getClassroomPosts()
+        .find(p => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+
+      if (!existing) {
+        return res.status(404).json({ success: false, error: 'Classroom post not found.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some(b => b.id === existing.batchId)) {
+        return res.status(403).json({ success: false, error: 'You do not have permission to edit posts in this batch.' });
+      }
+
+      const body = req.body || {};
+      const updated: InstituteClassroomPost = {
+        ...existing,
+        subject: body.subject !== undefined ? String(body.subject).trim().slice(0, 80) || existing.subject : existing.subject,
+        postType: body.postType && ['material', 'assignment', 'announcement'].includes(body.postType)
+          ? body.postType
+          : existing.postType,
+        title: body.title !== undefined ? String(body.title).trim().slice(0, 200) || existing.title : existing.title,
+        bodyText: body.bodyText !== undefined ? String(body.bodyText).trim().slice(0, 15000) : existing.bodyText,
+        attachments: body.attachments !== undefined
+          ? sanitizeClassroomAttachments(body.attachments, ctx.institute.id)
+          : existing.attachments,
+        links: body.links !== undefined
+          ? validateClassroomExternalLinks(body.links)
+          : existing.links,
+        dueDate: body.dueDate === null || body.dueDate === ''
+          ? null
+          : (body.dueDate !== undefined && !isNaN(new Date(body.dueDate).getTime())
+              ? new Date(body.dueDate).toISOString()
+              : existing.dueDate),
+        isPinned: body.isPinned !== undefined ? Boolean(body.isPinned) : existing.isPinned,
+        status: body.status && ['published', 'draft', 'archived'].includes(body.status) ? body.status : existing.status,
+        updatedAt: new Date().toISOString()
+      };
+
+      instituteStore.upsertClassroomPost(updated);
+      await instituteStore.flushClassroomOnly();
+
+      const commentCount = instituteStore
+        .getClassroomComments()
+        .filter(c => c.postId === updated.id && c.instituteId === ctx.institute.id).length;
+
+      return res.json({
+        success: true,
+        post: { ...updated, commentCount }
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to update classroom post.' });
+    }
+  });
+
+  // 13f. Delete Classroom Post (and best-effort clean up orphaned storage objects)
+  app.delete('/api/institute/:instituteId/classroom/posts/:postId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const existing = instituteStore
+        .getClassroomPosts()
+        .find(p => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+
+      if (!existing) {
+        return res.status(404).json({ success: false, error: 'Classroom post not found.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some(b => b.id === existing.batchId)) {
+        return res.status(403).json({ success: false, error: 'You do not have permission to delete posts in this batch.' });
+      }
+
+      const removed = instituteStore.deleteClassroomPost(ctx.institute.id, existing.id);
+      if (!removed) {
+        return res.status(404).json({ success: false, error: 'Classroom post not found.' });
+      }
+      await instituteStore.flushClassroomOnly();
+
+      // Only delete physical file objects if no other post (e.g. multi-batch publish) references the same path
+      const remainingPaths = new Set<string>();
+      for (const p of instituteStore.getClassroomPosts()) {
+        for (const a of p.attachments || []) {
+          remainingPaths.add(a.storagePath);
+        }
+      }
+
+      const supabasePathsToDelete: string[] = [];
+      for (const att of removed.attachments || []) {
+        if (remainingPaths.has(att.storagePath)) continue;
+        if (att.storageBackend === 'local' || att.storagePath.startsWith('local:')) {
+          const diskPath = resolveSafeLocalUploadPath(att.storagePath);
+          if (diskPath && fs.existsSync(diskPath)) {
+            try { fs.unlinkSync(diskPath); } catch (_) {}
+          }
+        } else {
+          supabasePathsToDelete.push(att.storagePath);
+        }
+      }
+
+      if (supabasePathsToDelete.length > 0 && USE_SUPABASE) {
+        const adminClient = getSupabaseAdmin();
+        if (adminClient?.storage) {
+          await adminClient.storage.from(CLASSROOM_STORAGE_BUCKET).remove(supabasePathsToDelete).catch(() => {});
+        }
+      }
+
+      return res.json({ success: true, message: 'Classroom post deleted.' });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to delete classroom post.' });
+    }
+  });
+
+  // 13g. Get Authorized Signed View / Download URL for an Attachment
+  app.get(
+    '/api/institute/:instituteId/classroom/posts/:postId/attachments/:attachmentId/url',
+    async (req: Request, res: Response) => {
+      try {
+        const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+          'platform_admin',
+          'institute_admin',
+          'teacher',
+          'institute_student'
+        ]);
+        if (!ctx) return;
+
+        await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+        const post = instituteStore
+          .getClassroomPosts()
+          .find(p => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+
+        if (!post || post.status === 'archived') {
+          return res.status(404).json({ success: false, error: 'Classroom post not found.' });
+        }
+        if (ctx.effectiveRole === 'institute_student' && post.status !== 'published') {
+          return res.status(403).json({ success: false, error: 'This post is not published yet.' });
+        }
+
+        const allowedBatches = getAllowedBatchesForActor(ctx);
+        if (!allowedBatches.some(b => b.id === post.batchId)) {
+          return res.status(403).json({ success: false, error: 'You do not have access to this batch resource.' });
+        }
+
+        const attachment = (post.attachments || []).find(a => a.id === req.params.attachmentId);
+        if (!attachment) {
+          return res.status(404).json({ success: false, error: 'Attachment not found.' });
+        }
+
+        const forceDownload = req.query.download === '1' || req.query.download === 'true';
+
+        if (attachment.storageBackend === 'local' || attachment.storagePath.startsWith('local:')) {
+          return res.json({
+            success: true,
+            mode: 'local',
+            url: `/api/institute/${ctx.institute.id}/classroom/posts/${post.id}/attachments/${attachment.id}/file${forceDownload ? '?download=1' : ''}`,
+            fileName: attachment.fileName,
+            mimeType: attachment.mimeType,
+            kind: attachment.kind
+          });
+        }
+
+        const adminClient = USE_SUPABASE ? getSupabaseAdmin() : null;
+        if (!adminClient?.storage) {
+          return res.status(503).json({ success: false, error: 'Cloud file storage is currently unavailable.' });
+        }
+
+        const options = forceDownload ? { download: attachment.fileName } : undefined;
+        const { data, error } = await adminClient.storage
+          .from(CLASSROOM_STORAGE_BUCKET)
+          .createSignedUrl(attachment.storagePath, 600, options);
+
+        if (error || !data?.signedUrl) {
+          return res.status(500).json({ success: false, error: error?.message || 'Could not generate download link.' });
+        }
+
+        return res.json({
+          success: true,
+          mode: 'supabase',
+          url: data.signedUrl,
+          fileName: attachment.fileName,
+          mimeType: attachment.mimeType,
+          kind: attachment.kind
+        });
+      } catch (err: any) {
+        return res.status(500).json({ success: false, error: err.message || 'Failed to resolve attachment URL.' });
+      }
+    }
+  );
+
+  // 13h. Local Fallback File Streaming Route
+  app.get(
+    '/api/institute/:instituteId/classroom/posts/:postId/attachments/:attachmentId/file',
+    async (req: Request, res: Response) => {
+      try {
+        const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+          'platform_admin',
+          'institute_admin',
+          'teacher',
+          'institute_student'
+        ]);
+        if (!ctx) return;
+
+        const post = instituteStore
+          .getClassroomPosts()
+          .find(p => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+        if (!post || (ctx.effectiveRole === 'institute_student' && post.status !== 'published')) {
+          return res.status(404).json({ success: false, error: 'Post not found.' });
+        }
+
+        const allowedBatches = getAllowedBatchesForActor(ctx);
+        if (!allowedBatches.some(b => b.id === post.batchId)) {
+          return res.status(403).json({ success: false, error: 'Access denied.' });
+        }
+
+        const attachment = (post.attachments || []).find(a => a.id === req.params.attachmentId);
+        if (!attachment) {
+          return res.status(404).json({ success: false, error: 'Attachment not found.' });
+        }
+
+        const diskPath = resolveSafeLocalUploadPath(attachment.storagePath);
+        if (!diskPath || !fs.existsSync(diskPath)) {
+          return res.status(404).json({ success: false, error: 'Uploaded file not found on server.' });
+        }
+
+        const forceDownload = req.query.download === '1' || req.query.download === 'true';
+        res.setHeader('Content-Type', attachment.mimeType || 'application/octet-stream');
+        res.setHeader(
+          'Content-Disposition',
+          `${forceDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(attachment.fileName)}"`
+        );
+        return res.sendFile(diskPath);
+      } catch (err: any) {
+        return res.status(500).json({ success: false, error: err.message || 'Failed to stream file.' });
+      }
+    }
+  );
+
+  // 13i. List Class Comments / Doubts for a Post
+  app.get('/api/institute/:instituteId/classroom/posts/:postId/comments', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher',
+        'institute_student'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const post = instituteStore
+        .getClassroomPosts()
+        .find(p => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+
+      if (!post || post.status === 'archived') {
+        return res.status(404).json({ success: false, error: 'Classroom post not found.' });
+      }
+      if (ctx.effectiveRole === 'institute_student' && post.status !== 'published') {
+        return res.status(403).json({ success: false, error: 'Post is not published.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some(b => b.id === post.batchId)) {
+        return res.status(403).json({ success: false, error: 'You do not have access to this batch.' });
+      }
+
+      const comments = instituteStore
+        .getClassroomComments()
+        .filter(c => c.instituteId === ctx.institute.id && c.postId === post.id)
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+
+      return res.json({ success: true, comments });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to load comments.' });
+    }
+  });
+
+  // 13j. Add Class Comment / Doubt Reply
+  app.post('/api/institute/:instituteId/classroom/posts/:postId/comments', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher',
+        'institute_student'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const post = instituteStore
+        .getClassroomPosts()
+        .find(p => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+
+      if (!post || post.status === 'archived') {
+        return res.status(404).json({ success: false, error: 'Classroom post not found.' });
+      }
+      if (ctx.effectiveRole === 'institute_student' && post.status !== 'published') {
+        return res.status(403).json({ success: false, error: 'Cannot comment on an unpublished draft.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some(b => b.id === post.batchId)) {
+        return res.status(403).json({ success: false, error: 'You do not have access to this batch.' });
+      }
+
+      const cleanBody = String(req.body?.body || '').trim().slice(0, 2000);
+      if (!cleanBody) {
+        return res.status(400).json({ success: false, error: 'Comment text cannot be empty.' });
+      }
+
+      const comment: InstituteClassroomComment = {
+        id: genId('ccom'),
+        instituteId: ctx.institute.id,
+        postId: post.id,
+        batchId: post.batchId,
+        authorUserId: ctx.userId,
+        authorName: ctx.member?.name || ctx.userObj?.name || 'Member',
+        authorRole: ctx.effectiveRole,
+        body: cleanBody,
+        createdAt: new Date().toISOString()
+      };
+
+      instituteStore.addClassroomComment(comment);
+      await instituteStore.flushClassroomOnly();
+
+      return res.json({ success: true, comment });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to post comment.' });
+    }
+  });
+
+  // 13k. Delete Class Comment (Author or Batch Teacher/Admin Moderation)
+  app.delete('/api/institute/:instituteId/classroom/comments/:commentId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher',
+        'institute_student'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const comment = instituteStore
+        .getClassroomComments()
+        .find(c => c.id === req.params.commentId && c.instituteId === ctx.institute.id);
+
+      if (!comment) {
+        return res.status(404).json({ success: false, error: 'Comment not found.' });
+      }
+
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some(b => b.id === comment.batchId)) {
+        return res.status(403).json({ success: false, error: 'You do not have access to this batch.' });
+      }
+
+      const isAuthor = comment.authorUserId === ctx.userId;
+      const isModerator =
+        ctx.effectiveRole === 'platform_admin' ||
+        ctx.effectiveRole === 'institute_admin' ||
+        ctx.effectiveRole === 'teacher';
+
+      if (!isAuthor && !isModerator) {
+        return res.status(403).json({ success: false, error: 'You can only delete your own comments.' });
+      }
+
+      instituteStore.deleteClassroomComment(ctx.institute.id, comment.id);
+      await instituteStore.flushClassroomOnly();
+
+      return res.json({ success: true, message: 'Comment deleted.' });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to delete comment.' });
+    }
+  });
+
+  // ==========================================================================
+  // 14. PARENT NOTIFICATIONS & AUTOMATED REPORTS (EMAIL / WHATSAPP / MONTHLY PDF)
+  // ==========================================================================
+
+  app.get('/api/institute/:instituteId/notifications/settings', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id);
+      const settings = getEffectiveParentNotificationSettings(ctx.institute);
+      const activeStudents = instituteStore
+        .getMembers()
+        .filter(
+          m =>
+            m.instituteId === ctx.institute.id &&
+            m.role === 'institute_student' &&
+            m.status === 'active'
+        );
+
+      const withParentEmail = activeStudents.filter(s => Boolean(s.parentEmail && s.parentEmail.includes('@'))).length;
+      const withParentWhatsapp = activeStudents.filter(s => Boolean(normalizeIndianWhatsAppPhone(s.parentPhone))).length;
+      const withAnyContact = activeStudents.filter(
+        s => Boolean(s.parentEmail && s.parentEmail.includes('@')) || Boolean(normalizeIndianWhatsAppPhone(s.parentPhone))
+      ).length;
+
+      return res.json({
+        success: true,
+        settings: maskParentNotificationSettingsForClient(settings),
+        providers: {
+          emailConfigured: isEmailProviderConfigured(),
+          whatsappConfigured: resolveWhatsAppCredentials(settings).configured,
+          whatsappSource: resolveWhatsAppCredentials(settings).source,
+          pdfEngine: detectPdfEngineReadiness()
+        },
+        coverage: {
+          totalActiveStudents: activeStudents.length,
+          withParentEmail,
+          withParentWhatsapp,
+          withAnyContact,
+          missingBoth: Math.max(0, activeStudents.length - withAnyContact)
+        },
+        recentLogs: instituteStore.getNotificationLogs(ctx.institute.id).slice(0, 60)
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load notification settings.' });
+    }
+  });
+
+  app.put('/api/institute/:instituteId/notifications/settings', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin'
+      ]);
+      if (!ctx) return;
+
+      const body = req.body || {};
+      const existing = getEffectiveParentNotificationSettings(ctx.institute);
+      const validChannel = (v: any, fb: ParentNotificationChannel): ParentNotificationChannel =>
+        v === 'off' || v === 'email' || v === 'whatsapp' || v === 'both' ? v : fb;
+
+      const incomingByok = body.whatsappByok || {};
+      const incomingToken = String(incomingByok.accessToken || '').trim();
+      const preservedToken =
+        incomingToken && !incomingToken.startsWith('••')
+          ? incomingToken
+          : existing.whatsappByok?.accessToken || '';
+
+      const updated: ParentNotificationSettings = {
+        enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
+        fallbackToEmail:
+          body.fallbackToEmail !== undefined ? Boolean(body.fallbackToEmail) : existing.fallbackToEmail,
+        dailyDigest: {
+          channel: validChannel(body.dailyDigest?.channel, existing.dailyDigest.channel),
+          sendHourIst: Math.max(6, Math.min(22, Number(body.dailyDigest?.sendHourIst ?? existing.dailyDigest.sendHourIst)))
+        },
+        instantAbsent: {
+          channel: validChannel(body.instantAbsent?.channel, existing.instantAbsent.channel)
+        },
+        testReport: {
+          channel: validChannel(body.testReport?.channel, existing.testReport.channel),
+          autoSendOnSubmit:
+            body.testReport?.autoSendOnSubmit !== undefined
+              ? Boolean(body.testReport.autoSendOnSubmit)
+              : existing.testReport.autoSendOnSubmit,
+          autoSendOnRelease:
+            body.testReport?.autoSendOnRelease !== undefined
+              ? Boolean(body.testReport.autoSendOnRelease)
+              : existing.testReport.autoSendOnRelease
+        },
+        monthlyReportPdf: {
+          channel: validChannel(body.monthlyReportPdf?.channel, existing.monthlyReportPdf.channel),
+          sendDayOfMonth: Math.max(
+            1,
+            Math.min(28, Number(body.monthlyReportPdf?.sendDayOfMonth ?? existing.monthlyReportPdf.sendDayOfMonth))
+          ),
+          sendHourIst: Math.max(
+            6,
+            Math.min(22, Number(body.monthlyReportPdf?.sendHourIst ?? existing.monthlyReportPdf.sendHourIst))
+          )
+        },
+        emailSenderName:
+          body.emailSenderName !== undefined ? String(body.emailSenderName).trim() : existing.emailSenderName,
+        replyToEmail:
+          body.replyToEmail !== undefined ? String(body.replyToEmail).trim() : existing.replyToEmail,
+        whatsappByok: {
+          phoneNumberId:
+            incomingByok.phoneNumberId !== undefined
+              ? String(incomingByok.phoneNumberId).trim()
+              : existing.whatsappByok?.phoneNumberId || '',
+          accessToken: preservedToken,
+          dailyTemplateName:
+            incomingByok.dailyTemplateName !== undefined
+              ? String(incomingByok.dailyTemplateName).trim()
+              : existing.whatsappByok?.dailyTemplateName || '',
+          absentTemplateName:
+            incomingByok.absentTemplateName !== undefined
+              ? String(incomingByok.absentTemplateName).trim()
+              : existing.whatsappByok?.absentTemplateName || '',
+          testTemplateName:
+            incomingByok.testTemplateName !== undefined
+              ? String(incomingByok.testTemplateName).trim()
+              : existing.whatsappByok?.testTemplateName || '',
+          monthlyPdfTemplateName:
+            incomingByok.monthlyPdfTemplateName !== undefined
+              ? String(incomingByok.monthlyPdfTemplateName).trim()
+              : existing.whatsappByok?.monthlyPdfTemplateName || '',
+          languageCode:
+            incomingByok.languageCode !== undefined
+              ? String(incomingByok.languageCode || 'en').trim()
+              : existing.whatsappByok?.languageCode || 'en'
+        }
+      };
+
+      const institutes = instituteStore.getInstitutes();
+      const targetInst = institutes.find(i => i.id === ctx.institute.id) || ctx.institute;
+      targetInst.featureFlags = {
+        ...(targetInst.featureFlags || {}),
+        parentNotifications: updated
+      };
+      targetInst.updatedAt = new Date().toISOString();
+      instituteStore.setInstitutes(institutes);
+      await instituteStore.flushCriticalSync();
+
+      return res.json({
+        success: true,
+        settings: maskParentNotificationSettingsForClient(updated),
+        providers: {
+          emailConfigured: isEmailProviderConfigured(),
+          whatsappConfigured: resolveWhatsAppCredentials(updated).configured,
+          whatsappSource: resolveWhatsAppCredentials(updated).source,
+          pdfEngine: detectPdfEngineReadiness()
+        },
+        message: 'Parent notification settings saved.'
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to save notification settings.' });
+    }
+  });
+
+  app.get('/api/institute/:instituteId/notifications/logs', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin'
+      ]);
+      if (!ctx) return;
+
+      await instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id);
+      let logs = instituteStore.getNotificationLogs(ctx.institute.id);
+
+      const eventType = String(req.query.eventType || '').trim();
+      const channel = String(req.query.channel || '').trim();
+      const status = String(req.query.status || '').trim();
+      const limit = Math.max(1, Math.min(250, Number(req.query.limit || 100)));
+
+      if (eventType && eventType !== 'all') logs = logs.filter(l => l.eventType === eventType);
+      if (channel && channel !== 'all') logs = logs.filter(l => l.channel === channel);
+      if (status && status !== 'all') logs = logs.filter(l => l.status === status);
+
+      return res.json({ success: true, logs: logs.slice(0, limit) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load logs.' });
+    }
+  });
+
+  app.post('/api/institute/:instituteId/notifications/test-preview', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin'
+      ]);
+      if (!ctx) return;
+
+      const eventType = (String(req.body?.eventType || 'daily_digest') as ParentNotificationEventType);
+      const channel = (['email', 'whatsapp', 'both'].includes(req.body?.channel)
+        ? req.body.channel
+        : 'email') as 'email' | 'whatsapp' | 'both';
+
+      const result = await sendTestPreviewNotification(ctx.institute, {
+        eventType,
+        channel,
+        email: req.body?.email ? String(req.body.email).trim() : undefined,
+        phone: req.body?.phone ? String(req.body.phone).trim() : undefined,
+        monthKey: req.body?.month ? String(req.body.month).trim() : undefined
+      });
+
+      return res.json({
+        success: true,
+        ...result,
+        message:
+          result.sent > 0
+            ? 'Live test preview sent!'
+            : result.simulated > 0
+            ? 'Preview generated in Dry-Run mode (add Resend/WhatsApp API keys for live delivery).'
+            : 'Preview completed with warnings — check recipient address/number.'
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to send test preview.' });
+    }
+  });
+
+  app.post('/api/institute/:instituteId/notifications/send-daily-now', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin'
+      ]);
+      if (!ctx) return;
+
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id)
+      ]);
+
+      const dateIst = req.body?.dateIst ? String(req.body.dateIst).trim() : getIstDateTimeParts().dateIst;
+      const channelOverride = req.body?.channelOverride as ParentNotificationChannel | undefined;
+      const forceResend = Boolean(req.body?.forceResend);
+
+      const summary = await runDailyDigestForInstitute(ctx.institute, dateIst, {
+        channelOverride,
+        forceResend
+      });
+
+      return res.json({
+        success: true,
+        summary,
+        message: `Daily digest processed for ${summary.eligibleStudents} active student(s) on ${summary.dateIst}.`
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to run daily digest.' });
+    }
+  });
+
+  app.post('/api/institute/:instituteId/notifications/send-monthly-pdf', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      const studentMemberId = req.body?.studentMemberId ? String(req.body.studentMemberId).trim() : '';
+      if (!studentMemberId && ctx.effectiveRole === 'teacher') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only Institute Admins can batch-send Monthly PDFs to all students.'
+        });
+      }
+
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id)
+      ]);
+
+      const rawMonth = req.body?.month ? String(req.body.month).trim() : '';
+      const monthKey = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth)
+        ? rawMonth
+        : getPreviousMonthKey(getIstDateTimeParts().monthIst);
+      const channelOverride = req.body?.channelOverride as ParentNotificationChannel | undefined;
+      const forceResend = Boolean(req.body?.forceResend);
+
+      if (studentMemberId) {
+        const student = instituteStore
+          .getMembers()
+          .find(
+            m =>
+              m.instituteId === ctx.institute.id &&
+              m.role === 'institute_student' &&
+              m.status !== 'deleted' &&
+              (m.id === studentMemberId || m.userId === studentMemberId)
+          );
+        if (!student) {
+          return res.status(404).json({ success: false, error: 'Student not found.' });
+        }
+        if (ctx.effectiveRole === 'teacher') {
+          const teacherBatches = new Set(ctx.member?.batchIds || []);
+          const sharesBatch = (student.batchIds || []).some(bId => teacherBatches.has(bId));
+          if (!sharesBatch) {
+            return res.status(403).json({ success: false, error: 'Student is not in your assigned batches.' });
+          }
+        }
+
+        const singleResult = await sendMonthlyPdfForStudent(ctx.institute, student, monthKey, {
+          channelOverride,
+          forceResend: req.body?.forceResend === undefined ? true : Boolean(req.body.forceResend),
+          teacherRemarkOverride:
+            typeof req.body?.teacherRemark === 'string' ? req.body.teacherRemark : undefined
+        });
+
+        return res.json({
+          success: true,
+          mode: 'single',
+          result: singleResult,
+          message:
+            singleResult.sent > 0
+              ? `Monthly PDF sent to ${student.name}'s parent!`
+              : singleResult.simulated > 0
+              ? `Monthly PDF (${singleResult.fileName}) generated & logged in Preview Mode.`
+              : `Could not deliver (${singleResult.logs[0]?.errorMessage || 'missing parent email/phone'}).`
+        });
+      }
+
+      const summary = await runMonthlyPdfBatchForInstitute(ctx.institute, monthKey, {
+        channelOverride,
+        forceResend
+      });
+
+      return res.json({
+        success: true,
+        mode: 'batch',
+        summary,
+        message: `Monthly PDFs processed for ${summary.eligibleStudents}/${summary.totalStudents} student(s) (${monthKey}).`
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to send Monthly PDF.' });
+    }
+  });
+
+  app.post('/api/institute/:instituteId/notifications/send-test-report', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        'platform_admin',
+        'institute_admin',
+        'teacher'
+      ]);
+      if (!ctx) return;
+
+      const examId = String(req.body?.examId || '').trim();
+      if (!examId) {
+        return res.status(400).json({ success: false, error: 'examId is required.' });
+      }
+      const exam = instituteStore.getExams().find(e => e.id === examId && e.instituteId === ctx.institute.id);
+      if (!exam) {
+        return res.status(404).json({ success: false, error: 'Exam not found.' });
+      }
+
+      await Promise.all([
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id)
+      ]);
+
+      const summary = await sendTestReportAlertsForExam(ctx.institute, exam, {
+        studentMemberId: req.body?.studentMemberId ? String(req.body.studentMemberId).trim() : undefined,
+        channelOverride: req.body?.channelOverride as ParentNotificationChannel | undefined,
+        forceResend: Boolean(req.body?.forceResend)
+      });
+
+      return res.json({
+        success: true,
+        summary,
+        message: `Test report notifications processed for ${summary.totalAttempts} submission(s).`
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to send test report alerts.' });
+    }
+  });
+
+  const handleCronParentNotifications = async (req: Request, res: Response) => {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
+      return res.status(401).json({ success: false, error: 'Unauthorized cron invocation.' });
+    }
+
+    try {
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase()
+      ]);
+
+      const result = await runScheduledParentNotifications(new Date());
+      return res.json({ success: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Cron execution failed.' });
+    }
+  };
+
+  app.post('/api/cron/parent-notifications', handleCronParentNotifications);
+  app.get('/api/cron/parent-notifications', handleCronParentNotifications);
 }

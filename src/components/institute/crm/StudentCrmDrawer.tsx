@@ -17,8 +17,11 @@ import {
   BookOpen,
   Award,
   Activity,
-  Eye
+  Eye,
+  FileBarChart2,
+  Pencil
 } from 'lucide-react';
+import StudentMonthlyReportPanel from '../reports/StudentMonthlyReportPanel';
 
 interface StudentCrmDrawerProps {
   instituteId: string;
@@ -81,7 +84,7 @@ export default function StudentCrmDrawer({
   onSaved,
   onOpenFullReport
 }: StudentCrmDrawerProps) {
-  const [subTab, setSubTab] = useState<'profile' | 'tests' | 'attendance' | 'usage'>('profile');
+  const [subTab, setSubTab] = useState<'profile' | 'tests' | 'attendance' | 'usage' | 'monthly_report'>('profile');
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -107,6 +110,13 @@ export default function StudentCrmDrawer({
   const [viewMonth, setViewMonth] = useState<number>(today.getMonth());
   const [attSubjectFilter, setAttSubjectFilter] = useState<string>('all');
   const [testSubjectFilter, setTestSubjectFilter] = useState<string>('all');
+
+  // Manual attendance status override states
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [overrideStatus, setOverrideStatus] = useState<'present' | 'absent'>('present');
+  const [overrideRemark, setOverrideRemark] = useState<string>('');
+  const [overrideError, setOverrideError] = useState<string>('');
+  const [savingOverride, setSavingOverride] = useState<boolean>(false);
 
   const loadDossier = async () => {
     setLoading(true);
@@ -163,6 +173,48 @@ export default function StudentCrmDrawer({
       setErrorMsg(err?.message || 'Could not update student metadata.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const canManualEditAttendance =
+    effectiveRole === 'teacher' ||
+    effectiveRole === 'institute_admin' ||
+    effectiveRole === 'platform_admin';
+
+  const startManualOverride = (entry: any) => {
+    setEditingEntryId(entry.id);
+    setOverrideStatus(entry.status === 'present' ? 'absent' : 'present');
+    setOverrideRemark(entry.manualRemark || '');
+    setOverrideError('');
+  };
+
+  const handleSaveManualOverride = async (entry: any) => {
+    const cleanRemark = overrideRemark.trim();
+    if (cleanRemark.length < 3) {
+      setOverrideError('Please enter a remark/reason (minimum 3 characters).');
+      return;
+    }
+    setSavingOverride(true);
+    setOverrideError('');
+    setSavedMsg('');
+    try {
+      await apiFetch(`/api/institute/${instituteId}/crm/students/${studentMemberId}/attendance/manual-override`, {
+        method: 'POST',
+        body: JSON.stringify({
+          sessionId: entry.sessionId,
+          status: overrideStatus,
+          remark: cleanRemark
+        })
+      });
+      setEditingEntryId(null);
+      setOverrideRemark('');
+      setSavedMsg(`Attendance updated to ${overrideStatus.toUpperCase()} with remark.`);
+      await loadDossier();
+      onSaved?.();
+    } catch (err: any) {
+      setOverrideError(err?.message || 'Could not save manual attendance update.');
+    } finally {
+      setSavingOverride(false);
     }
   };
 
@@ -260,14 +312,26 @@ export default function StudentCrmDrawer({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Student CRM Drawer"
-            className="p-2 rounded-xl bg-white dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] text-[#625F58] hover:text-[#171613] dark:hover:text-white cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSubTab('monthly_report')}
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+              style={{ backgroundColor: themePrimary }}
+              title="Open Monthly Report & Download PDF"
+            >
+              <FileBarChart2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Monthly PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Student CRM Drawer"
+              className="p-2 rounded-xl bg-white dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] text-[#625F58] hover:text-[#171613] dark:hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Navigation Sub-Tabs */}
@@ -276,7 +340,8 @@ export default function StudentCrmDrawer({
             { id: 'profile', label: 'Profile & Parent CRM', icon: User },
             { id: 'tests', label: `Test Reports (${testReports.length})`, icon: ClipboardList },
             { id: 'attendance', label: 'Attendance Calendar', icon: CalendarIcon },
-            { id: 'usage', label: 'Portal Time & Learning', icon: Activity }
+            { id: 'usage', label: 'Portal Time & Learning', icon: Activity },
+            { id: 'monthly_report', label: 'Monthly Report', icon: FileBarChart2 }
           ].map(tab => {
             const Icon = tab.icon;
             const active = subTab === tab.id;
@@ -321,6 +386,7 @@ export default function StudentCrmDrawer({
               )}
 
               {/* Top 4 KPI Summary Strip */}
+              {subTab !== 'monthly_report' && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3.5 rounded-2xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E]">
                   <span className="text-[10px] font-bold uppercase text-[#625F58] dark:text-[#A19D95]">
@@ -368,6 +434,7 @@ export default function StudentCrmDrawer({
                   </p>
                 </div>
               </div>
+              )}
 
               {/* TAB 1: PROFILE & METADATA */}
               {subTab === 'profile' && (
@@ -716,32 +783,161 @@ export default function StudentCrmDrawer({
                         {selectedDayEntries.length === 0 ? (
                           <p className="text-xs text-[#625F58] py-6 text-center">No attendance logged on this date.</p>
                         ) : (
-                          <div className="space-y-2 max-h-56 overflow-y-auto">
-                            {selectedDayEntries.map((entry: any) => (
-                              <div
-                                key={entry.id}
-                                className="p-2.5 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] flex items-center justify-between gap-2 text-xs"
-                              >
-                                <div className="min-w-0">
-                                  <p className="font-bold truncate">{entry.subject}</p>
-                                  <p className="text-[10px] text-[#625F58]">
-                                    {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • {entry.teacherName || 'Faculty'}
-                                  </p>
-                                </div>
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${
-                                    entry.status === 'present'
-                                      ? 'bg-[#DCEDE2] text-[#065F46]'
-                                      : entry.status === 'pending'
-                                      ? 'bg-indigo-100 text-indigo-700'
-                                      : 'bg-[#FBE8E6] text-[#B42318]'
-                                  }`}
+                          <div className="space-y-2.5 max-h-80 overflow-y-auto pr-0.5">
+                            {selectedDayEntries.map((entry: any) => {
+                              const isEditing = editingEntryId === entry.id;
+                              const isManual = Boolean(entry.isManualOverride || entry.verificationMethod === 'manual_override');
+                              return (
+                                <div
+                                  key={entry.id}
+                                  className="p-2.5 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] space-y-2 text-xs"
                                 >
-                                  {entry.status === 'present' ? <CheckCircle2 className="w-3 h-3" /> : entry.status === 'pending' ? <Radio className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
-                                  {String(entry.status).toUpperCase()}
-                                </span>
-                              </div>
-                            ))}
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <p className="font-bold truncate">{entry.subject}</p>
+                                        {isManual && (
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[9px] font-extrabold uppercase tracking-wide">
+                                            Manual
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-[10px] text-[#625F58]">
+                                        {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • {entry.teacherName || 'Faculty'}
+                                      </p>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${
+                                          entry.status === 'present'
+                                            ? 'bg-[#DCEDE2] text-[#065F46]'
+                                            : entry.status === 'pending'
+                                            ? 'bg-indigo-100 text-indigo-700'
+                                            : 'bg-[#FBE8E6] text-[#B42318]'
+                                        }`}
+                                      >
+                                        {entry.status === 'present' ? <CheckCircle2 className="w-3 h-3" /> : entry.status === 'pending' ? <Radio className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                                        {String(entry.status).toUpperCase()}
+                                      </span>
+                                      {canManualEditAttendance && entry.sessionId && !isEditing && (
+                                        <button
+                                          type="button"
+                                          onClick={() => startManualOverride(entry)}
+                                          className="px-2 py-1 rounded-lg border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] hover:border-[#7C4DEF] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                          title="Manually change attendance status with remark"
+                                        >
+                                          <Pencil className="w-3 h-3 text-[#7C4DEF]" />
+                                          <span>Edit</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {isManual && entry.manualRemark && !isEditing && (
+                                    <div className="p-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 text-[11px] space-y-0.5">
+                                      <p className="font-semibold text-amber-900 dark:text-amber-200">
+                                        Remark: {entry.manualRemark}
+                                      </p>
+                                      <p className="text-[10px] text-amber-800/80 dark:text-amber-300/80">
+                                        Updated manually by {entry.manualUpdatedByName || 'Staff'}
+                                        {entry.manualUpdatedAt
+                                          ? ` • ${new Date(entry.manualUpdatedAt).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`
+                                          : ''}
+                                      </p>
+                                    </div>
+                                  )}
+
+                                  {isEditing && (
+                                    <div className="p-2.5 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#7C4DEF]/40 space-y-2.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-bold uppercase text-[#625F58]">
+                                          Manual Status Update
+                                        </span>
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => setOverrideStatus('present')}
+                                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                              overrideStatus === 'present'
+                                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                                : 'bg-white dark:bg-[#1E1E1E] border-[#E5DACE] dark:border-[#383838] text-[#625F58]'
+                                            }`}
+                                          >
+                                            Present
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setOverrideStatus('absent')}
+                                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                              overrideStatus === 'absent'
+                                                ? 'bg-rose-600 text-white border-rose-600'
+                                                : 'bg-white dark:bg-[#1E1E1E] border-[#E5DACE] dark:border-[#383838] text-[#625F58]'
+                                            }`}
+                                          >
+                                            Absent
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <div className="space-y-1.5">
+                                        <label className="block text-[10px] font-bold uppercase text-[#625F58]">
+                                          Remark / Reason (Required) *
+                                        </label>
+                                        <div className="flex flex-wrap gap-1">
+                                          {[
+                                            'Verified in class (camera/phone issue)',
+                                            'Marked absent by mistake',
+                                            'Approved medical/official leave'
+                                          ].map(preset => (
+                                            <button
+                                              key={preset}
+                                              type="button"
+                                              onClick={() => setOverrideRemark(preset)}
+                                              className="px-2 py-0.5 rounded-md bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] hover:border-[#7C4DEF] text-[10px] text-[#625F58] dark:text-[#D5D1C8] cursor-pointer"
+                                            >
+                                              {preset}
+                                            </button>
+                                          ))}
+                                        </div>
+                                        <textarea
+                                          rows={2}
+                                          value={overrideRemark}
+                                          onChange={e => setOverrideRemark(e.target.value)}
+                                          placeholder="Explain why you changed this attendance manually..."
+                                          className="w-full px-2.5 py-1.5 rounded-lg border border-[#E5DACE] dark:border-[#383838] bg-white dark:bg-[#1E1E1E] text-xs outline-none focus:border-[#7C4DEF]"
+                                        />
+                                        {overrideError && (
+                                          <p className="text-[11px] text-rose-600 font-semibold">{overrideError}</p>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center justify-end gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={savingOverride}
+                                          onClick={() => {
+                                            setEditingEntryId(null);
+                                            setOverrideError('');
+                                          }}
+                                          className="px-3 py-1 rounded-lg border border-[#E5DACE] dark:border-[#383838] bg-white dark:bg-[#1E1E1E] text-[11px] font-semibold cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={savingOverride}
+                                          onClick={() => handleSaveManualOverride(entry)}
+                                          className="px-3 py-1 rounded-lg text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                          style={{ backgroundColor: themePrimary }}
+                                        >
+                                          {savingOverride ? 'Saving...' : 'Save Status & Remark'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -840,6 +1036,22 @@ export default function StudentCrmDrawer({
                     )}
                   </div>
                 </div>
+              )}
+
+              {/* TAB 5: MONTHLY REPORT & BRANDED PDF */}
+              {subTab === 'monthly_report' && (
+                <StudentMonthlyReportPanel
+                  instituteId={instituteId}
+                  studentMemberId={studentMemberId}
+                  canEditRemark={true}
+                  themePrimary={themePrimary}
+                  apiFetch={apiFetch}
+                  onOpenFullReport={onOpenFullReport}
+                  onRemarkSaved={() => {
+                    loadDossier();
+                    if (onSaved) onSaved();
+                  }}
+                />
               )}
             </>
           )}

@@ -102,6 +102,7 @@ import InstituteOperationsTabs from './tabs/InstituteOperationsTabs';
 import InstituteTestMakerTab from './tabs/InstituteTestMakerTab';
 import InstituteBillingSettingsTabs from './tabs/InstituteBillingSettingsTabs';
 import InstituteAttendanceTab from './tabs/InstituteAttendanceTab';
+import InstituteClassroomTab from './tabs/InstituteClassroomTab';
 import InstituteRootModals from './InstituteRootModals';
 import { BreadcrumbBar, type BreadcrumbItem } from './BreadcrumbBar';
 import {
@@ -139,6 +140,12 @@ export default function InstitutePortalView({
   const [successMsg, setSuccessMsg] = useState('');
   const [isAlreadyLoggedIn, setIsAlreadyLoggedIn] = useState(false);
   const [memberLoginLoading, setMemberLoginLoading] = useState(false);
+  const [registerLoading, setRegisterLoading] = useState(false);
+  const [passwordResetLoading, setPasswordResetLoading] = useState(false);
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [showNewOnboardingPass, setShowNewOnboardingPass] = useState(false);
+  const [showConfirmOnboardingPass, setShowConfirmOnboardingPass] = useState(false);
 
   // Context state
   const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
@@ -591,8 +598,8 @@ export default function InstitutePortalView({
     return data;
   };
 
-  const loadMyContext = async (preferredInstId?: string) => {
-    setLoading(true);
+  const loadMyContext = async (preferredInstId?: string, options?: { silent?: boolean }) => {
+    if (!options?.silent) setLoading(true);
     setErrorMsg('');
     try {
       const data = await apiFetch('/api/institute/my-context');
@@ -642,14 +649,14 @@ export default function InstitutePortalView({
           setMustResetPassword(true);
           return;
         }
-        await loadInstituteDashboard(targetInstId);
+        await loadInstituteDashboard(targetInstId, targetMembership?.member?.role);
       }
     } catch (err: any) {
       if (err.message !== 'Unauthorized') {
         setErrorMsg(err.message || 'Could not load Institute Mode context.');
       }
     } finally {
-      setLoading(false);
+      if (!options?.silent) setLoading(false);
     }
   };
 
@@ -657,10 +664,15 @@ export default function InstitutePortalView({
     setDashboardData((prev: any) => (prev ? updater(prev) : prev));
   };
 
-  const loadInstituteDashboard = async (instId: string) => {
+  const loadInstituteDashboard = async (instId: string, roleHint?: string) => {
     if (!instId) return;
     try {
-      const dash = await apiFetch(`/api/institute/${instId}/dashboard`);
+      const [dash, prefetchedPortal] = await Promise.all([
+        apiFetch(`/api/institute/${instId}/dashboard`),
+        roleHint === 'institute_student'
+          ? apiFetch(`/api/institute/${instId}/student/portal`).catch(() => null)
+          : Promise.resolve(null)
+      ]);
       setDashboardData(dash);
 
       if (dash.institute) {
@@ -728,7 +740,7 @@ export default function InstitutePortalView({
       }
 
       if (dash.effectiveRole === 'institute_student') {
-        const portal = await apiFetch(`/api/institute/${instId}/student/portal`);
+        const portal = prefetchedPortal || (await apiFetch(`/api/institute/${instId}/student/portal`));
         setStudentPortalData(portal);
         if (portal?.institute?.branding?.primaryColor) {
           setBrandPrimary(portal.institute.branding.primaryColor);
@@ -1170,6 +1182,7 @@ export default function InstitutePortalView({
   // Handlers
   const handleRegisterInstitute = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (registerLoading) return;
     setErrorMsg('');
     const passCheck = validateStrongPassword(regPassword);
     if (!passCheck.isValid) {
@@ -1180,6 +1193,7 @@ export default function InstitutePortalView({
       setErrorMsg('Passwords do not match. Please verify both passwords match.');
       return;
     }
+    setRegisterLoading(true);
     try {
       const res = await apiFetch('/api/institute/register', {
         method: 'POST',
@@ -1223,10 +1237,12 @@ export default function InstitutePortalView({
         notifySuccess('Institute registered! Please complete your onboarding setup.');
       } else {
         notifySuccess(`Institute activated! Code: ${res.institute?.code}`);
-        await loadMyContext(res.institute?.id);
+        await loadMyContext(res.institute?.id, { silent: true });
       }
     } catch (err: any) {
       setErrorMsg(err.message);
+    } finally {
+      setRegisterLoading(false);
     }
   };
 
@@ -1238,15 +1254,11 @@ export default function InstitutePortalView({
     setMemberLoginLoading(true);
     setErrorMsg('');
     try {
-      try {
-        localStorage.removeItem('token');
-        localStorage.removeItem('refresh_token');
-        localStorage.removeItem('token_expires_at');
-      } catch (_) {}
+      // Keep existing token during request so backend recognizes same-browser re-login
       const res = await apiFetch('/api/institute/login', {
         method: 'POST',
         body: JSON.stringify({
-          loginIdOrEmail: loginIdentifier,
+          loginIdOrEmail: loginIdentifier.trim(),
           password: loginPassword,
           forceLogin
         })
@@ -1274,8 +1286,14 @@ export default function InstitutePortalView({
         onUserUpdated(enrichedUser, res.token, res.member);
       }
       setMustResetPassword(Boolean(res.mustResetPassword));
+      if (res.member?.instituteId) {
+        setSelectedInstituteId(res.member.instituteId);
+      }
       notifySuccess(`Signed in as ${res.member?.name || res.user?.name}`);
-      await loadMyContext(res.member?.instituteId);
+      if (res.mustResetPassword) {
+        return;
+      }
+      await loadMyContext(res.member?.instituteId, { silent: true });
     } catch (err: any) {
       setErrorMsg(err.message);
     } finally {
@@ -1285,23 +1303,31 @@ export default function InstitutePortalView({
 
   const handleForceLogin = () => handleMemberLogin(undefined, true);
 
-  const handleInstituteLogout = () => {
+  const handleInstituteLogout = async () => {
     if (isBrowserFullscreen()) {
       exitBrowserFullscreen().catch(() => {});
     }
     const currentToken = localStorage.getItem('token');
     const currentRefresh = localStorage.getItem('refresh_token');
     if (currentToken || currentRefresh) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(currentToken ? { Authorization: `Bearer ${currentToken}` } : {})
-        },
-        body: JSON.stringify({ refreshToken: currentRefresh || undefined })
-      }).catch(() => {});
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1500);
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(currentToken ? { Authorization: `Bearer ${currentToken}` } : {})
+          },
+          body: JSON.stringify({ refreshToken: currentRefresh || undefined }),
+          signal: ctrl.signal
+        }).catch(() => {});
+        clearTimeout(timer);
+      } catch (_) {}
     }
     clearAllUserStorage();
+    setIsAlreadyLoggedIn(false);
+    setMustResetPassword(false);
     setSelectedInstituteId('');
     setDashboardData(null);
     setStudentPortalData(null);
@@ -1323,7 +1349,7 @@ export default function InstitutePortalView({
         method: 'DELETE'
       });
       notifySuccess(`Institute ${instName} was deleted.`);
-      handleInstituteLogout();
+      await handleInstituteLogout();
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to delete institute.');
     }
@@ -1333,22 +1359,26 @@ export default function InstitutePortalView({
 
   const handleCompletePasswordOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (passwordResetLoading) return;
     setErrorMsg('');
-    const passCheck = validateStrongPassword(newOnboardingPass);
+    const cleanPass = newOnboardingPass.trim();
+    const cleanConfirm = confirmOnboardingPass.trim();
+    const passCheck = validateStrongPassword(cleanPass);
     if (!passCheck.isValid) {
       setErrorMsg(passCheck.reason || STRONG_PASSWORD_HINT);
       return;
     }
-    if (newOnboardingPass !== confirmOnboardingPass) {
+    if (cleanPass !== cleanConfirm) {
       setErrorMsg('New password and confirmation do not match.');
       return;
     }
+    setPasswordResetLoading(true);
     try {
       const res = await apiFetch('/api/institute/student-onboarding-password', {
         method: 'POST',
         body: JSON.stringify({
-          newPassword: newOnboardingPass,
-          confirmPassword: confirmOnboardingPass
+          newPassword: cleanPass,
+          confirmPassword: cleanConfirm
         })
       });
       if (res?.token) {
@@ -1356,13 +1386,20 @@ export default function InstitutePortalView({
         if (res.refreshToken) localStorage.setItem('refresh_token', res.refreshToken);
         if (res.expiresAt) localStorage.setItem('token_expires_at', String(res.expiresAt));
       }
+      if (res?.member) {
+        try {
+          localStorage.setItem('elite_institute_member', JSON.stringify(res.member));
+        } catch (_) {}
+      }
       setNewOnboardingPass('');
       setConfirmOnboardingPass('');
-      setMustResetPassword(false);
       notifySuccess('Password updated! Welcome to your Institute Portal.');
-      await loadMyContext(selectedInstituteId);
+      await loadMyContext(res?.member?.instituteId || selectedInstituteId, { silent: true });
+      setMustResetPassword(false);
     } catch (err: any) {
       setErrorMsg(err.message);
+    } finally {
+      setPasswordResetLoading(false);
     }
   };
 
@@ -1668,6 +1705,29 @@ export default function InstitutePortalView({
       });
     } catch (err: any) {
       setErrorMsg(err.message);
+    }
+  };
+
+  const handleDeleteBatch = async (batch: any) => {
+    if (!selectedInstituteId || !batch?.id) return;
+    if (
+      !window.confirm(
+        `Permanently delete batch "${batch.name}"?\n\nEnrolled students and teachers will be unassigned from this batch (their accounts will NOT be deleted), and its timetable and classroom posts will be removed. This cannot be undone — use "Archive" if you want to keep it.`
+      )
+    ) {
+      return;
+    }
+    setDeletingBatchId(batch.id);
+    try {
+      const res = await apiFetch(`/api/institute/${selectedInstituteId}/batches/${batch.id}`, {
+        method: 'DELETE'
+      });
+      notifySuccess(res.message || `Batch "${batch.name}" permanently deleted.`);
+      await loadInstituteDashboard(selectedInstituteId);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to delete batch.');
+    } finally {
+      setDeletingBatchId(null);
     }
   };
 
@@ -3674,6 +3734,14 @@ export default function InstitutePortalView({
     isAlreadyLoggedIn,
     setIsAlreadyLoggedIn,
     memberLoginLoading,
+    registerLoading,
+    passwordResetLoading,
+    showLoginPassword,
+    setShowLoginPassword,
+    showNewOnboardingPass,
+    setShowNewOnboardingPass,
+    showConfirmOnboardingPass,
+    setShowConfirmOnboardingPass,
     handleForceLogin,
     handleRegisterInstitute,
     handleMemberLogin,
@@ -3690,6 +3758,8 @@ export default function InstitutePortalView({
     handleDeleteTeacher,
     handleCreateBatch,
     handleToggleBatchStatus,
+    handleDeleteBatch,
+    deletingBatchId,
     handleCreateFolder,
     handleRenameFolder,
     handleDeleteFolder,
@@ -3823,6 +3893,7 @@ export default function InstitutePortalView({
     { id: 'students', label: 'Students', icon: GraduationCap },
     { id: 'teachers', label: 'Teachers', icon: Users, adminOnly: true },
     { id: 'batches', label: 'Batches', icon: Layers },
+    { id: 'classroom', label: 'Classroom', icon: BookOpen },
     { id: 'library', label: 'Content Library', icon: FolderKanban },
     { id: 'assignments', label: 'Assignments', icon: Send },
     { id: 'test_maker', label: 'Test Maker', icon: ClipboardList },
@@ -4113,6 +4184,7 @@ export default function InstitutePortalView({
 
         <InstitutePeopleOverviewTabs ctx={portalCtx} />
         <InstituteAttendanceTab ctx={portalCtx} />
+        <InstituteClassroomTab ctx={portalCtx} />
         <InstituteLibraryTab ctx={portalCtx} />
         <InstituteTestMakerTab ctx={portalCtx} />
         <InstituteOperationsTabs ctx={portalCtx} />

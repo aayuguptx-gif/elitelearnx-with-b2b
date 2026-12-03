@@ -31,7 +31,8 @@ import {
   Maximize,
   QrCode,
   Camera,
-  MapPin
+  MapPin,
+  FileBarChart2
 } from 'lucide-react';
 import MindMapViewer from '../../MindMapViewer';
 import ThemeToggle from '../../ThemeToggle';
@@ -40,6 +41,7 @@ import { type InstitutePortalContext } from '../portalTypes';
 import InstituteAttendanceStudentModal from '../InstituteAttendanceStudentModal';
 import StudentCalendarAttendancePanel from '../components/StudentCalendarAttendancePanel';
 import StudentMyReportsModal from '../components/StudentMyReportsModal';
+import StudentClassroomPanel from '../components/StudentClassroomPanel';
 
 
 export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePortalContext }) {
@@ -115,6 +117,7 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
 
   const [showAttendanceModal, setShowAttendanceModal] = React.useState<boolean>(false);
   const [showMyReportsModal, setShowMyReportsModal] = React.useState<boolean>(false);
+  const [myReportsInitialTab, setMyReportsInitialTab] = React.useState<'tests' | 'monthly'>('tests');
   const [todayAttendanceRecord, setTodayAttendanceRecord] = React.useState<any>(null);
   const [attendanceRefreshKey, setAttendanceRefreshKey] = React.useState<number>(0);
 
@@ -325,7 +328,10 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setShowMyReportsModal(true)}
+              onClick={() => {
+                setMyReportsInitialTab('tests');
+                setShowMyReportsModal(true);
+              }}
               className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#F4EEFF] dark:bg-[#7C4DEF]/20 border border-[#D4C3FA] dark:border-[#7C4DEF]/40 text-xs font-bold text-[#6337D6] dark:text-[#C3B1FF] flex items-center gap-1.5 cursor-pointer hover:bg-[#E9DFFF] transition-colors"
               title="View all your saved test reports & scorecards"
             >
@@ -336,6 +342,20 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                   {studentPortalData.myReportsCount}
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMyReportsInitialTab('monthly');
+                setShowMyReportsModal(true);
+              }}
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs transition-opacity hover:opacity-90"
+              style={{ backgroundColor: themePrimary }}
+              title="View & Download Branded Monthly Report PDF"
+            >
+              <FileBarChart2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Monthly Report</span>
+              <span className="sm:hidden">Monthly</span>
             </button>
             {onOpenGamification && (
               <button
@@ -565,6 +585,15 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
               )}
             </div>
           )}
+
+          {/* BATCH CLASSROOM (SUBJECT-WISE DOCUMENTS, ASSIGNMENTS & DOUBT COMMENTS) */}
+          <StudentClassroomPanel
+            instituteId={selectedInstituteId}
+            batches={studentPortalData.batches || []}
+            themePrimary={themePrimary}
+            apiFetch={apiFetch}
+            currentUserId={studentPortalData?.member?.userId || ''}
+          />
 
           {/* ASSIGNED LEARNING CONTENT & PERSONAL WORKSPACE BRIDGE */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1554,11 +1583,26 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setShowMyReportsModal(true)}
+                      onClick={() => {
+                        setMyReportsInitialTab('tests');
+                        setShowMyReportsModal(true);
+                      }}
                       className="px-2.5 py-1 rounded-lg bg-[#F4EEFF] dark:bg-[#7C4DEF]/20 hover:bg-[#E9DFFF] text-[#6337D6] dark:text-[#C3B1FF] text-[11px] font-bold cursor-pointer flex items-center gap-1"
                     >
                       <Trophy className="h-3 w-3" />
                       <span>My Reports</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMyReportsInitialTab('monthly');
+                        setShowMyReportsModal(true);
+                      }}
+                      className="px-2.5 py-1 rounded-lg text-white text-[11px] font-bold cursor-pointer flex items-center gap-1"
+                      style={{ backgroundColor: themePrimary }}
+                    >
+                      <FileBarChart2 className="h-3 w-3" />
+                      <span>Monthly PDF</span>
                     </button>
                     {(studentPortalData.exams || []).length > 0 && (
                       <span className="text-[10px] text-[#625F58] font-bold">
@@ -1862,6 +1906,8 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
           apiFetch={apiFetch}
           onClose={() => setShowMyReportsModal(false)}
           onOpenDetailedReport={(examId) => handleOpenStudentExamReport(examId)}
+          initialTab={myReportsInitialTab}
+          themePrimary={themePrimary}
         />
 
         {/* Detailed Solutions & Leaderboard Modal for Students */}

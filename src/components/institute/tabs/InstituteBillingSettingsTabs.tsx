@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { hexToRgba } from '../../../utils/brandTheme';
 import { SETTINGS_GOAL_OPTIONS, SETTINGS_AI_TOOL_OPTIONS, type InstitutePortalContext } from '../portalTypes';
+import InstituteParentNotificationsPanel from '../components/InstituteParentNotificationsPanel';
 
 
 export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePortalContext }) {
@@ -93,7 +94,8 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
     handleDeleteCurrentInstitute,
     handleWalletTopup,
     handleSaveBranding,
-    handleSaveSettings
+    handleSaveSettings,
+    apiFetch
   } = ctx;
 
   return (
@@ -480,6 +482,7 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
 
         {/* TAB 12: DEDICATED INSTITUTE SETTINGS & PROFILE */}
         {activeTab === 'settings' && (
+          <div className="space-y-6">
           <form
             onSubmit={handleSaveSettings}
             className="p-6 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-6 text-xs max-w-3xl"
@@ -898,6 +901,17 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
               </div>
             )}
           </form>
+
+          {effectiveRole !== 'teacher' && selectedInstituteId && (
+            <div className="max-w-5xl">
+              <InstituteParentNotificationsPanel
+                instituteId={selectedInstituteId}
+                themePrimary={themePrimary}
+                apiFetch={apiFetch}
+              />
+            </div>
+          )}
+          </div>
         )}
     </>
   );

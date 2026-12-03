@@ -58,8 +58,8 @@ try {
 // server.ts
 var import_dotenv2 = __toESM(require("dotenv"), 1);
 var import_express = __toESM(require("express"), 1);
-var import_path8 = __toESM(require("path"), 1);
-var import_fs8 = __toESM(require("fs"), 1);
+var import_path10 = __toESM(require("path"), 1);
+var import_fs10 = __toESM(require("fs"), 1);
 
 // src/serverDb.ts
 var import_fs2 = __toESM(require("fs"), 1);
@@ -3121,7 +3121,9 @@ function toUuid(str) {
 }
 
 // src/institute/instituteRouter.ts
-var import_crypto6 = __toESM(require("crypto"), 1);
+var import_crypto7 = __toESM(require("crypto"), 1);
+var import_fs5 = __toESM(require("fs"), 1);
+var import_path5 = __toESM(require("path"), 1);
 
 // src/utils/password.ts
 var import_crypto3 = __toESM(require("crypto"), 1);
@@ -3858,6 +3860,9 @@ var defaultInstituteState = {
   walletTransactions: [],
   attendanceSessions: [],
   attendanceRecords: [],
+  classroomPosts: [],
+  classroomComments: [],
+  notificationLogs: [],
   systemSettings: {
     defaultMinStudentsToActivateBatch: 20,
     defaultPricePerStudentPerMonthInr: 200
@@ -3865,6 +3870,43 @@ var defaultInstituteState = {
 };
 function sanitizeForPostgres2(val) {
   return sanitizeDeep(val);
+}
+var MANUAL_ATT_META_PREFIX = "__MANUAL_META__:";
+function encodeAttendanceDeviceInfo(r) {
+  const plainOrig = r.deviceInfo && !String(r.deviceInfo).startsWith(MANUAL_ATT_META_PREFIX) ? String(r.deviceInfo) : "";
+  if (!r.isManualOverride && !r.manualRemark && r.verificationMethod !== "manual_override") {
+    return plainOrig;
+  }
+  return MANUAL_ATT_META_PREFIX + JSON.stringify({
+    remark: r.manualRemark || "",
+    updatedById: r.manualUpdatedById || "",
+    updatedByName: r.manualUpdatedByName || "",
+    updatedByRole: r.manualUpdatedByRole || "",
+    updatedAt: r.manualUpdatedAt || "",
+    previousStatus: r.previousStatus || "",
+    origDevice: plainOrig
+  });
+}
+function decodeAttendanceManualMeta(rawDeviceInfo) {
+  const raw = String(rawDeviceInfo || "");
+  if (!raw.startsWith(MANUAL_ATT_META_PREFIX)) {
+    return { deviceInfo: raw, isManualOverride: false };
+  }
+  try {
+    const parsed = JSON.parse(raw.slice(MANUAL_ATT_META_PREFIX.length));
+    return {
+      deviceInfo: String(parsed?.origDevice || ""),
+      isManualOverride: true,
+      manualRemark: parsed?.remark || "",
+      manualUpdatedById: parsed?.updatedById || void 0,
+      manualUpdatedByName: parsed?.updatedByName || void 0,
+      manualUpdatedByRole: parsed?.updatedByRole || void 0,
+      manualUpdatedAt: parsed?.updatedAt || void 0,
+      previousStatus: parsed?.previousStatus || void 0
+    };
+  } catch {
+    return { deviceInfo: raw, isManualOverride: false };
+  }
 }
 function serializeAttemptToSupabaseRow(ea, exam) {
   const exactMarks = Number(ea.marksObtained ?? ea.score ?? 0);
@@ -3992,14 +4034,21 @@ var InstituteDataStore = class {
     this.pendingFlushAfterActive = false;
     this.attendanceFlushPromise = null;
     this.pendingAttendanceFlushAfterActive = false;
+    this.classroomFlushPromise = null;
+    this.pendingClassroomFlushAfterActive = false;
     this.crmMetaFlushPromise = null;
     this.pendingCrmMetaFlushAfterActive = false;
     this.examReportsFlushPromise = null;
     this.pendingExamReportsFlushAfterActive = false;
+    this.notificationLogsFlushPromise = null;
+    this.pendingNotificationLogsFlushAfterActive = false;
     this.pendingResetFaceMemberIds = /* @__PURE__ */ new Set();
     this.pendingDeletedInstituteIds = /* @__PURE__ */ new Set();
+    this.pendingDeletedBatchIds = /* @__PURE__ */ new Set();
     this.pendingDeletedAttemptIds = /* @__PURE__ */ new Set();
     this.pendingDeletedExamIds = /* @__PURE__ */ new Set();
+    this.pendingDeletedClassroomPostIds = /* @__PURE__ */ new Set();
+    this.pendingDeletedClassroomCommentIds = /* @__PURE__ */ new Set();
     this.hydratedFromSupabase = false;
     this.load();
   }
@@ -4108,9 +4157,12 @@ var InstituteDataStore = class {
         console.warn("[InstituteStore Sync] Error syncing institutes:", e?.message || e);
       }
     }
-    if (Array.isArray(this.data.batches) && this.data.batches.length > 0) {
+    const batchesToSync = (this.data.batches || []).filter(
+      (b) => !this.pendingDeletedBatchIds.has(b.id) && !this.pendingDeletedInstituteIds.has(b.instituteId)
+    );
+    if (batchesToSync.length > 0) {
       try {
-        const rows = this.data.batches.map((b) => ({
+        const rows = batchesToSync.map((b) => ({
           id: String(b.id),
           institute_id: String(b.instituteId),
           name: String(b.name || ""),
@@ -4255,7 +4307,23 @@ var InstituteDataStore = class {
           created_at: p.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
           updated_at: p.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
         }));
-        await client.from("institute_student_progress").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        const { error: progErr } = await client.from("institute_student_progress").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        if (progErr && this.isMissingTableOrColumnError(progErr)) {
+          const baseRows = this.data.studentProgress.map((p) => ({
+            id: String(p.id),
+            institute_id: String(p.instituteId),
+            student_user_id: String(p.studentUserId),
+            assignment_id: String(p.assignmentId),
+            master_content_id: String(p.masterContentId),
+            status: p.status || "not_started",
+            progress_percent: Number(p.progressPercent || 0),
+            personal_notes: p.personalNotes || "",
+            added_to_workspace: Boolean(p.addedToWorkspace),
+            last_accessed_at: p.lastAccessedAt || (/* @__PURE__ */ new Date()).toISOString(),
+            completed_at: p.completedAt || null
+          }));
+          await client.from("institute_student_progress").upsert(sanitizeForPostgres2(baseRows), { onConflict: "id" });
+        }
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing studentProgress:", e?.message || e);
       }
@@ -4297,37 +4365,79 @@ var InstituteDataStore = class {
     }
     if (Array.isArray(this.data.notices) && this.data.notices.length > 0) {
       try {
-        const rows = this.data.notices.map((n) => ({
-          id: String(n.id),
-          institute_id: String(n.instituteId),
-          title: String(n.title || ""),
-          content: String(n.content || n.body || ""),
-          target_role: n.targetRole || "all",
-          target_batch_ids: Array.isArray(n.targetBatchIds) ? n.targetBatchIds : [],
-          priority: n.priority || "normal",
-          created_by_name: n.createdByName || "",
-          created_at: n.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
-        await client.from("institute_notices").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        const fullRows = this.data.notices.map((n) => {
+          const bIds = Array.isArray(n.targetBatchIds) && n.targetBatchIds.length > 0 ? n.targetBatchIds : Array.isArray(n.batchIds) ? n.batchIds : [];
+          return {
+            id: String(n.id),
+            institute_id: String(n.instituteId),
+            title: String(n.title || ""),
+            content: String(n.content || n.description || n.body || ""),
+            target_role: n.targetRole || "all",
+            target_batch_ids: bIds,
+            target_scope: n.targetScope || (bIds.length > 0 ? "batch" : "institute"),
+            category: n.category || "general",
+            attachment_link: n.attachmentLink || "",
+            is_pinned: Boolean(n.isPinned),
+            read_by_user_ids: Array.isArray(n.readByUserIds) ? n.readByUserIds : [],
+            created_by_user_id: n.createdByUserId || "",
+            created_by_role: n.createdByRole || "",
+            priority: n.priority || "normal",
+            created_by_name: n.createdByName || "",
+            created_at: n.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+          };
+        });
+        const { error: nErr } = await client.from("institute_notices").upsert(sanitizeForPostgres2(fullRows), { onConflict: "id" });
+        if (nErr && this.isMissingTableOrColumnError(nErr)) {
+          const baseRows = fullRows.map((r) => ({
+            id: r.id,
+            institute_id: r.institute_id,
+            title: r.title,
+            content: r.content,
+            target_role: r.target_role,
+            target_batch_ids: r.target_batch_ids,
+            priority: r.priority,
+            created_by_name: r.created_by_name,
+            created_at: r.created_at
+          }));
+          await client.from("institute_notices").upsert(sanitizeForPostgres2(baseRows), { onConflict: "id" });
+        }
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing notices:", e?.message || e);
       }
     }
     if (Array.isArray(this.data.timetable) && this.data.timetable.length > 0) {
       try {
-        const rows = this.data.timetable.map((t) => ({
+        const fullRows = this.data.timetable.map((t) => ({
           id: String(t.id),
           institute_id: String(t.instituteId),
           batch_id: t.batchId || null,
+          batch_name: t.batchName || "",
           day_of_week: t.dayOfWeek || "Monday",
           start_time: t.startTime || "",
           end_time: t.endTime || "",
           subject: t.subject || "",
+          topic_title: t.topicTitle || "",
+          teacher_user_id: t.teacherUserId || "",
           teacher_name: t.teacherName || "",
           room: t.room || t.roomOrLink || "",
           created_at: t.createdAt || (/* @__PURE__ */ new Date()).toISOString()
         }));
-        await client.from("institute_timetable").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        const { error: ttErr } = await client.from("institute_timetable").upsert(sanitizeForPostgres2(fullRows), { onConflict: "id" });
+        if (ttErr && this.isMissingTableOrColumnError(ttErr)) {
+          const baseRows = fullRows.map((r) => ({
+            id: r.id,
+            institute_id: r.institute_id,
+            batch_id: r.batch_id,
+            day_of_week: r.day_of_week,
+            start_time: r.start_time,
+            end_time: r.end_time,
+            subject: r.subject,
+            teacher_name: r.teacher_name,
+            room: r.room,
+            created_at: r.created_at
+          }));
+          await client.from("institute_timetable").upsert(sanitizeForPostgres2(baseRows), { onConflict: "id" });
+        }
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing timetable:", e?.message || e);
       }
@@ -4387,6 +4497,8 @@ var InstituteDataStore = class {
           ...JSON.parse(JSON.stringify(defaultInstituteState)),
           ...parsed
         };
+        if (!Array.isArray(this.data.classroomPosts)) this.data.classroomPosts = [];
+        if (!Array.isArray(this.data.classroomComments)) this.data.classroomComments = [];
         if (Array.isArray(this.data.members)) {
           for (const m of this.data.members) {
             if (!m.loginId || typeof m.loginId !== "string") {
@@ -4543,6 +4655,9 @@ var InstituteDataStore = class {
     this.pendingDeletedInstituteIds.add(instituteId);
     this.data.attendanceSessions = (this.data.attendanceSessions || []).filter((s) => s.instituteId !== instituteId);
     this.data.attendanceRecords = (this.data.attendanceRecords || []).filter((r) => r.instituteId !== instituteId);
+    this.data.classroomPosts = (this.data.classroomPosts || []).filter((p) => p.instituteId !== instituteId);
+    this.data.classroomComments = (this.data.classroomComments || []).filter((c) => c.instituteId !== instituteId);
+    this.data.notificationLogs = (this.data.notificationLogs || []).filter((l) => l.instituteId !== instituteId);
     if (this.syncDebounceTimer) {
       clearTimeout(this.syncDebounceTimer);
       this.syncDebounceTimer = null;
@@ -4551,6 +4666,12 @@ var InstituteDataStore = class {
     const client = this.getSupabaseClient();
     if (client) {
       await Promise.allSettled([
+        client.from("institute_notification_logs").delete().eq("institute_id", instituteId),
+        client.from("institute_attendance_records").delete().eq("institute_id", instituteId),
+        client.from("institute_attendance_sessions").delete().eq("institute_id", instituteId),
+        client.from("institute_face_profiles").delete().eq("institute_id", instituteId),
+        client.from("institute_classroom_comments").delete().eq("institute_id", instituteId),
+        client.from("institute_classroom_posts").delete().eq("institute_id", instituteId),
         client.from("institute_exam_attempts").delete().eq("institute_id", instituteId),
         client.from("institute_scheduled_exams").delete().eq("institute_id", instituteId),
         client.from("institute_student_progress").delete().eq("institute_id", instituteId),
@@ -4568,6 +4689,8 @@ var InstituteDataStore = class {
       } catch (_) {
       }
       await this.flushAttendanceAndFacesOnly().catch(() => {
+      });
+      await this.flushClassroomOnly().catch(() => {
       });
     }
     return Array.from(affectedUserIds);
@@ -4633,6 +4756,63 @@ var InstituteDataStore = class {
     this.data.members = sanitized;
     this.save();
   }
+  /**
+   * Targeted 1-row Supabase update for a member's must_reset_password (and optional user_id),
+   * avoiding a heavy 13-table full sync on login / first-login password setup.
+   */
+  async syncSingleMemberMustResetToSupabase(memberId, mustResetPassword, userId) {
+    if (!memberId) return true;
+    const target = (this.data.members || []).find((m) => m.id === memberId);
+    if (target) {
+      target.mustResetPassword = mustResetPassword;
+      if (userId) target.userId = userId;
+      target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      this.writeLocalDiskCache();
+    }
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    try {
+      const patch = {
+        must_reset_password: mustResetPassword,
+        updated_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      if (userId) patch.user_id = userId;
+      const { error } = await client.from("institute_members").update(patch).eq("id", memberId);
+      if (error) {
+        console.warn("[InstituteStore] Targeted member must_reset_password update warning:", error.message);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.warn("[InstituteStore] Targeted member update error:", err?.message || err);
+      return false;
+    }
+  }
+  /**
+   * Reads a single member's live must_reset_password flag from Supabase so stale
+   * serverless instances never trap a user in a password-reset loop after setting a new password.
+   */
+  async checkFreshMemberMustResetFromSupabase(memberId) {
+    if (!USE_SUPABASE || !memberId || memberId.startsWith("mem-admin-") || memberId.startsWith("owner-")) {
+      return null;
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return null;
+    try {
+      const { data, error } = await client.from("institute_members").select("must_reset_password").eq("id", memberId).maybeSingle();
+      if (error || !data) return null;
+      const freshVal = Boolean(data.must_reset_password);
+      const localMember = (this.data.members || []).find((m) => m.id === memberId);
+      if (localMember && Boolean(localMember.mustResetPassword) !== freshVal) {
+        localMember.mustResetPassword = freshVal;
+        this.writeLocalDiskCache();
+      }
+      return freshVal;
+    } catch (_) {
+      return null;
+    }
+  }
   getBatches() {
     this.reloadIfChanged();
     return this.data.batches;
@@ -4640,6 +4820,124 @@ var InstituteDataStore = class {
   setBatches(list) {
     this.data.batches = list;
     this.save();
+  }
+  /**
+   * Permanently deletes a batch for an institute, unassigning its members (without deleting user accounts),
+   * stripping its references from assignments/notices/exams, and removing its timetable and classroom posts/comments.
+   * Historical exam attempts and attendance logs are preserved so student scorecards/records stay intact.
+   */
+  async deleteBatchFromCloud(instituteId, batchId) {
+    this.reloadIfChanged();
+    const batch = (this.data.batches || []).find(
+      (b) => b.id === batchId && b.instituteId === instituteId
+    );
+    if (!batch) return null;
+    this.pendingDeletedBatchIds.add(batchId);
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    this.data.batches = (this.data.batches || []).filter(
+      (b) => !(b.id === batchId && b.instituteId === instituteId)
+    );
+    let unassignedMembersCount = 0;
+    for (const m of this.data.members || []) {
+      if (m.instituteId !== instituteId || !Array.isArray(m.batchIds)) continue;
+      if (m.batchIds.includes(batchId)) {
+        m.batchIds = m.batchIds.filter((id) => id !== batchId);
+        m.updatedAt = nowIso;
+        unassignedMembersCount++;
+      }
+    }
+    for (const a of this.data.assignments || []) {
+      if (a.instituteId === instituteId && Array.isArray(a.batchIds) && a.batchIds.includes(batchId)) {
+        a.batchIds = a.batchIds.filter((id) => id !== batchId);
+      }
+    }
+    for (const n of this.data.notices || []) {
+      if (n.instituteId !== instituteId) continue;
+      if (Array.isArray(n.batchIds) && n.batchIds.includes(batchId)) {
+        n.batchIds = n.batchIds.filter((id) => id !== batchId);
+      }
+      if (Array.isArray(n.targetBatchIds) && n.targetBatchIds.includes(batchId)) {
+        n.targetBatchIds = n.targetBatchIds.filter((id) => id !== batchId);
+      }
+    }
+    for (const ex of this.data.exams || []) {
+      if (ex.instituteId === instituteId && Array.isArray(ex.batchIds) && ex.batchIds.includes(batchId)) {
+        ex.batchIds = ex.batchIds.filter((id) => id !== batchId);
+      }
+    }
+    const beforeTt = (this.data.timetable || []).length;
+    this.data.timetable = (this.data.timetable || []).filter(
+      (t) => !(t.instituteId === instituteId && t.batchId === batchId)
+    );
+    const deletedTimetableCount = beforeTt - this.data.timetable.length;
+    const removedPosts = (this.data.classroomPosts || []).filter(
+      (p) => p.instituteId === instituteId && p.batchId === batchId
+    );
+    const removedPostIds = new Set(removedPosts.map((p) => p.id));
+    for (const p of removedPosts) {
+      this.pendingDeletedClassroomPostIds.add(p.id);
+    }
+    this.data.classroomPosts = (this.data.classroomPosts || []).filter(
+      (p) => !(p.instituteId === instituteId && p.batchId === batchId)
+    );
+    const removedComments = (this.data.classroomComments || []).filter(
+      (c) => c.instituteId === instituteId && (c.batchId === batchId || removedPostIds.has(c.postId))
+    );
+    for (const c of removedComments) {
+      this.pendingDeletedClassroomCommentIds.add(c.id);
+    }
+    this.data.classroomComments = (this.data.classroomComments || []).filter(
+      (c) => !(c.instituteId === instituteId && (c.batchId === batchId || removedPostIds.has(c.postId)))
+    );
+    const remainingPaths = /* @__PURE__ */ new Set();
+    for (const p of this.data.classroomPosts || []) {
+      for (const att of p.attachments || []) {
+        if (att.storagePath) remainingPaths.add(att.storagePath);
+      }
+    }
+    const orphanedMap = /* @__PURE__ */ new Map();
+    for (const p of removedPosts) {
+      for (const att of p.attachments || []) {
+        if (!att.storagePath || remainingPaths.has(att.storagePath) || orphanedMap.has(att.storagePath)) continue;
+        orphanedMap.set(att.storagePath, {
+          storagePath: att.storagePath,
+          storageBackend: att.storageBackend
+        });
+      }
+    }
+    this.writeLocalDiskCache();
+    const client = this.getSupabaseClient();
+    if (client) {
+      let batchDelErr = null;
+      try {
+        const res = await client.from("institute_batches").delete().match({ institute_id: instituteId, id: batchId });
+        batchDelErr = res.error;
+      } catch (err) {
+        batchDelErr = err;
+      }
+      if (deletedTimetableCount > 0) {
+        try {
+          await client.from("institute_timetable").delete().match({ institute_id: instituteId, batch_id: batchId });
+        } catch (_) {
+        }
+      }
+      await this.flushCriticalSync().catch(() => false);
+      if (removedPosts.length > 0 || removedComments.length > 0) {
+        await this.flushClassroomOnly().catch(() => false);
+      }
+      if (!batchDelErr) {
+        this.pendingDeletedBatchIds.delete(batchId);
+      }
+    } else {
+      this.pendingDeletedBatchIds.delete(batchId);
+    }
+    return {
+      batch,
+      unassignedMembersCount,
+      deletedTimetableCount,
+      deletedClassroomPostsCount: removedPosts.length,
+      orphanedAttachments: Array.from(orphanedMap.values())
+    };
   }
   getSystemSettings() {
     this.reloadIfChanged();
@@ -4970,6 +5268,30 @@ var InstituteDataStore = class {
     }
     return false;
   }
+  async deleteNoticeFromCloud(instituteId, noticeId) {
+    this.reloadIfChanged();
+    const initialLen = (this.data.notices || []).length;
+    this.data.notices = (this.data.notices || []).filter(
+      (n) => !(n.id === noticeId && n.instituteId === instituteId)
+    );
+    const client = this.getSupabaseClient();
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: delRows, error } = await client.from("institute_notices").delete().match({ institute_id: instituteId, id: noticeId }).select("id");
+        if (!error && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInCloud = true;
+        }
+      } catch (_) {
+      }
+    }
+    if (this.data.notices.length !== initialLen || deletedInCloud) {
+      this.writeLocalDiskCache();
+      await this.flushCriticalSync().catch(() => false);
+      return true;
+    }
+    return false;
+  }
   getTimetable() {
     this.reloadIfChanged();
     return this.data.timetable;
@@ -4992,6 +5314,30 @@ var InstituteDataStore = class {
         }).catch(() => {
         });
       }
+      return true;
+    }
+    return false;
+  }
+  async deleteTimetableEntryFromCloud(instituteId, entryId) {
+    this.reloadIfChanged();
+    const initialLen = (this.data.timetable || []).length;
+    this.data.timetable = (this.data.timetable || []).filter(
+      (t) => !(t.id === entryId && t.instituteId === instituteId)
+    );
+    const client = this.getSupabaseClient();
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: delRows, error } = await client.from("institute_timetable").delete().match({ institute_id: instituteId, id: entryId }).select("id");
+        if (!error && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInCloud = true;
+        }
+      } catch (_) {
+      }
+    }
+    if (this.data.timetable.length !== initialLen || deletedInCloud) {
+      this.writeLocalDiskCache();
+      await this.flushCriticalSync().catch(() => false);
       return true;
     }
     return false;
@@ -5235,8 +5581,8 @@ var InstituteDataStore = class {
     };
     for (const s of cloudSessions || []) addSession(s);
     for (const s of localSessions || []) addSession(s);
-    const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1e3;
-    return Array.from(byId.values()).filter((s) => s.status === "active" || new Date(s.createdAt).getTime() >= sevenDaysAgoMs).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()).slice(0, 500);
+    const retentionMs = Date.now() - 365 * 24 * 60 * 60 * 1e3;
+    return Array.from(byId.values()).filter((s) => s.status === "active" || new Date(s.createdAt).getTime() >= retentionMs).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()).slice(0, 5e3);
   }
   mergeAttendanceRecords(localRecords, cloudRecords, validInstituteIds) {
     const byKey = /* @__PURE__ */ new Map();
@@ -5250,15 +5596,157 @@ var InstituteDataStore = class {
         byKey.set(key, r);
         return;
       }
-      const existingTs = new Date(existing.timestamp || 0).getTime();
-      const incomingTs = new Date(r.timestamp || 0).getTime();
+      const existingTs = Math.max(
+        new Date(existing.manualUpdatedAt || 0).getTime(),
+        new Date(existing.timestamp || 0).getTime()
+      );
+      const incomingTs = Math.max(
+        new Date(r.manualUpdatedAt || 0).getTime(),
+        new Date(r.timestamp || 0).getTime()
+      );
       if (incomingTs >= existingTs) {
         byKey.set(key, r);
       }
     };
     for (const r of cloudRecords || []) addRecord(r);
     for (const r of localRecords || []) addRecord(r);
-    return Array.from(byKey.values()).sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()).slice(0, 3e3);
+    return Array.from(byKey.values()).sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()).slice(0, 25e3);
+  }
+  mergeClassroomPosts(localPosts, cloudPosts, validInstituteIds) {
+    const byId = /* @__PURE__ */ new Map();
+    const addPost = (p) => {
+      if (!p || !p.id) return;
+      if (this.pendingDeletedInstituteIds.has(p.instituteId)) return;
+      if (this.pendingDeletedClassroomPostIds.has(p.id)) return;
+      if (validInstituteIds && !validInstituteIds.has(p.instituteId)) return;
+      const existing = byId.get(p.id);
+      if (!existing) {
+        byId.set(p.id, p);
+        return;
+      }
+      const existingUpdated = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      const incomingUpdated = new Date(p.updatedAt || p.createdAt || 0).getTime();
+      if (incomingUpdated >= existingUpdated) {
+        byId.set(p.id, p);
+      }
+    };
+    for (const p of cloudPosts || []) addPost(p);
+    for (const p of localPosts || []) addPost(p);
+    return Array.from(byId.values()).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  }
+  mergeClassroomComments(localComments, cloudComments, validInstituteIds, validPostIds) {
+    const byId = /* @__PURE__ */ new Map();
+    const addComment = (c) => {
+      if (!c || !c.id) return;
+      if (this.pendingDeletedInstituteIds.has(c.instituteId)) return;
+      if (this.pendingDeletedClassroomPostIds.has(c.postId)) return;
+      if (this.pendingDeletedClassroomCommentIds.has(c.id)) return;
+      if (validInstituteIds && !validInstituteIds.has(c.instituteId)) return;
+      if (validPostIds && !validPostIds.has(c.postId)) return;
+      if (!byId.has(c.id)) {
+        byId.set(c.id, c);
+      }
+    };
+    for (const c of cloudComments || []) addComment(c);
+    for (const c of localComments || []) addComment(c);
+    return Array.from(byId.values()).sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+  }
+  isMissingTableOrColumnError(err) {
+    if (!err) return false;
+    const code = String(err.code || "").toUpperCase();
+    const msg = String(err.message || "").toLowerCase();
+    return code === "42P01" || code === "42703" || code === "PGRST204" || code === "PGRST205" || msg.includes("does not exist") || msg.includes("could not find the table") || msg.includes("could not find the") || msg.includes("schema cache");
+  }
+  isMissingClassroomTableError(err) {
+    return this.isMissingTableOrColumnError(err);
+  }
+  mapSupabaseAttendanceSessionRow(r) {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      teacherId: String(r.teacher_id || ""),
+      teacherName: String(r.teacher_name || ""),
+      batchId: String(r.batch_id || ""),
+      batchName: String(r.batch_name || ""),
+      subject: String(r.subject || ""),
+      status: r.status === "ended" ? "ended" : "active",
+      instituteLat: Number(r.institute_lat || 0),
+      instituteLng: Number(r.institute_lng || 0),
+      allowedRadiusMeters: Number(r.allowed_radius_meters || 100),
+      qrRotationIntervalSeconds: Number(r.qr_rotation_interval_seconds || 60),
+      secretToken: String(r.secret_token || ""),
+      expiresAt: r.expires_at || void 0,
+      createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: r.updated_at || r.created_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  mapSupabaseAttendanceRecordRow(r) {
+    const decoded = decodeAttendanceManualMeta(r.device_info);
+    return {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      instituteId: String(r.institute_id),
+      batchId: String(r.batch_id || ""),
+      batchName: r.batch_name || "",
+      subject: r.subject || "",
+      teacherId: r.teacher_id || "",
+      teacherName: r.teacher_name || "",
+      studentId: String(r.student_id),
+      studentName: String(r.student_name || ""),
+      studentLoginId: String(r.student_login_id || ""),
+      timestamp: r.recorded_at || r.timestamp || (/* @__PURE__ */ new Date()).toISOString(),
+      status: r.status || "present",
+      verificationMethod: r.verification_method || "sequential_camera",
+      studentLat: Number(r.student_lat || 0),
+      studentLng: Number(r.student_lng || 0),
+      distanceMeters: Number(r.distance_meters || 0),
+      faceVerified: Boolean(r.face_verified),
+      faceConfidenceScore: Number(r.face_confidence_score || 0),
+      capturedFacePhotoUrl: r.captured_face_photo_url || "",
+      deviceInfo: decoded.deviceInfo,
+      ipAddress: r.ip_address || "",
+      isManualOverride: decoded.isManualOverride || r.verification_method === "manual_override",
+      manualRemark: decoded.manualRemark,
+      manualUpdatedById: decoded.manualUpdatedById,
+      manualUpdatedByName: decoded.manualUpdatedByName,
+      manualUpdatedByRole: decoded.manualUpdatedByRole,
+      manualUpdatedAt: decoded.manualUpdatedAt,
+      previousStatus: decoded.previousStatus
+    };
+  }
+  mapSupabaseClassroomPostRow(r) {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      batchId: String(r.batch_id),
+      subject: String(r.subject || "General"),
+      postType: r.post_type || "material",
+      title: String(r.title || ""),
+      bodyText: String(r.body_text || ""),
+      attachments: Array.isArray(r.attachments) ? r.attachments : [],
+      links: Array.isArray(r.links) ? r.links : [],
+      dueDate: r.due_date || null,
+      isPinned: Boolean(r.is_pinned),
+      status: r.status || "published",
+      createdByUserId: String(r.created_by_user_id || ""),
+      createdByName: String(r.created_by_name || ""),
+      createdByRole: String(r.created_by_role || "teacher"),
+      createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: r.updated_at || r.created_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  mapSupabaseClassroomCommentRow(r) {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      postId: String(r.post_id),
+      batchId: String(r.batch_id),
+      authorUserId: String(r.author_user_id || ""),
+      authorName: String(r.author_name || "Member"),
+      authorRole: String(r.author_role || "institute_student"),
+      body: String(r.body || ""),
+      createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
   }
   applyHydratedSystemConfigs(configRows, validInstituteIds) {
     if (!Array.isArray(configRows) || configRows.length === 0) return;
@@ -5309,6 +5797,28 @@ var InstituteDataStore = class {
           this.data.attendanceRecords = this.mergeAttendanceRecords(
             this.data.attendanceRecords || [],
             records,
+            validInstituteIds
+          );
+        } else if (row.key === "institute_classroom_state") {
+          const posts = Array.isArray(parsed.classroomPosts) ? parsed.classroomPosts : [];
+          const comments = Array.isArray(parsed.classroomComments) ? parsed.classroomComments : [];
+          this.data.classroomPosts = this.mergeClassroomPosts(
+            this.data.classroomPosts || [],
+            posts,
+            validInstituteIds
+          );
+          const validPostIds = new Set((this.data.classroomPosts || []).map((p) => p.id));
+          this.data.classroomComments = this.mergeClassroomComments(
+            this.data.classroomComments || [],
+            comments,
+            validInstituteIds,
+            validPostIds
+          );
+        } else if (row.key === "institute_notification_logs") {
+          const logs = Array.isArray(parsed.logs) ? parsed.logs : Array.isArray(parsed) ? parsed : [];
+          this.data.notificationLogs = this.mergeNotificationLogs(
+            this.data.notificationLogs || [],
+            logs,
             validInstituteIds
           );
         }
@@ -5370,14 +5880,16 @@ var InstituteDataStore = class {
           "institute_system_settings",
           "institute_face_profiles",
           "institute_attendance_state",
+          "institute_classroom_state",
           "institute_member_crm_meta",
-          "institute_exam_reports_archive"
+          "institute_exam_reports_archive",
+          "institute_notification_logs"
         ])
       ]);
       this.applyHydratedSystemConfigs(sysConfigRes?.data);
       this.data.institutes = instRows.map((r) => this.mapSupabaseInstituteRow(r));
       if (Array.isArray(batchesRes.data)) {
-        this.data.batches = batchesRes.data.map((b) => this.mapSupabaseBatchRow(b));
+        this.data.batches = batchesRes.data.filter((b) => !this.pendingDeletedBatchIds.has(b.id) && !this.pendingDeletedInstituteIds.has(b.institute_id)).map((b) => this.mapSupabaseBatchRow(b));
       }
       if (Array.isArray(membersRes.data)) {
         const rawMembers = membersRes.data.map((m) => ({
@@ -5391,7 +5903,15 @@ var InstituteDataStore = class {
           name: m.full_name || "Member",
           email: m.email || "",
           phone: m.phone || "",
+          parentName: m.parent_name || void 0,
+          parentEmail: m.parent_email || void 0,
           parentPhone: m.parent_phone || "",
+          crmNotes: m.crm_notes || void 0,
+          specialization: m.specialization || void 0,
+          lastLoginAt: m.last_login_at || void 0,
+          lastPortalHeartbeatAt: m.last_portal_heartbeat_at || void 0,
+          totalPortalMinutes: m.total_portal_minutes !== void 0 ? Number(m.total_portal_minutes || 0) : void 0,
+          activePortalDays: Array.isArray(m.active_portal_days) ? m.active_portal_days : void 0,
           batchIds: Array.isArray(m.batch_ids) ? m.batch_ids : [],
           folderIds: Array.isArray(m.folder_ids) ? m.folder_ids : [],
           planDurationMonths: m.plan_duration_months || 3,
@@ -5554,12 +6074,16 @@ var InstituteDataStore = class {
       if (Array.isArray(noticesRes.data)) {
         this.data.notices = noticesRes.data.map((n) => {
           const bIds = Array.isArray(n.batch_ids) ? n.batch_ids : Array.isArray(n.target_batch_ids) ? n.target_batch_ids : [];
+          const textVal = n.content || n.description || n.body || "";
           return {
             id: n.id,
             instituteId: n.institute_id,
             title: n.title,
-            content: n.content || n.body || "",
-            body: n.content || n.body || "",
+            description: textVal,
+            content: textVal,
+            body: textVal,
+            category: n.category || "general",
+            attachmentLink: n.attachment_link || "",
             targetRole: n.target_role || "all",
             targetScope: n.target_scope || (bIds.length > 0 ? "batch" : "institute"),
             batchIds: bIds,
@@ -5567,7 +6091,9 @@ var InstituteDataStore = class {
             readByUserIds: Array.isArray(n.read_by_user_ids) ? n.read_by_user_ids : [],
             isPinned: Boolean(n.is_pinned),
             priority: n.priority || "normal",
+            createdByUserId: n.created_by_user_id || "",
             createdByName: n.created_by_name || "",
+            createdByRole: n.created_by_role || "teacher",
             createdAt: n.created_at
           };
         });
@@ -5577,11 +6103,15 @@ var InstituteDataStore = class {
           id: t.id,
           instituteId: t.institute_id,
           batchId: t.batch_id,
+          batchName: t.batch_name || "",
           dayOfWeek: t.day_of_week,
           startTime: t.start_time,
           endTime: t.end_time,
           subject: t.subject,
+          topicTitle: t.topic_title || t.subject || "",
+          teacherUserId: t.teacher_user_id || "",
           teacherName: t.teacher_name || "",
+          roomOrLink: t.room || t.room_or_link || "",
           room: t.room || t.room_or_link || "",
           createdAt: t.created_at
         }));
@@ -5609,6 +6139,12 @@ var InstituteDataStore = class {
         }
       }
       this.hydratedFromSupabase = true;
+      await Promise.all([
+        this.refreshAttendanceAndFacesFromSupabase().catch(() => {
+        }),
+        this.refreshClassroomFromSupabase().catch(() => {
+        })
+      ]);
       console.log("[InstituteStore Hydrate] Successfully hydrated full B2B state from Supabase cloud!");
     } catch (e) {
       console.warn("[InstituteStore Hydrate] Non-fatal error hydrating from Supabase:", e?.message || e);
@@ -5640,8 +6176,10 @@ var InstituteDataStore = class {
           "institute_system_settings",
           "institute_face_profiles",
           "institute_attendance_state",
+          "institute_classroom_state",
           "institute_member_crm_meta",
-          "institute_exam_reports_archive"
+          "institute_exam_reports_archive",
+          "institute_notification_logs"
         ])
       ]);
       const dbInstitutes = Array.isArray(instRows) ? instRows : [];
@@ -5695,9 +6233,9 @@ var InstituteDataStore = class {
         this.data.members = (this.data.members || []).filter((m) => dbInstIds.has(m.instituteId));
       }
       if (Array.isArray(batchesRes.data)) {
-        this.data.batches = batchesRes.data.filter((b) => dbInstIds.has(b.institute_id)).map((b) => this.mapSupabaseBatchRow(b));
+        this.data.batches = batchesRes.data.filter((b) => dbInstIds.has(b.institute_id) && !this.pendingDeletedBatchIds.has(b.id)).map((b) => this.mapSupabaseBatchRow(b));
       } else {
-        this.data.batches = (this.data.batches || []).filter((b) => dbInstIds.has(b.instituteId));
+        this.data.batches = (this.data.batches || []).filter((b) => dbInstIds.has(b.instituteId) && !this.pendingDeletedBatchIds.has(b.id));
       }
       this.applyHydratedSystemConfigs(sysConfigRes?.data, dbInstIds);
       this.reconcileBatchesAfterHydrate();
@@ -5708,6 +6246,8 @@ var InstituteDataStore = class {
       this.data.notices = (this.data.notices || []).filter((n) => dbInstIds.has(n.instituteId));
       this.data.timetable = (this.data.timetable || []).filter((t) => dbInstIds.has(t.instituteId));
       this.data.walletTransactions = (this.data.walletTransactions || []).filter((w) => dbInstIds.has(w.instituteId));
+      this.data.classroomPosts = (this.data.classroomPosts || []).filter((p) => dbInstIds.has(p.instituteId));
+      this.data.classroomComments = (this.data.classroomComments || []).filter((c) => dbInstIds.has(c.instituteId));
       if (process.env.DISABLE_LOCAL_DISK_DB !== "true") {
         try {
           const dir = import_path3.default.dirname(INSTITUTE_DB_PATH);
@@ -5727,14 +6267,54 @@ var InstituteDataStore = class {
     }
   }
   /**
-   * Lightweight ~40ms Supabase refresh specifically for live attendance sessions,
-   * attendance records, and enrolled student Face IDs across serverless instances.
+   * Lightweight Supabase refresh specifically for live attendance sessions,
+   * attendance records (calendar), and enrolled student Face IDs across serverless instances.
+   * Uses dedicated SQL tables when migrated, with automatic fallback/carry-over from system_configs.
    */
   async refreshAttendanceAndFacesFromSupabase() {
     if (!USE_SUPABASE) return;
     const client = this.getSupabaseClient();
     if (!client) return;
     try {
+      const [sessRes, recRes, faceRes] = await Promise.all([
+        client.from("institute_attendance_sessions").select("*"),
+        client.from("institute_attendance_records").select("*"),
+        client.from("institute_face_profiles").select("*")
+      ]);
+      const relMissing = this.isMissingTableOrColumnError(sessRes.error) || this.isMissingTableOrColumnError(recRes.error) || this.isMissingTableOrColumnError(faceRes.error);
+      if (!relMissing && !sessRes.error && !recRes.error && !faceRes.error) {
+        const cloudSessions = (sessRes.data || []).map((r) => this.mapSupabaseAttendanceSessionRow(r));
+        const cloudRecords = (recRes.data || []).map((r) => this.mapSupabaseAttendanceRecordRow(r));
+        const cloudFaces = Array.isArray(faceRes.data) ? faceRes.data : [];
+        if (cloudSessions.length > 0 || cloudRecords.length > 0 || cloudFaces.length > 0) {
+          this.data.attendanceSessions = this.mergeAttendanceSessions(
+            this.data.attendanceSessions || [],
+            cloudSessions
+          );
+          this.data.attendanceRecords = this.mergeAttendanceRecords(
+            this.data.attendanceRecords || [],
+            cloudRecords
+          );
+          const faceByMemberId = /* @__PURE__ */ new Map();
+          const faceByUserId = /* @__PURE__ */ new Map();
+          for (const f of cloudFaces) {
+            if (!f?.registered_face_photo) continue;
+            faceByMemberId.set(String(f.member_id), f);
+            if (f.user_id) faceByUserId.set(String(f.user_id), f);
+          }
+          for (const m of this.data.members || []) {
+            if (this.pendingResetFaceMemberIds.has(m.id)) continue;
+            const profile = faceByMemberId.get(m.id) || faceByUserId.get(m.userId);
+            if (profile?.registered_face_photo) {
+              m.registeredFacePhoto = profile.registered_face_photo;
+              m.faceEnrolled = true;
+              m.faceEnrolledAt = profile.face_enrolled_at || m.faceEnrolledAt;
+            }
+          }
+          this.writeLocalDiskCache();
+          return;
+        }
+      }
       const { data, error } = await client.from("system_configs").select("key, value").in("key", ["institute_face_profiles", "institute_attendance_state"]);
       if (error || !Array.isArray(data)) return;
       this.applyHydratedSystemConfigs(data);
@@ -5744,7 +6324,8 @@ var InstituteDataStore = class {
   }
   /**
    * Fast atomic read-merge-write persistence specifically for live attendance sessions,
-   * attendance records, and enrolled student Face IDs (~50-80ms vs ~6s full 13-table sync).
+   * attendance records (calendar), and enrolled student Face IDs.
+   * Writes to dedicated SQL tables when migrated, with seamless system_configs fallback.
    */
   async flushAttendanceAndFacesOnly(maxRetries = 2) {
     if (!USE_SUPABASE) return true;
@@ -5758,20 +6339,45 @@ var InstituteDataStore = class {
     const executeFlush = async () => {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          const { data: existingRows, error: readErr } = await client.from("system_configs").select("key, value").in("key", ["institute_attendance_state", "institute_face_profiles"]);
-          if (readErr) throw readErr;
           let cloudSessions = [];
           let cloudRecords = [];
           let cloudFaceProfiles = {};
-          for (const row of existingRows || []) {
-            if (!row?.key || !row?.value) continue;
-            const parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
-            if (!parsed || typeof parsed !== "object") continue;
-            if (row.key === "institute_attendance_state") {
-              cloudSessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
-              cloudRecords = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
-            } else if (row.key === "institute_face_profiles") {
-              cloudFaceProfiles = parsed;
+          let useSystemConfigFallback = false;
+          const [sessRes, recRes, faceRes] = await Promise.all([
+            client.from("institute_attendance_sessions").select("*"),
+            client.from("institute_attendance_records").select("*"),
+            client.from("institute_face_profiles").select("*")
+          ]);
+          const relMissing = this.isMissingTableOrColumnError(sessRes.error) || this.isMissingTableOrColumnError(recRes.error) || this.isMissingTableOrColumnError(faceRes.error);
+          if (relMissing) {
+            useSystemConfigFallback = true;
+            const { data: existingRows, error: readErr } = await client.from("system_configs").select("key, value").in("key", ["institute_attendance_state", "institute_face_profiles"]);
+            if (readErr) throw readErr;
+            for (const row of existingRows || []) {
+              if (!row?.key || !row?.value) continue;
+              const parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+              if (!parsed || typeof parsed !== "object") continue;
+              if (row.key === "institute_attendance_state") {
+                cloudSessions = Array.isArray(parsed.attendanceSessions) ? parsed.attendanceSessions : [];
+                cloudRecords = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords : [];
+              } else if (row.key === "institute_face_profiles") {
+                cloudFaceProfiles = parsed;
+              }
+            }
+          } else {
+            if (sessRes.error) throw sessRes.error;
+            if (recRes.error) throw recRes.error;
+            if (faceRes.error) throw faceRes.error;
+            cloudSessions = (sessRes.data || []).map((r) => this.mapSupabaseAttendanceSessionRow(r));
+            cloudRecords = (recRes.data || []).map((r) => this.mapSupabaseAttendanceRecordRow(r));
+            for (const f of faceRes.data || []) {
+              if (!f?.member_id || !f?.registered_face_photo) continue;
+              cloudFaceProfiles[String(f.member_id)] = {
+                userId: String(f.user_id || ""),
+                registeredFacePhoto: f.registered_face_photo,
+                faceEnrolled: Boolean(f.face_enrolled !== false),
+                faceEnrolledAt: f.face_enrolled_at
+              };
             }
           }
           const mergedSessions = this.mergeAttendanceSessions(
@@ -5790,16 +6396,27 @@ var InstituteDataStore = class {
               deletedMemberIds.add(m.id);
             }
           }
+          const memberInstById = /* @__PURE__ */ new Map();
+          for (const m of this.data.members || []) {
+            memberInstById.set(m.id, m.instituteId);
+          }
           const mergedFaceProfiles = {};
           for (const [memberId, profile] of Object.entries(cloudFaceProfiles)) {
             if (!profile?.registeredFacePhoto || this.pendingResetFaceMemberIds.has(memberId) || deletedMemberIds.has(memberId)) {
               continue;
             }
-            mergedFaceProfiles[memberId] = profile;
+            mergedFaceProfiles[memberId] = {
+              instituteId: memberInstById.get(memberId),
+              userId: profile.userId,
+              registeredFacePhoto: profile.registeredFacePhoto,
+              faceEnrolled: true,
+              faceEnrolledAt: profile.faceEnrolledAt
+            };
           }
           for (const m of this.data.members || []) {
             if (m.status !== "deleted" && !this.pendingDeletedInstituteIds.has(m.instituteId) && !this.pendingResetFaceMemberIds.has(m.id) && m.registeredFacePhoto) {
               mergedFaceProfiles[m.id] = {
+                instituteId: m.instituteId,
                 userId: m.userId,
                 registeredFacePhoto: m.registeredFacePhoto,
                 faceEnrolled: true,
@@ -5808,25 +6425,144 @@ var InstituteDataStore = class {
             }
           }
           const nowSyncIso = (/* @__PURE__ */ new Date()).toISOString();
-          const { error: upsertErr } = await client.from("system_configs").upsert(
-            [
-              {
-                key: "institute_attendance_state",
-                value: JSON.stringify({
-                  attendanceSessions: mergedSessions,
-                  attendanceRecords: mergedRecords
-                }),
-                updated_at: nowSyncIso
-              },
-              {
-                key: "institute_face_profiles",
-                value: JSON.stringify(mergedFaceProfiles),
-                updated_at: nowSyncIso
+          if (!useSystemConfigFallback) {
+            if (this.pendingResetFaceMemberIds.size > 0) {
+              const resetIds = Array.from(this.pendingResetFaceMemberIds);
+              await client.from("institute_face_profiles").delete().in("member_id", resetIds);
+              try {
+                const { data: legacyFaceRow } = await client.from("system_configs").select("value").eq("key", "institute_face_profiles").maybeSingle();
+                if (legacyFaceRow?.value) {
+                  const parsedLegacy = typeof legacyFaceRow.value === "string" ? JSON.parse(legacyFaceRow.value) : legacyFaceRow.value;
+                  if (parsedLegacy && typeof parsedLegacy === "object") {
+                    let changed = false;
+                    for (const rid of resetIds) {
+                      if (rid in parsedLegacy) {
+                        delete parsedLegacy[rid];
+                        changed = true;
+                      }
+                    }
+                    if (changed) {
+                      await client.from("system_configs").upsert(
+                        [
+                          {
+                            key: "institute_face_profiles",
+                            value: JSON.stringify(parsedLegacy),
+                            updated_at: nowSyncIso
+                          }
+                        ],
+                        { onConflict: "key" }
+                      );
+                    }
+                  }
+                }
+              } catch (_) {
               }
-            ],
-            { onConflict: "key" }
-          );
-          if (upsertErr) throw upsertErr;
+            }
+            if (mergedSessions.length > 0) {
+              const sessRows = mergedSessions.map((s) => ({
+                id: String(s.id),
+                institute_id: String(s.instituteId),
+                teacher_id: String(s.teacherId || ""),
+                teacher_name: String(s.teacherName || ""),
+                batch_id: String(s.batchId || ""),
+                batch_name: String(s.batchName || ""),
+                subject: String(s.subject || ""),
+                status: s.status === "ended" ? "ended" : "active",
+                institute_lat: Number(s.instituteLat || 0),
+                institute_lng: Number(s.instituteLng || 0),
+                allowed_radius_meters: Math.round(Number(s.allowedRadiusMeters || 100)),
+                qr_rotation_interval_seconds: Math.round(Number(s.qrRotationIntervalSeconds || 60)),
+                secret_token: String(s.secretToken || ""),
+                expires_at: s.expiresAt || null,
+                created_at: s.createdAt || nowSyncIso,
+                updated_at: s.updatedAt || nowSyncIso
+              }));
+              const { error: upSessErr } = await client.from("institute_attendance_sessions").upsert(sanitizeForPostgres2(sessRows), { onConflict: "id" });
+              if (upSessErr) {
+                if (this.isMissingTableOrColumnError(upSessErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  throw upSessErr;
+                }
+              }
+            }
+            if (!useSystemConfigFallback && mergedRecords.length > 0) {
+              const recRows = mergedRecords.map((r) => ({
+                id: String(r.id),
+                session_id: String(r.sessionId),
+                institute_id: String(r.instituteId),
+                batch_id: String(r.batchId || ""),
+                batch_name: String(r.batchName || ""),
+                subject: String(r.subject || ""),
+                teacher_id: String(r.teacherId || ""),
+                teacher_name: String(r.teacherName || ""),
+                student_id: String(r.studentId),
+                student_name: String(r.studentName || ""),
+                student_login_id: String(r.studentLoginId || ""),
+                recorded_at: r.timestamp || nowSyncIso,
+                status: r.status || "present",
+                verification_method: r.verificationMethod || "sequential_camera",
+                student_lat: Number(r.studentLat || 0),
+                student_lng: Number(r.studentLng || 0),
+                distance_meters: Number(r.distanceMeters || 0),
+                face_verified: Boolean(r.faceVerified),
+                face_confidence_score: Number(r.faceConfidenceScore || 0),
+                captured_face_photo_url: String(r.capturedFacePhotoUrl || ""),
+                device_info: encodeAttendanceDeviceInfo(r),
+                ip_address: String(r.ipAddress || "")
+              }));
+              const { error: upRecErr } = await client.from("institute_attendance_records").upsert(sanitizeForPostgres2(recRows), { onConflict: "id" });
+              if (upRecErr) {
+                if (this.isMissingTableOrColumnError(upRecErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  throw upRecErr;
+                }
+              }
+            }
+            if (!useSystemConfigFallback) {
+              const faceRows = Object.entries(mergedFaceProfiles).filter(([, p]) => Boolean(p.instituteId && p.registeredFacePhoto)).map(([memberId, p]) => ({
+                member_id: memberId,
+                institute_id: String(p.instituteId),
+                user_id: String(p.userId || ""),
+                registered_face_photo: p.registeredFacePhoto,
+                face_enrolled: true,
+                face_enrolled_at: p.faceEnrolledAt || nowSyncIso,
+                updated_at: nowSyncIso
+              }));
+              if (faceRows.length > 0) {
+                const { error: upFaceErr } = await client.from("institute_face_profiles").upsert(sanitizeForPostgres2(faceRows), { onConflict: "member_id" });
+                if (upFaceErr) {
+                  if (this.isMissingTableOrColumnError(upFaceErr)) {
+                    useSystemConfigFallback = true;
+                  } else {
+                    throw upFaceErr;
+                  }
+                }
+              }
+            }
+          }
+          if (useSystemConfigFallback) {
+            const { error: upsertErr } = await client.from("system_configs").upsert(
+              [
+                {
+                  key: "institute_attendance_state",
+                  value: JSON.stringify({
+                    attendanceSessions: mergedSessions,
+                    attendanceRecords: mergedRecords
+                  }),
+                  updated_at: nowSyncIso
+                },
+                {
+                  key: "institute_face_profiles",
+                  value: JSON.stringify(mergedFaceProfiles),
+                  updated_at: nowSyncIso
+                }
+              ],
+              { onConflict: "key" }
+            );
+            if (upsertErr) throw upsertErr;
+          }
           this.pendingResetFaceMemberIds.clear();
           this.writeLocalDiskCache();
           return true;
@@ -6114,6 +6850,39 @@ var InstituteDataStore = class {
             { onConflict: "key" }
           );
           if (upsertErr) throw upsertErr;
+          try {
+            const activeMembers = (this.data.members || []).filter(
+              (m) => m.status !== "deleted" && !this.pendingDeletedInstituteIds.has(m.instituteId) && !m.id.startsWith("mem-admin-")
+            );
+            if (activeMembers.length > 0) {
+              const memberCrmRows = activeMembers.map((m) => {
+                const meta = merged[m.id] || {};
+                return {
+                  id: String(m.id),
+                  institute_id: String(m.instituteId),
+                  user_id: String(m.userId),
+                  role: m.role || "institute_student",
+                  status: m.status || "active",
+                  login_id: String(m.loginId || ""),
+                  full_name: String(m.name || "Member"),
+                  email: String(m.email || ""),
+                  phone: meta.phone ?? m.phone ?? "",
+                  parent_name: meta.parentName ?? m.parentName ?? "",
+                  parent_email: meta.parentEmail ?? m.parentEmail ?? "",
+                  parent_phone: meta.parentPhone ?? m.parentPhone ?? "",
+                  crm_notes: meta.crmNotes ?? m.crmNotes ?? "",
+                  specialization: meta.specialization ?? m.specialization ?? "",
+                  last_login_at: meta.lastLoginAt || m.lastLoginAt || null,
+                  last_portal_heartbeat_at: meta.lastPortalHeartbeatAt || m.lastPortalHeartbeatAt || null,
+                  total_portal_minutes: Number(meta.totalPortalMinutes ?? m.totalPortalMinutes ?? 0),
+                  active_portal_days: Array.isArray(meta.activePortalDays) ? meta.activePortalDays : m.activePortalDays || [],
+                  updated_at: (/* @__PURE__ */ new Date()).toISOString()
+                };
+              });
+              await client.from("institute_members").upsert(sanitizeForPostgres2(memberCrmRows), { onConflict: "id" });
+            }
+          } catch (_) {
+          }
           this.writeLocalDiskCache();
           return true;
         } catch (err) {
@@ -6374,6 +7143,449 @@ var InstituteDataStore = class {
       }
     }
   }
+  // ==========================================================================
+  // CLASSROOM POSTS & DOUBT COMMENTS (Dual Relational + Serverless Fallback)
+  // ==========================================================================
+  getClassroomPosts() {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomPosts)) {
+      this.data.classroomPosts = [];
+    }
+    return this.data.classroomPosts;
+  }
+  setClassroomPosts(list) {
+    this.data.classroomPosts = Array.isArray(list) ? list : [];
+    this.writeLocalDiskCache();
+  }
+  getClassroomComments() {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomComments)) {
+      this.data.classroomComments = [];
+    }
+    return this.data.classroomComments;
+  }
+  setClassroomComments(list) {
+    this.data.classroomComments = Array.isArray(list) ? list : [];
+    this.writeLocalDiskCache();
+  }
+  upsertClassroomPost(post) {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomPosts)) {
+      this.data.classroomPosts = [];
+    }
+    this.pendingDeletedClassroomPostIds.delete(post.id);
+    const idx = this.data.classroomPosts.findIndex((p) => p.id === post.id);
+    if (idx >= 0) {
+      this.data.classroomPosts[idx] = post;
+    } else {
+      this.data.classroomPosts.unshift(post);
+    }
+    this.writeLocalDiskCache();
+    return post;
+  }
+  deleteClassroomPost(instituteId, postId) {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomPosts)) return null;
+    const target = this.data.classroomPosts.find((p) => p.id === postId && p.instituteId === instituteId);
+    if (!target) return null;
+    this.pendingDeletedClassroomPostIds.add(postId);
+    this.data.classroomPosts = this.data.classroomPosts.filter((p) => !(p.id === postId && p.instituteId === instituteId));
+    if (Array.isArray(this.data.classroomComments)) {
+      for (const c of this.data.classroomComments) {
+        if (c.postId === postId && c.instituteId === instituteId) {
+          this.pendingDeletedClassroomCommentIds.add(c.id);
+        }
+      }
+      this.data.classroomComments = this.data.classroomComments.filter(
+        (c) => !(c.postId === postId && c.instituteId === instituteId)
+      );
+    }
+    this.writeLocalDiskCache();
+    return target;
+  }
+  addClassroomComment(comment) {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomComments)) {
+      this.data.classroomComments = [];
+    }
+    this.pendingDeletedClassroomCommentIds.delete(comment.id);
+    this.data.classroomComments.push(comment);
+    this.writeLocalDiskCache();
+    return comment;
+  }
+  deleteClassroomComment(instituteId, commentId) {
+    this.reloadIfChanged();
+    if (!Array.isArray(this.data.classroomComments)) return false;
+    const idx = this.data.classroomComments.findIndex((c) => c.id === commentId && c.instituteId === instituteId);
+    if (idx === -1) return false;
+    this.pendingDeletedClassroomCommentIds.add(commentId);
+    this.data.classroomComments.splice(idx, 1);
+    this.writeLocalDiskCache();
+    return true;
+  }
+  async refreshClassroomFromSupabase(instituteId) {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      let postsQuery = client.from("institute_classroom_posts").select("*");
+      let commentsQuery = client.from("institute_classroom_comments").select("*");
+      if (instituteId) {
+        postsQuery = postsQuery.eq("institute_id", instituteId);
+        commentsQuery = commentsQuery.eq("institute_id", instituteId);
+      }
+      const [postsRes, commentsRes] = await Promise.all([postsQuery, commentsQuery]);
+      const relMissing = this.isMissingClassroomTableError(postsRes.error) || this.isMissingClassroomTableError(commentsRes.error);
+      if (!relMissing && !postsRes.error && !commentsRes.error) {
+        const cloudPosts = (postsRes.data || []).map((r) => this.mapSupabaseClassroomPostRow(r));
+        const cloudComments = (commentsRes.data || []).map((r) => this.mapSupabaseClassroomCommentRow(r));
+        if (cloudPosts.length > 0 || cloudComments.length > 0) {
+          this.data.classroomPosts = this.mergeClassroomPosts(
+            this.data.classroomPosts || [],
+            cloudPosts
+          );
+          const validPostIds = new Set((this.data.classroomPosts || []).map((p) => p.id));
+          this.data.classroomComments = this.mergeClassroomComments(
+            this.data.classroomComments || [],
+            cloudComments,
+            void 0,
+            validPostIds
+          );
+          this.writeLocalDiskCache();
+          return;
+        }
+      }
+      const { data: cfgRow, error: cfgErr } = await client.from("system_configs").select("key, value").eq("key", "institute_classroom_state").maybeSingle();
+      if (!cfgErr && cfgRow?.value) {
+        const parsed = typeof cfgRow.value === "string" ? JSON.parse(cfgRow.value) : cfgRow.value;
+        if (parsed && typeof parsed === "object") {
+          const cloudPosts = Array.isArray(parsed.classroomPosts) ? parsed.classroomPosts : [];
+          const cloudComments = Array.isArray(parsed.classroomComments) ? parsed.classroomComments : [];
+          this.data.classroomPosts = this.mergeClassroomPosts(this.data.classroomPosts || [], cloudPosts);
+          const validPostIds = new Set((this.data.classroomPosts || []).map((p) => p.id));
+          this.data.classroomComments = this.mergeClassroomComments(
+            this.data.classroomComments || [],
+            cloudComments,
+            void 0,
+            validPostIds
+          );
+          this.writeLocalDiskCache();
+        }
+      }
+    } catch (e) {
+      console.warn("[InstituteStore Classroom Refresh] Warning:", e?.message || e);
+    }
+  }
+  async flushClassroomOnly(maxRetries = 2) {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    if (this.classroomFlushPromise) {
+      this.pendingClassroomFlushAfterActive = true;
+      await this.classroomFlushPromise;
+      return this.flushClassroomOnly(maxRetries);
+    }
+    const executeFlush = async () => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const localPosts = (this.data.classroomPosts || []).filter(
+            (p) => !this.pendingDeletedInstituteIds.has(p.instituteId) && !this.pendingDeletedClassroomPostIds.has(p.id)
+          );
+          const localComments = (this.data.classroomComments || []).filter(
+            (c) => !this.pendingDeletedInstituteIds.has(c.instituteId) && !this.pendingDeletedClassroomPostIds.has(c.postId) && !this.pendingDeletedClassroomCommentIds.has(c.id)
+          );
+          let useSystemConfigFallback = false;
+          try {
+            if (this.pendingDeletedClassroomPostIds.size > 0) {
+              const delIds = Array.from(this.pendingDeletedClassroomPostIds);
+              const { error: delPostErr } = await client.from("institute_classroom_posts").delete().in("id", delIds);
+              if (delPostErr && this.isMissingClassroomTableError(delPostErr)) {
+                useSystemConfigFallback = true;
+              }
+            }
+            if (!useSystemConfigFallback && this.pendingDeletedClassroomCommentIds.size > 0) {
+              const delCommentIds = Array.from(this.pendingDeletedClassroomCommentIds);
+              const { error: delComErr } = await client.from("institute_classroom_comments").delete().in("id", delCommentIds);
+              if (delComErr && this.isMissingClassroomTableError(delComErr)) {
+                useSystemConfigFallback = true;
+              }
+            }
+            if (!useSystemConfigFallback && localPosts.length > 0) {
+              const postRows = localPosts.map((p) => ({
+                id: String(p.id),
+                institute_id: String(p.instituteId),
+                batch_id: String(p.batchId),
+                subject: String(p.subject || "General"),
+                post_type: String(p.postType || "material"),
+                title: String(p.title || ""),
+                body_text: String(p.bodyText || ""),
+                attachments: Array.isArray(p.attachments) ? p.attachments : [],
+                links: Array.isArray(p.links) ? p.links : [],
+                due_date: p.dueDate || null,
+                is_pinned: Boolean(p.isPinned),
+                status: String(p.status || "published"),
+                created_by_user_id: String(p.createdByUserId || ""),
+                created_by_name: String(p.createdByName || ""),
+                created_by_role: String(p.createdByRole || "teacher"),
+                created_at: p.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+                updated_at: p.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+              }));
+              const { error: upPostErr } = await client.from("institute_classroom_posts").upsert(sanitizeForPostgres2(postRows), { onConflict: "id" });
+              if (upPostErr) {
+                if (this.isMissingClassroomTableError(upPostErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  console.warn("[InstituteStore Classroom] Post relational upsert warning:", upPostErr.message);
+                }
+              }
+            }
+            if (!useSystemConfigFallback && localComments.length > 0) {
+              const commentRows = localComments.map((c) => ({
+                id: String(c.id),
+                institute_id: String(c.instituteId),
+                post_id: String(c.postId),
+                batch_id: String(c.batchId),
+                author_user_id: String(c.authorUserId || ""),
+                author_name: String(c.authorName || "Member"),
+                author_role: String(c.authorRole || "institute_student"),
+                body: String(c.body || ""),
+                created_at: c.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+              }));
+              const { error: upComErr } = await client.from("institute_classroom_comments").upsert(sanitizeForPostgres2(commentRows), { onConflict: "id" });
+              if (upComErr) {
+                if (this.isMissingClassroomTableError(upComErr)) {
+                  useSystemConfigFallback = true;
+                } else {
+                  console.warn("[InstituteStore Classroom] Comment relational upsert warning:", upComErr.message);
+                }
+              }
+            }
+          } catch (relEx) {
+            if (this.isMissingClassroomTableError(relEx)) {
+              useSystemConfigFallback = true;
+            }
+          }
+          if (useSystemConfigFallback || localPosts.length > 0 || localComments.length > 0 || this.pendingDeletedClassroomPostIds.size > 0 || this.pendingDeletedClassroomCommentIds.size > 0) {
+            const { data: existingRow } = await client.from("system_configs").select("key, value").eq("key", "institute_classroom_state").maybeSingle();
+            let cloudPosts = [];
+            let cloudComments = [];
+            if (existingRow?.value) {
+              const parsed = typeof existingRow.value === "string" ? JSON.parse(existingRow.value) : existingRow.value;
+              if (parsed && typeof parsed === "object") {
+                cloudPosts = Array.isArray(parsed.classroomPosts) ? parsed.classroomPosts : [];
+                cloudComments = Array.isArray(parsed.classroomComments) ? parsed.classroomComments : [];
+              }
+            }
+            const mergedPosts = this.mergeClassroomPosts(localPosts, cloudPosts);
+            const validPostIds = new Set(mergedPosts.map((p) => p.id));
+            const mergedComments = this.mergeClassroomComments(localComments, cloudComments, void 0, validPostIds);
+            this.data.classroomPosts = mergedPosts;
+            this.data.classroomComments = mergedComments;
+            const { error: cfgUpsertErr } = await client.from("system_configs").upsert(
+              [
+                {
+                  key: "institute_classroom_state",
+                  value: JSON.stringify(
+                    sanitizeForPostgres2({
+                      classroomPosts: mergedPosts,
+                      classroomComments: mergedComments
+                    })
+                  ),
+                  updated_at: (/* @__PURE__ */ new Date()).toISOString()
+                }
+              ],
+              { onConflict: "key" }
+            );
+            if (cfgUpsertErr && useSystemConfigFallback) {
+              throw cfgUpsertErr;
+            }
+          }
+          this.pendingDeletedClassroomPostIds.clear();
+          this.pendingDeletedClassroomCommentIds.clear();
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err) {
+          if (attempt >= maxRetries) {
+            console.error("[InstituteStore Classroom] Flush failed after retries:", err?.message || err);
+            return false;
+          }
+          await new Promise((r) => setTimeout(r, 150 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+    this.classroomFlushPromise = executeFlush();
+    try {
+      return await this.classroomFlushPromise;
+    } finally {
+      this.classroomFlushPromise = null;
+      if (this.pendingClassroomFlushAfterActive) {
+        this.pendingClassroomFlushAfterActive = false;
+        await this.flushClassroomOnly(maxRetries).catch(() => false);
+      }
+    }
+  }
+  mapSupabaseNotificationLogRow(r) {
+    return {
+      id: String(r.id),
+      instituteId: String(r.institute_id),
+      studentMemberId: String(r.student_member_id || ""),
+      studentName: String(r.student_name || "Student"),
+      channel: r.channel === "whatsapp" ? "whatsapp" : "email",
+      eventType: r.event_type || "daily_digest",
+      referenceKey: String(r.reference_key || ""),
+      recipient: String(r.recipient || ""),
+      status: ["sent", "simulated", "failed", "skipped"].includes(r.status) ? r.status : "sent",
+      subjectOrSummary: String(r.subject_or_summary || ""),
+      attachmentFileName: r.attachment_file_name || void 0,
+      pdfStoragePath: r.pdf_storage_path || void 0,
+      providerMessageId: r.provider_message_id || void 0,
+      errorMessage: r.error_message || void 0,
+      createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  mergeNotificationLogs(localList, cloudList, validInstituteIds) {
+    const cutoffMs = Date.now() - 180 * 24 * 60 * 60 * 1e3;
+    const byId = /* @__PURE__ */ new Map();
+    for (const item of [...localList || [], ...cloudList || []]) {
+      if (!item?.id || !item?.instituteId) continue;
+      if (this.pendingDeletedInstituteIds.has(item.instituteId)) continue;
+      if (validInstituteIds && !validInstituteIds.has(item.instituteId)) continue;
+      const ts = new Date(item.createdAt || 0).getTime();
+      if (!Number.isNaN(ts) && ts > 0 && ts < cutoffMs) continue;
+      const existing = byId.get(item.id);
+      if (!existing || new Date(item.createdAt || 0).getTime() >= new Date(existing.createdAt || 0).getTime()) {
+        byId.set(item.id, item);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()).slice(0, 1e4);
+  }
+  getNotificationLogs(instituteId) {
+    this.reloadIfChanged();
+    const list = Array.isArray(this.data.notificationLogs) ? this.data.notificationLogs : [];
+    const sorted = [...list].sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+    return instituteId ? sorted.filter((l) => l.instituteId === instituteId) : sorted;
+  }
+  hasDeliveredNotification(instituteId, studentMemberId, eventType, referenceKey, channel) {
+    const list = this.getNotificationLogs(instituteId);
+    return list.some(
+      (l) => l.status === "sent" && l.studentMemberId === studentMemberId && l.eventType === eventType && l.referenceKey === referenceKey && l.channel === channel
+    );
+  }
+  appendNotificationLogs(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    this.reloadIfChanged();
+    this.data.notificationLogs = this.mergeNotificationLogs(
+      this.data.notificationLogs || [],
+      entries
+    );
+    this.writeLocalDiskCache();
+  }
+  async refreshNotificationLogsFromSupabase(instituteId) {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client) return;
+    try {
+      let query = client.from("institute_notification_logs").select("*").order("created_at", { ascending: false }).limit(1e3);
+      if (instituteId) query = query.eq("institute_id", instituteId);
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        const cloudLogs = data.map((r) => this.mapSupabaseNotificationLogRow(r));
+        this.data.notificationLogs = this.mergeNotificationLogs(this.data.notificationLogs || [], cloudLogs);
+        this.writeLocalDiskCache();
+        return;
+      }
+      const { data: cfgRow, error: cfgErr } = await client.from("system_configs").select("key, value").eq("key", "institute_notification_logs").maybeSingle();
+      if (!cfgErr && cfgRow?.value) {
+        const parsed = typeof cfgRow.value === "string" ? JSON.parse(cfgRow.value) : cfgRow.value;
+        const logs = Array.isArray(parsed?.logs) ? parsed.logs : Array.isArray(parsed) ? parsed : [];
+        this.data.notificationLogs = this.mergeNotificationLogs(this.data.notificationLogs || [], logs);
+        this.writeLocalDiskCache();
+      }
+    } catch (e) {
+      console.warn("[InstituteStore Notifications Refresh] Warning:", e?.message || e);
+    }
+  }
+  async flushNotificationLogsOnly(maxRetries = 2) {
+    if (!USE_SUPABASE) return true;
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+    if (this.notificationLogsFlushPromise) {
+      this.pendingNotificationLogsFlushAfterActive = true;
+      await this.notificationLogsFlushPromise;
+      return this.flushNotificationLogsOnly(maxRetries);
+    }
+    const executeFlush = async () => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const logs = (this.data.notificationLogs || []).filter(
+            (l) => !this.pendingDeletedInstituteIds.has(l.instituteId)
+          );
+          let useFallback = false;
+          if (logs.length > 0) {
+            const rows = logs.slice(0, 500).map((l) => ({
+              id: String(l.id),
+              institute_id: String(l.instituteId),
+              student_member_id: String(l.studentMemberId || ""),
+              student_name: String(l.studentName || "Student"),
+              channel: String(l.channel || "email"),
+              event_type: String(l.eventType || "daily_digest"),
+              reference_key: String(l.referenceKey || ""),
+              recipient: String(l.recipient || ""),
+              status: String(l.status || "sent"),
+              subject_or_summary: String(l.subjectOrSummary || ""),
+              attachment_file_name: l.attachmentFileName || null,
+              pdf_storage_path: l.pdfStoragePath || null,
+              provider_message_id: l.providerMessageId || null,
+              error_message: l.errorMessage || null,
+              created_at: l.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+            }));
+            const { error: upErr } = await client.from("institute_notification_logs").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+            if (upErr) {
+              if (this.isMissingClassroomTableError(upErr)) {
+                useFallback = true;
+              } else {
+                console.warn("[InstituteStore Notifications] Upsert warning:", upErr.message);
+              }
+            }
+          }
+          if (useFallback && logs.length > 0) {
+            await client.from("system_configs").upsert(
+              [
+                {
+                  key: "institute_notification_logs",
+                  value: JSON.stringify(sanitizeForPostgres2({ logs: logs.slice(0, 500) })),
+                  updated_at: (/* @__PURE__ */ new Date()).toISOString()
+                }
+              ],
+              { onConflict: "key" }
+            );
+          }
+          this.writeLocalDiskCache();
+          return true;
+        } catch (err) {
+          if (attempt >= maxRetries) {
+            console.warn("[InstituteStore Notifications] Flush failed:", err?.message || err);
+            return false;
+          }
+          await new Promise((r) => setTimeout(r, 150 * Math.pow(2, attempt)));
+        }
+      }
+      return false;
+    };
+    this.notificationLogsFlushPromise = executeFlush();
+    try {
+      return await this.notificationLogsFlushPromise;
+    } finally {
+      this.notificationLogsFlushPromise = null;
+      if (this.pendingNotificationLogsFlushAfterActive) {
+        this.pendingNotificationLogsFlushAfterActive = false;
+        await this.flushNotificationLogsOnly(maxRetries).catch(() => false);
+      }
+    }
+  }
 };
 var instituteStore = new InstituteDataStore();
 function createSeededRandom(seed) {
@@ -6553,8 +7765,2523 @@ function scoreExamAttemptOnServer(exam, attempt, submittedAnswers, timeSpentByQu
   return attempt;
 }
 
-// src/utils/faceBiometrics.ts
+// src/institute/reports/monthlyReportBuilder.ts
+function buildStudentMonthlyReportData(institute, student, opts = {}) {
+  const instituteId = institute.id;
+  const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === instituteId);
+  const studentBatchIds = new Set(student.batchIds || []);
+  for (const b of allBatches) {
+    if ((b.studentIds || []).includes(student.userId)) studentBatchIds.add(b.id);
+  }
+  const now = /* @__PURE__ */ new Date();
+  const currentMonthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const rawMonth = String(opts.rawMonth || "").trim();
+  const monthPrefix = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth) ? rawMonth : currentMonthKey;
+  const [yearStr, monthStr] = monthPrefix.split("-");
+  const year = Number(yearStr);
+  const monthIndex = Number(monthStr) - 1;
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  const monthNames = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December"
+  ];
+  const periodLabel = `${monthNames[monthIndex]} ${year}`;
+  const monthEndMs = new Date(Date.UTC(year, monthIndex + 1, 0, 23, 59, 59, 999)).getTime();
+  const toMonthKey = (iso) => {
+    if (!iso || typeof iso !== "string") return "";
+    const trimmed = iso.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed.slice(0, 7);
+    const d = new Date(trimmed);
+    return !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 7) : "";
+  };
+  const toDateKey = (iso) => {
+    if (!iso || typeof iso !== "string") return "";
+    const trimmed = iso.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const d = new Date(trimmed);
+    return !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : "";
+  };
+  const assignedBatches = allBatches.filter((b) => studentBatchIds.has(b.id));
+  const batchMap = new Map(allBatches.map((b) => [b.id, b.name]));
+  const candidateStudentIds = new Set(
+    [student.id, student.userId, student.loginId].filter(Boolean)
+  );
+  const availableMonthsSet = /* @__PURE__ */ new Set([currentMonthKey, monthPrefix]);
+  const allExams = instituteStore.getExams().filter((e) => e.instituteId === instituteId);
+  const examMap = new Map(allExams.map((e) => [e.id, e]));
+  const allInstAttempts = instituteStore.getExamAttempts().filter(
+    (a) => a.instituteId === instituteId && (a.status === "submitted" || a.status === "auto_submitted")
+  );
+  const attemptsByExam = /* @__PURE__ */ new Map();
+  for (const att of allInstAttempts) {
+    if (!attemptsByExam.has(att.examId)) attemptsByExam.set(att.examId, []);
+    attemptsByExam.get(att.examId).push(att);
+  }
+  const studentAllAttempts = allInstAttempts.filter((att) => {
+    const attLogin = (att.studentLoginId || att.loginId || "").toLowerCase();
+    return candidateStudentIds.has(att.studentUserId) || Boolean(student.loginId && attLogin && attLogin === student.loginId.toLowerCase());
+  });
+  for (const att of studentAllAttempts) {
+    const mk = toMonthKey(att.submittedAt || att.admittedAt || att.createdAt);
+    if (mk) availableMonthsSet.add(mk);
+  }
+  const monthlyTestItems = studentAllAttempts.filter((att) => toMonthKey(att.submittedAt || att.admittedAt || att.createdAt) === monthPrefix).map((att) => {
+    const exam = examMap.get(att.examId);
+    const canSeeResults = !opts.forStudentViewer ? true : exam !== void 0 ? exam.resultReleaseMode === "manual" ? Boolean(exam.resultsReleased) : exam.resultsReleased !== false : att.resultReleaseMode === "manual" ? Boolean(att.resultsReleased) : att.resultsReleased !== false;
+    const examPeers = [...attemptsByExam.get(att.examId) || []].sort(
+      (a, b) => Number(b.marksObtained ?? b.score ?? 0) - Number(a.marksObtained ?? a.score ?? 0) || Number(a.totalTimeSeconds || 0) - Number(b.totalTimeSeconds || 0)
+    );
+    const rankIdx = examPeers.findIndex((p) => p.id === att.id);
+    const totalMarksPossible = Number(
+      att.totalMarksPossible || att.totalMarks || exam?.totalMarks || att.totalQuestions || 0
+    );
+    const incorrectCount = Number(att.incorrectCount ?? att.wrongCount ?? 0);
+    const submittedIso = att.submittedAt || att.admittedAt || att.createdAt || "";
+    return {
+      attemptId: att.id,
+      examId: att.examId,
+      examTitle: exam?.title || att.examTitle || "Institute Test",
+      subject: exam?.subject || att.examSubject || "General",
+      topic: exam?.topic || att.examTopic || "",
+      roomCode: exam?.roomCode || att.roomCode || "",
+      date: toDateKey(submittedIso),
+      submittedAt: submittedIso,
+      status: att.status,
+      resultsReleased: canSeeResults,
+      marksObtained: canSeeResults ? Number(att.marksObtained ?? att.score ?? 0) : null,
+      totalMarks: totalMarksPossible,
+      totalQuestions: Number(att.totalQuestions || exam?.actualQuestionCount || 0),
+      percentage: canSeeResults ? Number(att.percentage ?? 0) : null,
+      correctCount: canSeeResults ? Number(att.correctCount || 0) : null,
+      incorrectCount: canSeeResults ? incorrectCount : null,
+      unansweredCount: canSeeResults ? Number(att.unansweredCount || 0) : null,
+      totalTimeSeconds: Number(att.totalTimeSeconds || 0),
+      xpAwarded: Number(att.xpAwarded || 0),
+      rank: canSeeResults && rankIdx >= 0 ? rankIdx + 1 : null,
+      totalParticipants: examPeers.length,
+      weakTopics: canSeeResults && Array.isArray(att.weakTopics) ? att.weakTopics : []
+    };
+  }).sort((a, b) => new Date(a.submittedAt || 0).getTime() - new Date(b.submittedAt || 0).getTime());
+  const releasedTests = monthlyTestItems.filter((t) => t.resultsReleased && t.percentage !== null);
+  const totalTests = monthlyTestItems.length;
+  const avgPercentage = releasedTests.length > 0 ? Math.round(releasedTests.reduce((s, t) => s + Number(t.percentage || 0), 0) / releasedTests.length) : 0;
+  const bestPercentage = releasedTests.length > 0 ? Math.max(...releasedTests.map((t) => Number(t.percentage || 0))) : 0;
+  const lowestPercentage = releasedTests.length > 0 ? Math.min(...releasedTests.map((t) => Number(t.percentage || 0))) : 0;
+  const totalCorrect = releasedTests.reduce((s, t) => s + Number(t.correctCount || 0), 0);
+  const totalIncorrect = releasedTests.reduce((s, t) => s + Number(t.incorrectCount || 0), 0);
+  const totalUnanswered = releasedTests.reduce((s, t) => s + Number(t.unansweredCount || 0), 0);
+  const totalQuestionsAttempted = releasedTests.reduce((s, t) => s + Number(t.totalQuestions || 0), 0);
+  const overallAccuracy = totalQuestionsAttempted > 0 ? Math.round(totalCorrect / totalQuestionsAttempted * 100) : 0;
+  const totalXpFromTests = monthlyTestItems.reduce((s, t) => s + Number(t.xpAwarded || 0), 0);
+  const totalExamMinutes = Math.round(
+    monthlyTestItems.reduce((s, t) => s + Number(t.totalTimeSeconds || 0), 0) / 60
+  );
+  const testSubjBuckets = /* @__PURE__ */ new Map();
+  const weakTopicCounts = /* @__PURE__ */ new Map();
+  for (const t of releasedTests) {
+    const subj = (t.subject || "General").trim() || "General";
+    const key = subj.toLowerCase();
+    if (!testSubjBuckets.has(key)) {
+      testSubjBuckets.set(key, { subject: subj, testCount: 0, pctSum: 0, bestPercentage: 0 });
+    }
+    const bkt = testSubjBuckets.get(key);
+    bkt.testCount += 1;
+    bkt.pctSum += Number(t.percentage || 0);
+    bkt.bestPercentage = Math.max(bkt.bestPercentage, Number(t.percentage || 0));
+    for (const wt of t.weakTopics || []) {
+      const clean = String(wt || "").trim();
+      if (clean) weakTopicCounts.set(clean, (weakTopicCounts.get(clean) || 0) + 1);
+    }
+  }
+  const testSubjectStats = Array.from(testSubjBuckets.values()).map((b) => ({
+    subject: b.subject,
+    testCount: b.testCount,
+    avgPercentage: Math.round(b.pctSum / b.testCount),
+    bestPercentage: b.bestPercentage
+  })).sort((a, b) => a.subject.localeCompare(b.subject));
+  const weakTopics = Array.from(weakTopicCounts.entries()).map(([topic, count]) => ({ topic, count })).sort((a, b) => b.count - a.count || a.topic.localeCompare(b.topic)).slice(0, 8);
+  const rawAttRecords = Array.from(candidateStudentIds).flatMap(
+    (id) => instituteStore.getAttendanceRecordsForStudent(id)
+  );
+  const uniqueAttRecords = Array.from(
+    new Map(rawAttRecords.filter((r) => r.instituteId === instituteId).map((r) => [r.id, r])).values()
+  );
+  const recordBySessionId = /* @__PURE__ */ new Map();
+  for (const r of uniqueAttRecords) if (r.sessionId) recordBySessionId.set(r.sessionId, r);
+  const allSessions = instituteStore.listAttendanceSessions(instituteId);
+  const sessionMap = new Map(allSessions.map((s) => [s.id, s]));
+  const nowMs = Date.now();
+  const relevantSessions = allSessions.filter(
+    (s) => studentBatchIds.has(s.batchId) || recordBySessionId.has(s.id)
+  );
+  const allAttEntries = [];
+  const coveredRecIds = /* @__PURE__ */ new Set();
+  for (const sess of relevantSessions) {
+    const rec = recordBySessionId.get(sess.id);
+    const tsIso = rec?.timestamp || sess.createdAt;
+    const isoDate = toDateKey(tsIso);
+    const isOpen = sess.status === "active" && (!sess.expiresAt || new Date(sess.expiresAt).getTime() > nowMs);
+    if (rec) coveredRecIds.add(rec.id);
+    allAttEntries.push({
+      id: rec?.id || `sess-entry-${sess.id}`,
+      sessionId: sess.id,
+      date: isoDate,
+      timestamp: tsIso,
+      subject: rec?.subject || sess.subject || sess.batchName || batchMap.get(sess.batchId) || "General",
+      batchId: sess.batchId,
+      batchName: rec?.batchName || sess.batchName || batchMap.get(sess.batchId) || "General",
+      teacherName: rec?.teacherName || sess.teacherName || "Faculty",
+      status: rec ? rec.status : isOpen ? "pending" : "absent",
+      verificationMethod: rec?.verificationMethod,
+      isManualOverride: Boolean(rec?.isManualOverride || rec?.verificationMethod === "manual_override"),
+      manualRemark: rec?.manualRemark,
+      manualUpdatedByName: rec?.manualUpdatedByName,
+      manualUpdatedByRole: rec?.manualUpdatedByRole,
+      manualUpdatedAt: rec?.manualUpdatedAt
+    });
+  }
+  for (const rec of uniqueAttRecords) {
+    if (coveredRecIds.has(rec.id)) continue;
+    const sess = sessionMap.get(rec.sessionId);
+    allAttEntries.push({
+      id: rec.id,
+      sessionId: rec.sessionId,
+      date: toDateKey(rec.timestamp),
+      timestamp: rec.timestamp,
+      subject: rec.subject || sess?.subject || rec.batchName || batchMap.get(rec.batchId) || "General",
+      batchId: rec.batchId,
+      batchName: rec.batchName || sess?.batchName || batchMap.get(rec.batchId) || "General",
+      teacherName: rec.teacherName || sess?.teacherName || "Faculty",
+      status: rec.status,
+      verificationMethod: rec.verificationMethod,
+      isManualOverride: Boolean(rec.isManualOverride || rec.verificationMethod === "manual_override"),
+      manualRemark: rec.manualRemark,
+      manualUpdatedByName: rec.manualUpdatedByName,
+      manualUpdatedByRole: rec.manualUpdatedByRole,
+      manualUpdatedAt: rec.manualUpdatedAt
+    });
+  }
+  for (const e of allAttEntries) {
+    const mk = toMonthKey(e.date || e.timestamp);
+    if (mk) availableMonthsSet.add(mk);
+  }
+  const monthlyAttEntries = allAttEntries.filter((e) => (e.date || "").startsWith(monthPrefix)).sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+  let totalSessions = 0;
+  let presentCount = 0;
+  let absentCount = 0;
+  let flaggedCount = 0;
+  let pendingCount = 0;
+  const attBySubject = /* @__PURE__ */ new Map();
+  const dailyStatusSets = /* @__PURE__ */ new Map();
+  for (const e of monthlyAttEntries) {
+    if (e.status === "pending") {
+      pendingCount += 1;
+      continue;
+    }
+    totalSessions += 1;
+    if (e.status === "present") presentCount += 1;
+    else if (e.status === "flagged") flaggedCount += 1;
+    else absentCount += 1;
+    const subjName = (e.subject || "General").trim() || "General";
+    const subjKey = subjName.toLowerCase();
+    if (!attBySubject.has(subjKey)) {
+      attBySubject.set(subjKey, { subject: subjName, total: 0, present: 0, absent: 0, flagged: 0 });
+    }
+    const bkt = attBySubject.get(subjKey);
+    bkt.total += 1;
+    if (e.status === "present") bkt.present += 1;
+    else if (e.status === "flagged") bkt.flagged += 1;
+    else bkt.absent += 1;
+    if (e.date) {
+      if (!dailyStatusSets.has(e.date)) dailyStatusSets.set(e.date, /* @__PURE__ */ new Set());
+      dailyStatusSets.get(e.date).add(e.status);
+    }
+  }
+  const dailyStatus = {};
+  for (const [dt, set] of dailyStatusSets.entries()) {
+    if (set.size === 1) {
+      const only = Array.from(set)[0];
+      dailyStatus[dt] = only === "present" ? "present" : only === "flagged" ? "flagged" : "absent";
+    } else {
+      dailyStatus[dt] = "mixed";
+    }
+  }
+  const attSubjectStats = Array.from(attBySubject.values()).map((s) => ({
+    ...s,
+    percentage: s.total > 0 ? Math.round(s.present / s.total * 100) : 0
+  })).sort((a, b) => a.subject.localeCompare(b.subject));
+  const allStudentAssignments = instituteStore.getAssignments().filter(
+    (a) => a.instituteId === instituteId && a.status === "active" && (Array.isArray(a.studentUserIds) && a.studentUserIds.some((id) => candidateStudentIds.has(id)) || Array.isArray(a.batchIds) && a.batchIds.some((bId) => studentBatchIds.has(bId)))
+  );
+  const masterMap = new Map(
+    instituteStore.getMasterContents().filter((m) => m.instituteId === instituteId).map((m) => [m.id, m])
+  );
+  const progressByAssign = new Map(
+    instituteStore.getStudentProgress().filter((p) => p.instituteId === instituteId && candidateStudentIds.has(p.studentUserId)).map((p) => [p.assignmentId, p])
+  );
+  for (const a of allStudentAssignments) {
+    const prog = progressByAssign.get(a.id);
+    const mkDone = toMonthKey(prog?.completedAt);
+    if (mkDone) availableMonthsSet.add(mkDone);
+  }
+  const assignmentsUpToMonth = allStudentAssignments.filter((a) => {
+    if (!a.createdAt) return true;
+    const ts = new Date(a.createdAt).getTime();
+    return Number.isNaN(ts) || ts <= monthEndMs;
+  });
+  const noteItems = assignmentsUpToMonth.map((a) => {
+    const mc = masterMap.get(a.masterContentId);
+    const prog = progressByAssign.get(a.id);
+    const completionStatus = prog?.completionStatus || "not_started";
+    const progressPercent = typeof prog?.progressPercent === "number" ? prog.progressPercent : completionStatus === "completed" ? 100 : completionStatus === "in_progress" ? 50 : 0;
+    return {
+      assignmentId: a.id,
+      title: mc?.title || a.title || "Assigned Material",
+      subject: mc?.subject || "General",
+      contentType: a.contentType || mc?.contentType || "note",
+      completionStatus,
+      progressPercent,
+      completedAt: prog?.completedAt || null,
+      assignedAt: a.createdAt || "",
+      timeSpentSeconds: Number(prog?.timeSpentSeconds || 0),
+      xpAwarded: Number(prog?.xpAwardedTotal || 0)
+    };
+  });
+  const completedCount = noteItems.filter((i) => i.completionStatus === "completed").length;
+  const inProgressCount = noteItems.filter((i) => i.completionStatus === "in_progress").length;
+  const notStartedCount = noteItems.filter((i) => i.completionStatus === "not_started").length;
+  const completedThisMonthCount = noteItems.filter(
+    (i) => i.completionStatus === "completed" && toMonthKey(i.completedAt) === monthPrefix
+  ).length;
+  const totalStudyMinutes = Math.round(
+    noteItems.reduce((s, i) => s + Number(i.timeSpentSeconds || 0), 0) / 60
+  );
+  const totalXpFromNotes = noteItems.reduce((s, i) => s + Number(i.xpAwarded || 0), 0);
+  const notesBySubjectMap = /* @__PURE__ */ new Map();
+  const notesByTypeMap = /* @__PURE__ */ new Map();
+  for (const item of noteItems) {
+    const subj = (item.subject || "General").trim() || "General";
+    const sk = subj.toLowerCase();
+    if (!notesBySubjectMap.has(sk)) {
+      notesBySubjectMap.set(sk, { subject: subj, total: 0, completed: 0, inProgress: 0, notStarted: 0 });
+    }
+    const sb = notesBySubjectMap.get(sk);
+    sb.total += 1;
+    if (item.completionStatus === "completed") sb.completed += 1;
+    else if (item.completionStatus === "in_progress") sb.inProgress += 1;
+    else sb.notStarted += 1;
+    const tKey = item.contentType || "note";
+    if (!notesByTypeMap.has(tKey)) notesByTypeMap.set(tKey, { type: tKey, total: 0, completed: 0 });
+    const tb = notesByTypeMap.get(tKey);
+    tb.total += 1;
+    if (item.completionStatus === "completed") tb.completed += 1;
+  }
+  const notesBySubject = Array.from(notesBySubjectMap.values()).map((s) => ({
+    ...s,
+    percent: s.total > 0 ? Math.round(s.completed / s.total * 100) : 0
+  })).sort((a, b) => a.subject.localeCompare(b.subject));
+  const notesByType = Array.from(notesByTypeMap.values()).sort(
+    (a, b) => a.type.localeCompare(b.type)
+  );
+  const allActiveDays = Array.isArray(student.activePortalDays) ? student.activePortalDays : [];
+  for (const d of allActiveDays) {
+    if (typeof d === "string" && /^\d{4}-\d{2}/.test(d)) {
+      availableMonthsSet.add(d.slice(0, 7));
+    }
+  }
+  const activeDaysInMonth = allActiveDays.filter((d) => typeof d === "string" && d.startsWith(monthPrefix)).sort();
+  const weekCounts = [0, 0, 0, 0, 0];
+  for (const dStr of activeDaysInMonth) {
+    const dayNum = Number(dStr.slice(8, 10));
+    if (!dayNum || Number.isNaN(dayNum)) continue;
+    if (dayNum <= 7) weekCounts[0] += 1;
+    else if (dayNum <= 14) weekCounts[1] += 1;
+    else if (dayNum <= 21) weekCounts[2] += 1;
+    else if (dayNum <= 28) weekCounts[3] += 1;
+    else weekCounts[4] += 1;
+  }
+  const weeklyActiveDays = [
+    { label: "Wk 1 (1-7)", count: weekCounts[0], maxDays: 7 },
+    { label: "Wk 2 (8-14)", count: weekCounts[1], maxDays: 7 },
+    { label: "Wk 3 (15-21)", count: weekCounts[2], maxDays: 7 },
+    { label: "Wk 4 (22-28)", count: weekCounts[3], maxDays: 7 }
+  ];
+  if (daysInMonth > 28) {
+    weeklyActiveDays.push({
+      label: `Wk 5 (29-${daysInMonth})`,
+      count: weekCounts[4],
+      maxDays: daysInMonth - 28
+    });
+  }
+  const totalPortalMinutes = Number(student.totalPortalMinutes || 0);
+  const totalActiveDaysAllTime = allActiveDays.length;
+  const avgDailyPortalMinutes = totalActiveDaysAllTime > 0 ? Math.round(totalPortalMinutes / totalActiveDaysAllTime) : totalPortalMinutes;
+  const estimatedMonthPortalMinutes = activeDaysInMonth.length * avgDailyPortalMinutes;
+  const totalXpMonth = totalXpFromTests + totalXpFromNotes;
+  const availableMonths = Array.from(availableMonthsSet).filter((m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m)).sort((a, b) => b.localeCompare(a));
+  return {
+    success: true,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    period: {
+      month: monthPrefix,
+      year,
+      monthIndex,
+      daysInMonth,
+      label: periodLabel,
+      availableMonths
+    },
+    institute: {
+      id: institute.id,
+      name: institute.name,
+      code: institute.code,
+      city: institute.city || "",
+      state: institute.state || "",
+      branding: institute.branding,
+      removeWatermark: Boolean(institute.featureFlags?.removeWatermark)
+    },
+    student: {
+      id: student.id,
+      userId: student.userId,
+      name: student.name,
+      loginId: student.loginId,
+      rollNumber: student.rollNumber || student.enrollmentRef || "",
+      email: student.email || "",
+      phone: student.phone || "",
+      status: student.status,
+      joinedAt: student.createdAt,
+      batches: assignedBatches.map((b) => ({
+        id: b.id,
+        name: b.name,
+        courseOrSubject: b.courseOrSubject || b.subject || ""
+      })),
+      teacherRemark: typeof opts.teacherRemarkOverride === "string" ? opts.teacherRemarkOverride : student.crmNotes || ""
+    },
+    tests: {
+      summary: {
+        totalTests,
+        releasedCount: releasedTests.length,
+        avgPercentage,
+        bestPercentage,
+        lowestPercentage,
+        totalCorrect,
+        totalIncorrect,
+        totalUnanswered,
+        totalQuestionsAttempted,
+        overallAccuracy,
+        totalXpFromTests,
+        totalExamMinutes
+      },
+      subjectStats: testSubjectStats,
+      weakTopics,
+      items: monthlyTestItems
+    },
+    attendance: {
+      summary: {
+        totalSessions,
+        presentCount,
+        absentCount,
+        flaggedCount,
+        pendingCount,
+        attendancePercent: totalSessions > 0 ? Math.round(presentCount / totalSessions * 100) : 0
+      },
+      subjectStats: attSubjectStats,
+      dailyStatus,
+      entries: monthlyAttEntries
+    },
+    notesCompletion: {
+      summary: {
+        totalAssigned: noteItems.length,
+        completedCount,
+        inProgressCount,
+        notStartedCount,
+        completionPercent: noteItems.length > 0 ? Math.round(completedCount / noteItems.length * 100) : 0,
+        completedThisMonthCount,
+        totalStudyMinutes,
+        totalXpFromNotes
+      },
+      bySubject: notesBySubject,
+      byType: notesByType,
+      items: noteItems
+    },
+    activity: {
+      activeDaysInMonth,
+      activeDaysCountInMonth: activeDaysInMonth.length,
+      weeklyActiveDays,
+      totalPortalMinutes,
+      totalActiveDaysAllTime,
+      avgDailyPortalMinutes,
+      estimatedMonthPortalMinutes,
+      lastLoginAt: student.lastLoginAt || null,
+      totalXpMonth
+    }
+  };
+}
+
+// src/institute/notifications/serverPdfRenderer.ts
+var import_fs4 = __toESM(require("fs"), 1);
+var import_path4 = __toESM(require("path"), 1);
+
+// src/institute/reports/monthlyReportChartsPure.ts
+function escapeHtml(input) {
+  const str = String(input ?? "");
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function normalizeHexColor(color, fallback = "#7C4DEF") {
+  if (!color || typeof color !== "string") return fallback;
+  const trimmed = color.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed;
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`;
+  }
+  return fallback;
+}
+function polarToCartesian(cx, cy, radius, angleInDegrees) {
+  const angleInRadians = (angleInDegrees - 90) * Math.PI / 180;
+  return {
+    x: cx + radius * Math.cos(angleInRadians),
+    y: cy + radius * Math.sin(angleInRadians)
+  };
+}
+function describeDonutArc(cx, cy, outerRadius, innerRadius, startAngle, endAngle) {
+  const outerStart = polarToCartesian(cx, cy, outerRadius, startAngle);
+  const outerEnd = polarToCartesian(cx, cy, outerRadius, endAngle);
+  const innerEnd = polarToCartesian(cx, cy, innerRadius, endAngle);
+  const innerStart = polarToCartesian(cx, cy, innerRadius, startAngle);
+  const largeArcFlag = endAngle - startAngle <= 180 ? "0" : "1";
+  return [
+    "M",
+    outerStart.x.toFixed(2),
+    outerStart.y.toFixed(2),
+    "A",
+    outerRadius.toFixed(2),
+    outerRadius.toFixed(2),
+    "0",
+    largeArcFlag,
+    "1",
+    outerEnd.x.toFixed(2),
+    outerEnd.y.toFixed(2),
+    "L",
+    innerEnd.x.toFixed(2),
+    innerEnd.y.toFixed(2),
+    "A",
+    innerRadius.toFixed(2),
+    innerRadius.toFixed(2),
+    "0",
+    largeArcFlag,
+    "0",
+    innerStart.x.toFixed(2),
+    innerStart.y.toFixed(2),
+    "Z"
+  ].join(" ");
+}
+function buildDonutChartSvg(segments, centerTitle, centerSubtitle, size = 148) {
+  const cx = size / 2;
+  const cy = size / 2;
+  const outerRadius = size * 0.43;
+  const innerRadius = size * 0.285;
+  const validSegments = segments.filter((s) => Number(s.value) > 0);
+  const total = validSegments.reduce((sum, s) => sum + Number(s.value), 0);
+  let pathsHtml = "";
+  if (total <= 0) {
+    const fullOuter = describeDonutArc(cx, cy, outerRadius, innerRadius, 0, 179.9);
+    const fullOuter2 = describeDonutArc(cx, cy, outerRadius, innerRadius, 180, 359.9);
+    pathsHtml = `
+      <path d="${fullOuter}" fill="#E5E7EB" />
+      <path d="${fullOuter2}" fill="#E5E7EB" />
+    `;
+  } else if (validSegments.length === 1) {
+    const seg = validSegments[0];
+    const half1 = describeDonutArc(cx, cy, outerRadius, innerRadius, 0, 179.95);
+    const half2 = describeDonutArc(cx, cy, outerRadius, innerRadius, 180, 359.95);
+    pathsHtml = `
+      <path d="${half1}" fill="${normalizeHexColor(seg.color)}" />
+      <path d="${half2}" fill="${normalizeHexColor(seg.color)}" />
+    `;
+  } else {
+    let currentAngle = 0;
+    const gapDeg = 2.4;
+    pathsHtml = validSegments.map((seg) => {
+      const sweep = Number(seg.value) / total * 360;
+      const start2 = currentAngle + gapDeg / 2;
+      const end = currentAngle + sweep - gapDeg / 2;
+      currentAngle += sweep;
+      if (end <= start2 + 0.3) return "";
+      const d = describeDonutArc(cx, cy, outerRadius, innerRadius, start2, end);
+      return `<path d="${d}" fill="${normalizeHexColor(seg.color)}" />`;
+    }).join("");
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${escapeHtml(centerSubtitle)} ${escapeHtml(centerTitle)}">
+  <circle cx="${cx}" cy="${cy}" r="${innerRadius - 1}" fill="#FFFFFF" />
+  ${pathsHtml}
+  <text x="${cx}" y="${cy - 2}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="800" fill="#111827">${escapeHtml(centerTitle)}</text>
+  <text x="${cx}" y="${cy + 14}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="700" fill="#6B7280">${escapeHtml(centerSubtitle)}</text>
+</svg>`;
+}
+function buildTestTrendChartSvg(tests, avgPct, brandColor) {
+  const color = normalizeHexColor(brandColor, "#7C4DEF");
+  const width = 560;
+  const height = 210;
+  const released = tests.filter((t) => t.resultsReleased && t.percentage !== null);
+  if (released.length === 0) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+  <rect x="0" y="0" width="${width}" height="${height}" rx="12" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1" />
+  <text x="${width / 2}" y="${height / 2 - 4}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="700" fill="#6B7280">No released test scores recorded in this month</text>
+  <text x="${width / 2}" y="${height / 2 + 16}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#9CA3AF">Score progression will appear automatically once tests are completed.</text>
+</svg>`;
+  }
+  const padL = 42;
+  const padR = 24;
+  const padT = 22;
+  const padB = 42;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const yTicks = [0, 25, 50, 75, 100];
+  const gridHtml = yTicks.map((tick) => {
+    const y = padT + plotH - tick / 100 * plotH;
+    return `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="#E5E7EB" stroke-width="1" stroke-dasharray="${tick === 0 ? "none" : "3 3"}" />
+      <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9.5" fill="#6B7280">${tick}%</text>
+    `;
+  }).join("");
+  const points = released.map((t, idx) => {
+    const pct = Math.max(0, Math.min(100, Number(t.percentage || 0)));
+    const x = released.length === 1 ? padL + plotW / 2 : padL + idx / (released.length - 1) * plotW;
+    const y = padT + plotH - pct / 100 * plotH;
+    const shortTitle = (t.examTitle || "Test").length > 11 ? `${(t.examTitle || "Test").slice(0, 10)}\u2026` : t.examTitle || "Test";
+    const shortDate = t.date ? t.date.slice(5) : `#${idx + 1}`;
+    return { x, y, pct, shortTitle, shortDate };
+  });
+  const avgClamped = Math.max(0, Math.min(100, Number(avgPct || 0)));
+  const avgY = padT + plotH - avgClamped / 100 * plotH;
+  const avgLineHtml = `
+    <line x1="${padL}" y1="${avgY.toFixed(1)}" x2="${width - padR}" y2="${avgY.toFixed(1)}" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="5 4" />
+    <rect x="${width - padR - 58}" y="${Math.max(2, avgY - 16).toFixed(1)}" width="58" height="14" rx="4" fill="#FEF3C7" />
+    <text x="${width - padR - 29}" y="${Math.max(12, avgY - 6).toFixed(1)}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="8.5" font-weight="700" fill="#B45309">Avg ${avgClamped}%</text>
+  `;
+  let lineAndAreaHtml = "";
+  if (points.length >= 2) {
+    const linePath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
+    const baseLineY = (padT + plotH).toFixed(1);
+    const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${baseLineY} L ${points[0].x.toFixed(1)} ${baseLineY} Z`;
+    lineAndAreaHtml = `
+      <path d="${areaPath}" fill="${color}" fill-opacity="0.12" />
+      <path d="${linePath}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+    `;
+  } else {
+    const p = points[0];
+    lineAndAreaHtml = `
+      <rect x="${(p.x - 18).toFixed(1)}" y="${p.y.toFixed(1)}" width="36" height="${(padT + plotH - p.y).toFixed(1)}" rx="6" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.5" />
+    `;
+  }
+  const labelStep = points.length > 8 ? Math.ceil(points.length / 8) : 1;
+  const dotsHtml = points.map((p, idx) => {
+    const showXLabel = idx % labelStep === 0 || idx === points.length - 1;
+    return `
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="#FFFFFF" stroke="${color}" stroke-width="2.5" />
+      <text x="${p.x.toFixed(1)}" y="${Math.max(12, p.y - 9).toFixed(1)}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="9.5" font-weight="800" fill="#111827">${p.pct}%</text>
+      ${showXLabel ? `<text x="${p.x.toFixed(1)}" y="${height - 20}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="8.5" font-weight="600" fill="#374151">${escapeHtml(p.shortTitle)}</text>
+             <text x="${p.x.toFixed(1)}" y="${height - 9}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="8" fill="#6B7280">${escapeHtml(p.shortDate)}</text>` : ""}
+    `;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Monthly Test Score Trend">
+  <rect x="0" y="0" width="${width}" height="${height}" rx="10" fill="#FFFFFF" />
+  ${gridHtml}
+  ${avgLineHtml}
+  ${lineAndAreaHtml}
+  ${dotsHtml}
+</svg>`;
+}
+function buildHorizontalBarChartSvg(items, brandColor, emptyText) {
+  const defaultColor = normalizeHexColor(brandColor, "#7C4DEF");
+  const width = 420;
+  const displayItems = items.slice(0, 8);
+  if (displayItems.length === 0) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="110" viewBox="0 0 ${width} 110">
+  <rect x="0" y="0" width="${width}" height="110" rx="10" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1" />
+  <text x="${width / 2}" y="58" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="11.5" font-weight="600" fill="#6B7280">${escapeHtml(emptyText)}</text>
+</svg>`;
+  }
+  const rowHeight = 32;
+  const padY = 12;
+  const height = padY * 2 + displayItems.length * rowHeight;
+  const labelW = 112;
+  const barX = labelW + 8;
+  const barMaxW = 195;
+  const rowsHtml = displayItems.map((item, idx) => {
+    const y = padY + idx * rowHeight;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(item.value || 0))));
+    const fillW = Math.max(pct > 0 ? 4 : 0, pct / 100 * barMaxW);
+    const barColor = normalizeHexColor(item.color, defaultColor);
+    const cleanLabel = item.label.length > 15 ? `${item.label.slice(0, 14)}\u2026` : item.label;
+    return `
+      <text x="${labelW}" y="${y + 15}" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="10.5" font-weight="700" fill="#1F2937">${escapeHtml(cleanLabel)}</text>
+      <rect x="${barX}" y="${y + 5}" width="${barMaxW}" height="12" rx="6" fill="#F3F4F6" />
+      <rect x="${barX}" y="${y + 5}" width="${fillW.toFixed(1)}" height="12" rx="6" fill="${barColor}" />
+      <text x="${barX + barMaxW + 8}" y="${y + 14.5}" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="800" fill="#111827">${pct}%${item.subtext ? ` (${escapeHtml(item.subtext)})` : ""}</text>
+    `;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+  <rect x="0" y="0" width="${width}" height="${height}" rx="10" fill="#FFFFFF" />
+  ${rowsHtml}
+</svg>`;
+}
+function buildWeeklyActivityBarChartSvg(weeks, brandColor) {
+  const color = normalizeHexColor(brandColor, "#7C4DEF");
+  const width = 420;
+  const height = 195;
+  const padL = 34;
+  const padR = 16;
+  const padT = 22;
+  const padB = 38;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const maxY = 7;
+  const gridHtml = [0, 2, 4, 6, 7].map((tick) => {
+    const y = padT + plotH - tick / maxY * plotH;
+    return `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="#E5E7EB" stroke-width="1" stroke-dasharray="${tick === 0 ? "none" : "3 3"}" />
+      <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="9" fill="#6B7280">${tick}d</text>
+    `;
+  }).join("");
+  const safeWeeks = weeks.length > 0 ? weeks : [{ label: "Wk 1", count: 0, maxDays: 7 }];
+  const colW = plotW / safeWeeks.length;
+  const barW = Math.min(38, colW * 0.56);
+  const colsHtml = safeWeeks.map((wk, idx) => {
+    const count = Math.max(0, Math.min(maxY, Number(wk.count || 0)));
+    const xCenter = padL + idx * colW + colW / 2;
+    const barX = xCenter - barW / 2;
+    const barH = count / maxY * plotH;
+    const barY = padT + plotH - barH;
+    const bgH = Math.max(1, wk.maxDays) / maxY * plotH;
+    const bgY = padT + plotH - bgH;
+    return `
+      <rect x="${barX.toFixed(1)}" y="${bgY.toFixed(1)}" width="${barW.toFixed(1)}" height="${bgH.toFixed(1)}" rx="6" fill="#F3F4F6" />
+      ${barH > 0 ? `<rect x="${barX.toFixed(1)}" y="${barY.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="6" fill="${color}" />` : ""}
+      <text x="${xCenter.toFixed(1)}" y="${Math.max(12, barY - 6).toFixed(1)}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10" font-weight="800" fill="#111827">${count}d</text>
+      <text x="${xCenter.toFixed(1)}" y="${height - 14}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="8.5" font-weight="600" fill="#4B5563">${escapeHtml(wk.label)}</text>
+    `;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Weekly Portal Activity">
+  <rect x="0" y="0" width="${width}" height="${height}" rx="10" fill="#FFFFFF" />
+  ${gridHtml}
+  ${colsHtml}
+</svg>`;
+}
+function buildMonthlyCalendarGridHtml(year, monthIndex, dailyStatus, activeDaysSet, brandColor) {
+  const color = normalizeHexColor(brandColor, "#7C4DEF");
+  const firstDayWeekday = new Date(year, monthIndex, 1).getDay();
+  const totalDays = new Date(year, monthIndex + 1, 0).getDate();
+  const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const monthStr = String(monthIndex + 1).padStart(2, "0");
+  const cells = [];
+  for (let i = 0; i < firstDayWeekday; i++) cells.push(null);
+  for (let d = 1; d <= totalDays; d++) cells.push(d);
+  while (cells.length % 7 !== 0) cells.push(null);
+  const rows = [];
+  for (let r = 0; r < cells.length; r += 7) {
+    const rowCells = cells.slice(r, r + 7).map((dayNum) => {
+      if (dayNum === null) {
+        return '<td style="padding:3px;"><div style="height:28px;"></div></td>';
+      }
+      const dateKey = `${year}-${monthStr}-${String(dayNum).padStart(2, "0")}`;
+      const status = dailyStatus[dateKey];
+      const isActive = activeDaysSet.has(dateKey);
+      let bg = "#F9FAFB";
+      let fg = "#4B5563";
+      let border = "#E5E7EB";
+      let statusTag = "";
+      if (status === "present") {
+        bg = "#DCFCE7";
+        fg = "#166534";
+        border = "#86EFAC";
+        statusTag = "P";
+      } else if (status === "absent") {
+        bg = "#FEE2E2";
+        fg = "#991B1B";
+        border = "#FCA5A5";
+        statusTag = "A";
+      } else if (status === "flagged") {
+        bg = "#FEF3C7";
+        fg = "#92400E";
+        border = "#FCD34D";
+        statusTag = "F";
+      } else if (status === "mixed") {
+        bg = "#EDE9FE";
+        fg = "#5B21B6";
+        border = "#C4B5FD";
+        statusTag = "M";
+      }
+      const activeDot = isActive ? `<span style="position:absolute; top:3px; right:3px; width:5px; height:5px; border-radius:9999px; background:${color}; display:inline-block;"></span>` : "";
+      const statusText = statusTag ? `<span style="font-size:8px; font-weight:800; opacity:0.85; margin-left:2px;">${statusTag}</span>` : "";
+      return `<td style="padding:3px;">
+          <div style="position:relative; height:28px; border-radius:6px; background:${bg}; border:1px solid ${border}; color:${fg}; display:flex; align-items:center; justify-content:center; font-size:10.5px; font-weight:700;">
+            ${dayNum}${statusText}${activeDot}
+          </div>
+        </td>`;
+    }).join("");
+    rows.push(`<tr>${rowCells}</tr>`);
+  }
+  return `
+    <table style="width:100%; border-collapse:collapse; table-layout:fixed;">
+      <thead>
+        <tr>
+          ${weekdays.map(
+    (w) => `<th style="padding:4px 2px; font-size:9.5px; font-weight:700; color:#6B7280; text-transform:uppercase; text-align:center;">${w}</th>`
+  ).join("")}
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.join("")}
+      </tbody>
+    </table>
+    <div style="display:flex; flex-wrap:wrap; gap:10px; margin-top:8px; font-size:9.5px; color:#4B5563; align-items:center;">
+      <span style="display:inline-flex; align-items:center; gap:4px;"><span style="width:9px; height:9px; border-radius:3px; background:#DCFCE7; border:1px solid #86EFAC; display:inline-block;"></span>Present (P)</span>
+      <span style="display:inline-flex; align-items:center; gap:4px;"><span style="width:9px; height:9px; border-radius:3px; background:#FEE2E2; border:1px solid #FCA5A5; display:inline-block;"></span>Absent (A)</span>
+      <span style="display:inline-flex; align-items:center; gap:4px;"><span style="width:9px; height:9px; border-radius:3px; background:#FEF3C7; border:1px solid #FCD34D; display:inline-block;"></span>Flagged (F)</span>
+      <span style="display:inline-flex; align-items:center; gap:4px;"><span style="width:9px; height:9px; border-radius:3px; background:#EDE9FE; border:1px solid #C4B5FD; display:inline-block;"></span>Mixed (M)</span>
+      <span style="display:inline-flex; align-items:center; gap:4px;"><span style="width:6px; height:6px; border-radius:9999px; background:${color}; display:inline-block;"></span>Portal Active Day</span>
+    </div>
+  `;
+}
+
+// src/institute/reports/monthlyReportHtml.ts
+function formatDurationMinutes(mins) {
+  const m = Math.max(0, Math.round(Number(mins || 0)));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
+}
+function getStandingLabel(report) {
+  const att = report.attendance.summary.attendancePercent;
+  const test = report.tests.summary.avgPercentage;
+  const notes = report.notesCompletion.summary.completionPercent;
+  const weights = [];
+  if (report.attendance.summary.totalSessions > 0) weights.push(att);
+  if (report.tests.summary.releasedCount > 0) weights.push(test);
+  if (report.notesCompletion.summary.totalAssigned > 0) weights.push(notes);
+  const composite = weights.length > 0 ? Math.round(weights.reduce((a, b) => a + b, 0) / weights.length) : 0;
+  if (weights.length === 0) {
+    return { label: "Active Member", bg: "#EDE9FE", color: "#5B21B6", border: "#C4B5FD" };
+  }
+  if (composite >= 80) {
+    return { label: "Excellent Standing", bg: "#DCFCE7", color: "#166534", border: "#86EFAC" };
+  }
+  if (composite >= 60) {
+    return { label: "Good Progress", bg: "#EDE9FE", color: "#5B21B6", border: "#C4B5FD" };
+  }
+  if (composite >= 40) {
+    return { label: "Steady Effort", bg: "#FEF3C7", color: "#92400E", border: "#FCD34D" };
+  }
+  return { label: "Needs Attention", bg: "#FEE2E2", color: "#991B1B", border: "#FCA5A5" };
+}
+function buildMonthlyReportChartSvgs(report) {
+  const primary = normalizeHexColor(report.institute?.branding?.primaryColor, "#7C4DEF");
+  const attSum = report.attendance.summary;
+  const attendanceDonutSvg = buildDonutChartSvg(
+    [
+      { label: "Present", value: attSum.presentCount, color: "#10B981" },
+      { label: "Absent", value: attSum.absentCount, color: "#EF4444" },
+      { label: "Flagged", value: attSum.flaggedCount, color: "#F59E0B" }
+    ],
+    `${attSum.attendancePercent}%`,
+    "ATTENDANCE"
+  );
+  const testSum = report.tests.summary;
+  const accuracyDonutSvg = buildDonutChartSvg(
+    [
+      { label: "Correct", value: testSum.totalCorrect, color: "#10B981" },
+      { label: "Incorrect", value: testSum.totalIncorrect, color: "#EF4444" },
+      { label: "Skipped", value: testSum.totalUnanswered, color: "#9CA3AF" }
+    ],
+    `${testSum.overallAccuracy}%`,
+    "ACCURACY"
+  );
+  const notesSum = report.notesCompletion.summary;
+  const notesDonutSvg = buildDonutChartSvg(
+    [
+      { label: "Completed", value: notesSum.completedCount, color: "#10B981" },
+      { label: "In Progress", value: notesSum.inProgressCount, color: "#F59E0B" },
+      { label: "Pending", value: notesSum.notStartedCount, color: "#CBD5E1" }
+    ],
+    `${notesSum.completionPercent}%`,
+    "NOTES DONE"
+  );
+  const testTrendSvg = buildTestTrendChartSvg(
+    report.tests.items,
+    testSum.avgPercentage,
+    primary
+  );
+  const weeklyActivitySvg = buildWeeklyActivityBarChartSvg(
+    report.activity.weeklyActiveDays,
+    primary
+  );
+  const subjectScoresSvg = buildHorizontalBarChartSvg(
+    report.tests.subjectStats.map((s) => ({
+      label: s.subject,
+      value: s.avgPercentage,
+      subtext: `${s.testCount} test${s.testCount === 1 ? "" : "s"}`,
+      color: primary
+    })),
+    primary,
+    "No subject test scores recorded this month"
+  );
+  const subjectAttendanceSvg = buildHorizontalBarChartSvg(
+    report.attendance.subjectStats.map((s) => ({
+      label: s.subject,
+      value: s.percentage,
+      subtext: `${s.present}/${s.total}`,
+      color: "#10B981"
+    })),
+    "#10B981",
+    "No subject attendance sessions recorded this month"
+  );
+  return {
+    attendanceDonutSvg,
+    accuracyDonutSvg,
+    notesDonutSvg,
+    testTrendSvg,
+    weeklyActivitySvg,
+    subjectScoresSvg,
+    subjectAttendanceSvg
+  };
+}
+function buildMonthlyReportDocumentHtml(report, opts = {}) {
+  const branding = report.institute?.branding || {};
+  const primary = normalizeHexColor(branding.primaryColor, "#7C4DEF");
+  const secondary = normalizeHexColor(branding.secondaryColor, "#6337D6");
+  const instituteDisplayName = branding.instituteName || report.institute?.name || "Institute";
+  const tagline = branding.tagline || "Academic Performance & Progress Report";
+  const svgs = buildMonthlyReportChartSvgs(report);
+  const renderChart = (key, alt, maxWidthPx) => {
+    const imgSrc = opts.chartImages?.[key];
+    if (imgSrc) {
+      return `<img src="${imgSrc}" alt="${escapeHtml(alt)}" style="display:block; width:100%; ${maxWidthPx ? `max-width:${maxWidthPx}px;` : ""} height:auto; margin:0 auto; border:0;" />`;
+    }
+    return `<div style="width:100%; ${maxWidthPx ? `max-width:${maxWidthPx}px;` : ""} margin:0 auto;">${svgs[key]}</div>`;
+  };
+  const logoSrc = opts.logoDataUrl ?? (opts.isPrintWindow ? branding.logoUrl : null);
+  const logoHtml = logoSrc ? `<img src="${escapeHtml(logoSrc)}" alt="${escapeHtml(instituteDisplayName)}" style="width:52px; height:52px; border-radius:12px; object-fit:contain; background:#FFFFFF; border:1px solid rgba(255,255,255,0.4); padding:3px;" />` : `<div style="width:52px; height:52px; border-radius:12px; background:rgba(255,255,255,0.2); border:1px solid rgba(255,255,255,0.4); color:#FFFFFF; display:flex; align-items:center; justify-content:center; font-size:22px; font-weight:800;">${escapeHtml(instituteDisplayName[0] || "I")}</div>`;
+  const standing = getStandingLabel(report);
+  const batchNames = report.student.batches.length > 0 ? report.student.batches.map((b) => b.name).join(", ") : "Not Assigned";
+  const attSum = report.attendance.summary;
+  const testSum = report.tests.summary;
+  const notesSum = report.notesCompletion.summary;
+  const act = report.activity;
+  const calendarGridHtml = buildMonthlyCalendarGridHtml(
+    report.period.year,
+    report.period.monthIndex,
+    report.attendance.dailyStatus || {},
+    new Set(act.activeDaysInMonth || []),
+    primary
+  );
+  const testRowsHtml = report.tests.items.length === 0 ? `<tr><td colspan="7" style="padding:14px; text-align:center; font-size:11px; color:#6B7280;">No tests attempted in ${escapeHtml(report.period.label)}.</td></tr>` : report.tests.items.map((t) => {
+    const pctBadgeBg = !t.resultsReleased ? "#F3F4F6" : Number(t.percentage || 0) >= 80 ? "#DCFCE7" : Number(t.percentage || 0) >= 60 ? "#EDE9FE" : Number(t.percentage || 0) >= 40 ? "#FEF3C7" : "#FEE2E2";
+    const pctBadgeColor = !t.resultsReleased ? "#4B5563" : Number(t.percentage || 0) >= 80 ? "#166534" : Number(t.percentage || 0) >= 60 ? "#5B21B6" : Number(t.percentage || 0) >= 40 ? "#92400E" : "#991B1B";
+    return `<tr style="border-bottom:1px solid #E5E7EB; page-break-inside:avoid; break-inside:avoid;">
+              <td style="padding:7px 8px; font-size:10.5px; color:#4B5563; white-space:nowrap;">${escapeHtml(t.date || "-")}</td>
+              <td style="padding:7px 8px; font-size:11px; font-weight:700; color:#111827;">${escapeHtml(t.examTitle)}</td>
+              <td style="padding:7px 8px; font-size:10.5px; color:#4B5563;">${escapeHtml(t.subject)}</td>
+              <td style="padding:7px 8px; font-size:10.5px; font-weight:600; color:#111827; text-align:center;">${t.resultsReleased ? `${t.marksObtained ?? 0} / ${t.totalMarks}` : "Pending"}</td>
+              <td style="padding:7px 8px; text-align:center;">
+                <span style="display:inline-block; padding:2px 7px; border-radius:9999px; background:${pctBadgeBg}; color:${pctBadgeColor}; font-size:10px; font-weight:800;">
+                  ${t.resultsReleased && t.percentage !== null ? `${t.percentage}%` : "Locked"}
+                </span>
+              </td>
+              <td style="padding:7px 8px; font-size:10px; color:#4B5563; text-align:center; white-space:nowrap;">${t.resultsReleased ? `<span style="color:#15803D; font-weight:700;">${t.correctCount ?? 0}</span> / <span style="color:#B91C1C; font-weight:700;">${t.incorrectCount ?? 0}</span> / <span>${t.unansweredCount ?? 0}</span>` : "-"}</td>
+              <td style="padding:7px 8px; font-size:10.5px; font-weight:700; color:${primary}; text-align:center;">${t.rank ? `#${t.rank}/${t.totalParticipants}` : "-"}</td>
+            </tr>`;
+  }).join("");
+  const weakTopicsHtml = report.tests.weakTopics.length > 0 ? `<div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:#FFFBEB; border:1px solid #FDE68A; page-break-inside:avoid;">
+          <div style="font-size:10.5px; font-weight:800; color:#92400E; margin-bottom:6px; text-transform:uppercase; letter-spacing:0.4px;">Priority Focus Areas (Weak Topics)</div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px;">
+            ${report.tests.weakTopics.map(
+    (wt) => `<span style="display:inline-block; padding:3px 9px; border-radius:9999px; background:#FEF3C7; border:1px solid #FCD34D; color:#92400E; font-size:10px; font-weight:700;">${escapeHtml(wt.topic)} (${wt.count})</span>`
+  ).join("")}
+          </div>
+        </div>` : "";
+  const noteItems = report.notesCompletion.items.slice(0, 40);
+  const noteRowsHtml = noteItems.length === 0 ? `<tr><td colspan="5" style="padding:14px; text-align:center; font-size:11px; color:#6B7280;">No study materials assigned for this period.</td></tr>` : noteItems.map((item) => {
+    const stBg = item.completionStatus === "completed" ? "#DCFCE7" : item.completionStatus === "in_progress" ? "#FEF3C7" : "#F3F4F6";
+    const stFg = item.completionStatus === "completed" ? "#166534" : item.completionStatus === "in_progress" ? "#92400E" : "#4B5563";
+    const stLabel = item.completionStatus === "completed" ? "Completed" : item.completionStatus === "in_progress" ? "In Progress" : "Not Started";
+    return `<tr style="border-bottom:1px solid #E5E7EB; page-break-inside:avoid; break-inside:avoid;">
+              <td style="padding:6px 8px; font-size:10.5px; font-weight:700; color:#111827;">${escapeHtml(item.title)}</td>
+              <td style="padding:6px 8px; font-size:10px; color:#4B5563;">${escapeHtml(item.subject)}</td>
+              <td style="padding:6px 8px; font-size:10px; color:#4B5563; text-transform:capitalize;">${escapeHtml(String(item.contentType || "note").replace("_", " "))}</td>
+              <td style="padding:6px 8px; text-align:center;">
+                <span style="display:inline-block; padding:2px 8px; border-radius:9999px; background:${stBg}; color:${stFg}; font-size:9.5px; font-weight:800;">${stLabel}</span>
+              </td>
+              <td style="padding:6px 8px; font-size:10px; color:#4B5563; text-align:right; white-space:nowrap;">${item.completedAt ? escapeHtml(new Date(item.completedAt).toLocaleDateString()) : "-"}</td>
+            </tr>`;
+  }).join("");
+  const extraNotesBanner = report.notesCompletion.items.length > 40 ? `<div style="font-size:10px; color:#6B7280; margin-top:6px; text-align:right;">Showing first 40 of ${report.notesCompletion.items.length} assigned items.</div>` : "";
+  const remarkText = (typeof opts.teacherRemark === "string" ? opts.teacherRemark : report.student.teacherRemark || "").trim() || "No additional teacher remark recorded for this month.";
+  const generatedDateStr = new Date(report.generatedAt || Date.now()).toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric"
+  });
+  const footerContacts = [
+    branding.address ? `Address: ${branding.address}` : "",
+    branding.contactEmail ? `Email: ${branding.contactEmail}` : "",
+    branding.whatsappNumber ? `WhatsApp: ${branding.whatsappNumber}` : ""
+  ].filter(Boolean).join("  \u2022  ");
+  return `
+    <div style="font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color:#111827; background:#FFFFFF; width:100%; max-width:730px; padding:8px; margin:0 auto; box-sizing:border-box;">
+      <!-- 1. INSTITUTE BRANDED HEADER -->
+      <div style="border-radius:14px; overflow:hidden; border:1px solid #E5E7EB; margin-bottom:14px; page-break-inside:avoid; break-inside:avoid;">
+        <div style="background:linear-gradient(135deg, ${primary}, ${secondary}); color:#FFFFFF; padding:16px 20px; display:flex; justify-content:space-between; align-items:center; gap:14px;">
+          <div style="display:flex; align-items:center; gap:12px; min-width:0;">
+            ${logoHtml}
+            <div style="min-width:0;">
+              <div style="font-size:19px; font-weight:800; line-height:1.2; color:#FFFFFF;">${escapeHtml(instituteDisplayName)}</div>
+              <div style="font-size:11px; color:rgba(255,255,255,0.9); margin-top:2px;">${escapeHtml(tagline)}</div>
+            </div>
+          </div>
+          <div style="text-align:right; flex-shrink:0;">
+            <div style="display:inline-block; background:rgba(255,255,255,0.2); border:1px solid rgba(255,255,255,0.35); color:#FFFFFF; font-size:9.5px; font-weight:800; padding:3px 9px; border-radius:9999px; letter-spacing:0.6px; text-transform:uppercase;">
+              Monthly Performance Report
+            </div>
+            <div style="font-size:15px; font-weight:800; margin-top:5px; color:#FFFFFF;">${escapeHtml(report.period.label)}</div>
+            <div style="font-size:9.5px; color:rgba(255,255,255,0.85);">Generated: ${escapeHtml(generatedDateStr)}</div>
+          </div>
+        </div>
+
+        <!-- 2. STUDENT PROFILE BANNER -->
+        <div style="background:#FAFAFC; padding:12px 20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-top:1px solid #E5E7EB;">
+          <div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:16px; font-weight:800; color:#111827;">${escapeHtml(report.student.name)}</span>
+              <span style="font-family:monospace; font-size:10.5px; font-weight:700; padding:2px 8px; border-radius:6px; background:#EDE9FE; color:${secondary};">${escapeHtml(report.student.loginId)}</span>
+              ${report.student.rollNumber ? `<span style="font-size:10.5px; font-weight:700; padding:2px 8px; border-radius:6px; background:#F3F4F6; color:#374151;">Roll: ${escapeHtml(report.student.rollNumber)}</span>` : ""}
+            </div>
+            <div style="font-size:11px; color:#4B5563; margin-top:4px;">
+              <strong>Batch:</strong> ${escapeHtml(batchNames)}
+              ${report.student.email ? ` &nbsp;\u2022&nbsp; <strong>Email:</strong> ${escapeHtml(report.student.email)}` : ""}
+              ${report.student.phone ? ` &nbsp;\u2022&nbsp; <strong>Phone:</strong> ${escapeHtml(report.student.phone)}` : ""}
+            </div>
+          </div>
+          <div style="padding:5px 12px; border-radius:9999px; background:${standing.bg}; color:${standing.color}; border:1px solid ${standing.border}; font-size:10.5px; font-weight:800;">
+            ${escapeHtml(standing.label)}
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. 4 KPI SUMMARY CARDS -->
+      <table style="width:100%; border-collapse:separate; border-spacing:8px 0; margin:0 -8px 14px -8px; table-layout:fixed; page-break-inside:avoid; break-inside:avoid;">
+        <tr>
+          <td style="width:25%; vertical-align:top; padding:12px; border-radius:12px; background:#ECFDF5; border:1px solid #A7F3D0;">
+            <div style="font-size:9.5px; font-weight:800; color:#047857; text-transform:uppercase;">Attendance</div>
+            <div style="font-size:22px; font-weight:900; color:#065F46; margin-top:2px;">${attSum.attendancePercent}%</div>
+            <div style="font-size:10px; color:#047857; margin-top:2px;">${attSum.presentCount} of ${attSum.totalSessions} classes</div>
+          </td>
+          <td style="width:25%; vertical-align:top; padding:12px; border-radius:12px; background:#F5F3FF; border:1px solid #DDD6FE;">
+            <div style="font-size:9.5px; font-weight:800; color:${secondary}; text-transform:uppercase;">Avg Test Score</div>
+            <div style="font-size:22px; font-weight:900; color:${primary}; margin-top:2px;">${testSum.avgPercentage}%</div>
+            <div style="font-size:10px; color:#4C1D95; margin-top:2px;">${testSum.totalTests} tests \u2022 Best ${testSum.bestPercentage}%</div>
+          </td>
+          <td style="width:25%; vertical-align:top; padding:12px; border-radius:12px; background:#EFF6FF; border:1px solid #BFDBFE;">
+            <div style="font-size:9.5px; font-weight:800; color:#1D4ED8; text-transform:uppercase;">Notes Complete</div>
+            <div style="font-size:22px; font-weight:900; color:#1E40AF; margin-top:2px;">${notesSum.completionPercent}%</div>
+            <div style="font-size:10px; color:#1D4ED8; margin-top:2px;">${notesSum.completedCount} of ${notesSum.totalAssigned} assigned</div>
+          </td>
+          <td style="width:25%; vertical-align:top; padding:12px; border-radius:12px; background:#FFFBEB; border:1px solid #FDE68A;">
+            <div style="font-size:9.5px; font-weight:800; color:#B45309; text-transform:uppercase;">Portal Activity</div>
+            <div style="font-size:22px; font-weight:900; color:#92400E; margin-top:2px;">${act.activeDaysCountInMonth}d</div>
+            <div style="font-size:10px; color:#B45309; margin-top:2px;">${formatDurationMinutes(act.avgDailyPortalMinutes)} avg/day \u2022 ${act.totalXpMonth} XP</div>
+          </td>
+        </tr>
+      </table>
+
+      <!-- 4. THREE PIE / DONUT CHARTS -->
+      <table style="width:100%; border-collapse:separate; border-spacing:8px 0; margin:0 -8px 14px -8px; table-layout:fixed; page-break-inside:avoid; break-inside:avoid;">
+        <tr>
+          <td style="width:33.33%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF; text-align:center;">
+            <div style="font-size:11px; font-weight:800; color:#111827; margin-bottom:6px;">Attendance Breakdown</div>
+            ${renderChart("attendanceDonutSvg", "Attendance Pie Chart", 142)}
+            <div style="margin-top:6px; font-size:9.5px; color:#4B5563; line-height:1.5;">
+              <span style="margin-right:6px;"><strong style="color:#10B981;">\u25CF</strong> Present (${attSum.presentCount})</span>
+              <span style="margin-right:6px;"><strong style="color:#EF4444;">\u25CF</strong> Absent (${attSum.absentCount})</span>
+              ${attSum.flaggedCount > 0 ? `<span><strong style="color:#F59E0B;">\u25CF</strong> Flagged (${attSum.flaggedCount})</span>` : ""}
+            </div>
+          </td>
+
+          <td style="width:33.33%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF; text-align:center;">
+            <div style="font-size:11px; font-weight:800; color:#111827; margin-bottom:6px;">Question Accuracy</div>
+            ${renderChart("accuracyDonutSvg", "Accuracy Pie Chart", 142)}
+            <div style="margin-top:6px; font-size:9.5px; color:#4B5563; line-height:1.5;">
+              <span style="margin-right:6px;"><strong style="color:#10B981;">\u25CF</strong> Correct (${testSum.totalCorrect})</span>
+              <span style="margin-right:6px;"><strong style="color:#EF4444;">\u25CF</strong> Wrong (${testSum.totalIncorrect})</span>
+              <span><strong style="color:#9CA3AF;">\u25CF</strong> Skip (${testSum.totalUnanswered})</span>
+            </div>
+          </td>
+
+          <td style="width:33.33%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF; text-align:center;">
+            <div style="font-size:11px; font-weight:800; color:#111827; margin-bottom:6px;">Notes Completion</div>
+            ${renderChart("notesDonutSvg", "Notes Completion Pie Chart", 142)}
+            <div style="margin-top:6px; font-size:9.5px; color:#4B5563; line-height:1.5;">
+              <span style="margin-right:6px;"><strong style="color:#10B981;">\u25CF</strong> Done (${notesSum.completedCount})</span>
+              <span style="margin-right:6px;"><strong style="color:#F59E0B;">\u25CF</strong> Active (${notesSum.inProgressCount})</span>
+              <span><strong style="color:#94A3B8;">\u25CF</strong> Pending (${notesSum.notStartedCount})</span>
+            </div>
+          </td>
+        </tr>
+      </table>
+
+      <!-- 5. TEST SCORE TREND & WEEKLY ACTIVITY CHARTS -->
+      <table style="width:100%; border-collapse:separate; border-spacing:8px 0; margin:0 -8px 14px -8px; table-layout:fixed; page-break-inside:avoid; break-inside:avoid;">
+        <tr>
+          <td style="width:57%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <span style="font-size:11.5px; font-weight:800; color:#111827;">Monthly Test Score Trend</span>
+              <span style="font-size:9.5px; font-weight:700; color:${primary};">${testSum.releasedCount} Evaluated</span>
+            </div>
+            ${renderChart("testTrendSvg", "Monthly Test Score Trend")}
+          </td>
+
+          <td style="width:43%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <span style="font-size:11.5px; font-weight:800; color:#111827;">Weekly Portal Activity</span>
+              <span style="font-size:9.5px; font-weight:700; color:#6B7280;">Total: ${formatDurationMinutes(act.estimatedMonthPortalMinutes)} est.</span>
+            </div>
+            ${renderChart("weeklyActivitySvg", "Weekly Portal Activity")}
+          </td>
+        </tr>
+      </table>
+
+      <!-- 6. SUBJECT-WISE ANALYTICS -->
+      <table style="width:100%; border-collapse:separate; border-spacing:8px 0; margin:0 -8px 14px -8px; table-layout:fixed; page-break-inside:avoid; break-inside:avoid;">
+        <tr>
+          <td style="width:50%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF;">
+            <div style="font-size:11.5px; font-weight:800; color:#111827; margin-bottom:6px;">Subject-Wise Test Performance</div>
+            ${renderChart("subjectScoresSvg", "Subject Test Performance")}
+          </td>
+          <td style="width:50%; vertical-align:top; border:1px solid #E5E7EB; border-radius:12px; padding:12px; background:#FFFFFF;">
+            <div style="font-size:11.5px; font-weight:800; color:#111827; margin-bottom:6px;">Subject-Wise Attendance %</div>
+            ${renderChart("subjectAttendanceSvg", "Subject Attendance")}
+          </td>
+        </tr>
+      </table>
+
+      <!-- 7. MONTHLY ATTENDANCE CALENDAR GRID -->
+      <div style="border:1px solid #E5E7EB; border-radius:12px; padding:14px; background:#FFFFFF; margin-bottom:14px; page-break-inside:avoid; break-inside:avoid;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <span style="font-size:12px; font-weight:800; color:#111827;">Attendance &amp; Activity Calendar \u2014 ${escapeHtml(report.period.label)}</span>
+          <span style="font-size:10px; font-weight:700; color:#4B5563;">${act.activeDaysCountInMonth} Active Portal Day(s)</span>
+        </div>
+        ${calendarGridHtml}
+      </div>
+
+      <!-- 8. MONTHLY TESTS BREAKDOWN TABLE -->
+      <div style="border:1px solid #E5E7EB; border-radius:12px; padding:14px; background:#FFFFFF; margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <span style="font-size:12px; font-weight:800; color:#111827;">Monthly Test Scorecard Summary</span>
+          <span style="font-size:10px; font-weight:700; color:${primary};">${testSum.totalTests} Test(s) \u2022 ${testSum.totalExamMinutes}m Exam Time</span>
+        </div>
+        <table style="width:100%; border-collapse:collapse;">
+          <thead>
+            <tr style="background:#F9FAFB; border-bottom:1px solid #E5E7EB;">
+              <th style="padding:7px 8px; text-align:left; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Date</th>
+              <th style="padding:7px 8px; text-align:left; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Test Title</th>
+              <th style="padding:7px 8px; text-align:left; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Subject</th>
+              <th style="padding:7px 8px; text-align:center; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Marks</th>
+              <th style="padding:7px 8px; text-align:center; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Score %</th>
+              <th style="padding:7px 8px; text-align:center; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">C / W / U</th>
+              <th style="padding:7px 8px; text-align:center; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Rank</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${testRowsHtml}
+          </tbody>
+        </table>
+        ${weakTopicsHtml}
+      </div>
+
+      <!-- 9. NOTES & STUDY MATERIAL COMPLETION TABLE -->
+      <div style="border:1px solid #E5E7EB; border-radius:12px; padding:14px; background:#FFFFFF; margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <span style="font-size:12px; font-weight:800; color:#111827;">Notes &amp; Study Material Completion</span>
+          <span style="font-size:10px; font-weight:700; color:#1D4ED8;">${notesSum.completedCount}/${notesSum.totalAssigned} Completed (${notesSum.completedThisMonthCount} this month)</span>
+        </div>
+        <table style="width:100%; border-collapse:collapse;">
+          <thead>
+            <tr style="background:#F9FAFB; border-bottom:1px solid #E5E7EB;">
+              <th style="padding:6px 8px; text-align:left; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Material Title</th>
+              <th style="padding:6px 8px; text-align:left; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Subject</th>
+              <th style="padding:6px 8px; text-align:left; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Type</th>
+              <th style="padding:6px 8px; text-align:center; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Status</th>
+              <th style="padding:6px 8px; text-align:right; font-size:9.5px; font-weight:800; color:#6B7280; text-transform:uppercase;">Completed On</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${noteRowsHtml}
+          </tbody>
+        </table>
+        ${extraNotesBanner}
+      </div>
+
+      <!-- 10. TEACHER REMARK & SIGN-OFF CARD -->
+      <div style="border:1px solid #E5E7EB; border-radius:12px; padding:14px 16px; background:#FAFAFC; margin-bottom:14px; page-break-inside:avoid; break-inside:avoid;">
+        <div style="font-size:11.5px; font-weight:800; color:${secondary}; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:6px;">
+          Teacher / Faculty Remark
+        </div>
+        <div style="font-size:11.5px; line-height:1.55; color:#1F2937; white-space:pre-wrap; background:#FFFFFF; border:1px solid #E5E7EB; border-radius:8px; padding:10px 12px;">
+          ${escapeHtml(remarkText)}
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:flex-end; margin-top:18px; padding-top:10px;">
+          <div style="font-size:10px; color:#6B7280;">
+            Verified Digital Monthly Report \u2022 ${escapeHtml(report.period.label)}
+          </div>
+          <div style="text-align:center; min-width:170px;">
+            <div style="border-top:1px solid #9CA3AF; padding-top:4px; font-size:10px; font-weight:700; color:#374151;">
+              Faculty / Authorized Signatory
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 11. BRANDED FOOTER -->
+      <div style="border-top:2px solid ${primary}; padding-top:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:9.5px; color:#6B7280;">
+        <div>
+          <strong style="color:#111827;">${escapeHtml(instituteDisplayName)}</strong>
+          ${footerContacts ? ` &nbsp;|&nbsp; ${escapeHtml(footerContacts)}` : ""}
+        </div>
+        ${report.institute?.removeWatermark ? "" : `<div style="font-weight:700; color:${primary};">Powered by EliteLearnX</div>`}
+      </div>
+    </div>
+  `;
+}
+function buildMonthlyReportStandaloneHtmlPage(report, opts = {}) {
+  const bodyHtml = buildMonthlyReportDocumentHtml(report, {
+    teacherRemark: opts.teacherRemark,
+    isPrintWindow: true
+  });
+  return `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Monthly Report - ${escapeHtml(report.student.name)} (${escapeHtml(report.period.label)})</title>
+    <style>
+      @page {
+        size: A4;
+        margin: 8mm;
+      }
+      * {
+        box-sizing: border-box;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+        background: #FFFFFF;
+        color: #111827;
+        margin: 0;
+        padding: 0;
+      }
+    </style>
+  </head>
+  <body>
+    ${bodyHtml}
+  </body>
+</html>`;
+}
+
+// src/institute/notifications/serverPdfRenderer.ts
+var MONTHLY_REPORTS_BUCKET = "institute-monthly-reports";
+var LOCAL_CHROME_CANDIDATES = [
+  process.env.CHROME_EXECUTABLE_PATH || "",
+  process.env.PUPPETEER_EXECUTABLE_PATH || "",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"
+].filter(Boolean);
+function findLocalChromeExecutable() {
+  for (const p of LOCAL_CHROME_CANDIDATES) {
+    try {
+      if (p && import_fs4.default.existsSync(p)) return p;
+    } catch (_) {
+    }
+  }
+  return void 0;
+}
+function detectPdfEngineReadiness() {
+  if (process.env.VERCEL) {
+    return { ready: true, mode: "vercel-chromium" };
+  }
+  const localPath = findLocalChromeExecutable();
+  if (localPath) {
+    return { ready: true, mode: "local-chrome", executablePath: localPath };
+  }
+  return { ready: false, mode: "unavailable" };
+}
+function getDefaultChromiumPackUrl() {
+  if (process.env.CHROMIUM_PACK_URL) return process.env.CHROMIUM_PACK_URL;
+  const arch = process.arch === "arm64" ? "arm64" : "x64";
+  return `https://github.com/Sparticuz/chromium/releases/download/v143.0.4/chromium-v143.0.4-pack.${arch}.tar`;
+}
+async function withPdfBrowser(fn) {
+  const puppeteer = await import("puppeteer-core");
+  let browser = null;
+  if (process.env.VERCEL) {
+    const chromiumMod = await import("@sparticuz/chromium-min");
+    const chromium = chromiumMod.default;
+    chromium.setGraphicsMode = false;
+    const executablePath = await chromium.executablePath(getDefaultChromiumPackUrl());
+    const args = await puppeteer.default.defaultArgs({
+      args: chromium.args,
+      headless: "shell"
+    });
+    browser = await puppeteer.default.launch({
+      args,
+      defaultViewport: { width: 1200, height: 1600, deviceScaleFactor: 1 },
+      executablePath,
+      headless: "shell"
+    });
+  } else {
+    const executablePath = findLocalChromeExecutable();
+    if (!executablePath) {
+      throw new Error(
+        "Local Chrome/Chromium executable not found. Set CHROME_EXECUTABLE_PATH or deploy on Vercel with @sparticuz/chromium-min."
+      );
+    }
+    browser = await puppeteer.default.launch({
+      executablePath,
+      headless: true,
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu"
+      ],
+      defaultViewport: { width: 1200, height: 1600, deviceScaleFactor: 1 }
+    });
+  }
+  try {
+    const renderHtmlToPdf = async (html) => {
+      const page = await browser.newPage();
+      try {
+        await page.setContent(html, { waitUntil: "networkidle0", timeout: 25e3 }).catch(async () => {
+          await page.setContent(html, { waitUntil: "load", timeout: 15e3 });
+        });
+        const pdfUint8 = await page.pdf({
+          format: "A4",
+          printBackground: true,
+          preferCSSPageSize: true,
+          margin: { top: "8mm", right: "8mm", bottom: "8mm", left: "8mm" }
+        });
+        return Buffer.from(pdfUint8);
+      } finally {
+        await page.close().catch(() => {
+        });
+      }
+    };
+    return await fn(renderHtmlToPdf);
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {
+      });
+    }
+  }
+}
+async function ensureMonthlyReportsBucketExists(adminClient) {
+  if (!adminClient?.storage) return;
+  try {
+    const { data, error } = await adminClient.storage.getBucket(MONTHLY_REPORTS_BUCKET);
+    if (!error && data) return;
+    await adminClient.storage.createBucket(MONTHLY_REPORTS_BUCKET, {
+      public: false,
+      fileSizeLimit: 15 * 1024 * 1024,
+      allowedMimeTypes: ["application/pdf"]
+    });
+  } catch (_) {
+  }
+}
+async function renderAndCacheMonthlyReportPdf(report, opts = {}) {
+  const html = buildMonthlyReportStandaloneHtmlPage(report, {
+    teacherRemark: opts.teacherRemark ?? report.student.teacherRemark
+  });
+  const pdfBuffer = opts.renderHtmlToPdf ? await opts.renderHtmlToPdf(html) : await withPdfBrowser((render) => render(html));
+  const safeStudent = (report.student.name || "Student").replace(/[^a-zA-Z0-9_-]+/g, "_");
+  const fileName = `Monthly_Report_${safeStudent}_${report.period.month}.pdf`;
+  const storagePath = `${report.institute.id}/${report.period.month}/${report.student.id}.pdf`;
+  let signedUrl = null;
+  if (USE_SUPABASE) {
+    const adminClient = getSupabaseAdmin();
+    if (adminClient?.storage) {
+      await ensureMonthlyReportsBucketExists(adminClient);
+      const { error: upErr } = await adminClient.storage.from(MONTHLY_REPORTS_BUCKET).upload(storagePath, pdfBuffer, {
+        contentType: "application/pdf",
+        upsert: true
+      });
+      if (!upErr) {
+        const { data: signedData } = await adminClient.storage.from(MONTHLY_REPORTS_BUCKET).createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+        signedUrl = signedData?.signedUrl || null;
+      } else {
+        console.warn("[ServerPdfRenderer] Supabase storage upload warning:", upErr.message);
+      }
+    }
+  } else if (process.env.DISABLE_LOCAL_DISK_DB !== "true") {
+    try {
+      const localDir = import_path4.default.join(process.cwd(), "data", "monthly_reports", report.institute.id, report.period.month);
+      import_fs4.default.mkdirSync(localDir, { recursive: true });
+      const localFile = import_path4.default.join(localDir, `${report.student.id}.pdf`);
+      import_fs4.default.writeFileSync(localFile, pdfBuffer);
+    } catch (_) {
+    }
+  }
+  return {
+    pdfBuffer,
+    fileName,
+    storagePath,
+    signedUrl
+  };
+}
+
+// src/institute/notifications/emailProvider.ts
+function isEmailProviderConfigured() {
+  return Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim().length > 10);
+}
+function isValidEmailAddress(email) {
+  if (!email || typeof email !== "string") return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+}
+async function sendParentEmail(params) {
+  const to = String(params.to || "").trim();
+  if (!isValidEmailAddress(to)) {
+    return { ok: false, error: "Invalid parent email address." };
+  }
+  const apiKey = (process.env.RESEND_API_KEY || "").trim();
+  if (!apiKey) {
+    return {
+      ok: true,
+      simulated: true,
+      messageId: `sim-email-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    };
+  }
+  const baseFrom = (process.env.RESEND_FROM_EMAIL || "reports@elitelearnx.com").trim();
+  const cleanFromName = String(params.fromName || "EliteLearnX Reports").replace(/[<>"]/g, "").trim();
+  const fromField = baseFrom.includes("<") ? baseFrom : `${cleanFromName} <${baseFrom}>`;
+  const payload = {
+    from: fromField,
+    to: [to],
+    subject: params.subject,
+    html: params.html
+  };
+  if (params.replyTo && isValidEmailAddress(params.replyTo)) {
+    payload.reply_to = params.replyTo.trim();
+  }
+  if (Array.isArray(params.attachments) && params.attachments.length > 0) {
+    payload.attachments = params.attachments.map((att) => ({
+      filename: att.filename,
+      content: Buffer.isBuffer(att.content) ? att.content.toString("base64") : att.content
+    }));
+  }
+  try {
+    const resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        error: data?.message || data?.error || `Email API HTTP ${resp.status}`
+      };
+    }
+    return {
+      ok: true,
+      simulated: false,
+      messageId: data?.id || `email-${Date.now()}`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || "Failed to send email."
+    };
+  }
+}
+function wrapBrandedEmailShell(institute, badge, title, bodyHtml) {
+  const primary = normalizeHexColor(institute.branding?.primaryColor, "#7C4DEF");
+  const instName = institute.branding?.instituteName || institute.name || "Institute";
+  const contactLine = [institute.branding?.contactEmail || institute.contactEmail, institute.branding?.whatsappNumber].filter(Boolean).join(" \u2022 ");
+  return `<!DOCTYPE html>
+<html>
+<body style="margin:0; padding:24px 12px; background:#F5F2EC; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color:#171613;">
+  <div style="max-width:600px; margin:0 auto; background:#FFFFFF; border:1px solid #E5DACE; border-radius:18px; overflow:hidden;">
+    <div style="background:${primary}; padding:18px 24px; color:#FFFFFF;">
+      <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; opacity:0.9;">${escapeHtml(badge)}</div>
+      <div style="font-size:19px; font-weight:800; margin-top:3px;">${escapeHtml(instName)}</div>
+      <div style="font-size:13px; margin-top:4px; opacity:0.95;">${escapeHtml(title)}</div>
+    </div>
+    <div style="padding:22px 24px; font-size:13.5px; line-height:1.6; color:#2D2A24;">
+      ${bodyHtml}
+    </div>
+    <div style="padding:14px 24px; background:#FAF7F2; border-top:1px solid #EDE6DC; font-size:11.5px; color:#6B665D; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+      <span><strong>${escapeHtml(instName)}</strong>${contactLine ? ` \u2014 ${escapeHtml(contactLine)}` : ""}</span>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+function buildDailyDigestEmailHtml(opts) {
+  const { institute, studentName, parentName, dateIst, attendanceLines, testLines } = opts;
+  const greeting = parentName ? `Dear ${escapeHtml(parentName)},` : "Dear Parent/Guardian,";
+  const attHtml = attendanceLines.length === 0 ? `<p style="color:#6B665D; font-size:12.5px; margin:6px 0;">No attendance sessions recorded today.</p>` : `<table style="width:100%; border-collapse:collapse; margin-top:8px;">
+          ${attendanceLines.map((a) => {
+    const isPresent = a.status === "present";
+    const isFlagged = a.status === "flagged";
+    const pillBg = isPresent ? "#DCFCE7" : isFlagged ? "#FEF3C7" : "#FEE2E2";
+    const pillFg = isPresent ? "#166534" : isFlagged ? "#92400E" : "#991B1B";
+    return `<tr style="border-bottom:1px solid #F0EAE0;">
+                <td style="padding:8px 4px; font-size:12.5px;"><strong>${escapeHtml(a.subject)}</strong> <span style="color:#78716C;">(${escapeHtml(a.batchName)} \u2022 ${escapeHtml(a.timeLabel)})</span></td>
+                <td style="padding:8px 4px; text-align:right;"><span style="display:inline-block; padding:2px 9px; border-radius:9999px; background:${pillBg}; color:${pillFg}; font-size:11px; font-weight:700; text-transform:uppercase;">${escapeHtml(a.status)}</span></td>
+              </tr>`;
+  }).join("")}
+        </table>`;
+  const testsHtml = testLines.length === 0 ? "" : `<div style="margin-top:18px;">
+          <div style="font-size:12px; font-weight:800; text-transform:uppercase; color:#6B665D; letter-spacing:0.4px;">Today's Test Results</div>
+          <table style="width:100%; border-collapse:collapse; margin-top:8px;">
+            ${testLines.map(
+    (t) => `<tr style="border-bottom:1px solid #F0EAE0;">
+                  <td style="padding:8px 4px; font-size:12.5px;"><strong>${escapeHtml(t.title)}</strong> <span style="color:#78716C;">(${escapeHtml(t.subject)})</span></td>
+                  <td style="padding:8px 4px; text-align:right; font-size:12.5px; font-weight:700;">${escapeHtml(t.marksText)} (${t.percentage}%)</td>
+                </tr>`
+  ).join("")}
+          </table>
+        </div>`;
+  return wrapBrandedEmailShell(
+    institute,
+    `Daily Update \u2022 ${dateIst}`,
+    `Daily Summary for ${studentName}`,
+    `
+      <p style="margin:0 0 12px 0;">${greeting}</p>
+      <p style="margin:0 0 16px 0;">Here is <strong>${escapeHtml(studentName)}</strong>'s daily academic &amp; attendance update for <strong>${escapeHtml(dateIst)}</strong>.</p>
+      <div style="font-size:12px; font-weight:800; text-transform:uppercase; color:#6B665D; letter-spacing:0.4px;">Attendance Summary</div>
+      ${attHtml}
+      ${testsHtml}
+    `
+  );
+}
+function buildInstantAbsentEmailHtml(opts) {
+  const greeting = opts.parentName ? `Dear ${escapeHtml(opts.parentName)},` : "Dear Parent/Guardian,";
+  return wrapBrandedEmailShell(
+    opts.institute,
+    "Instant Attendance Alert",
+    `Absent Notification \u2022 ${opts.studentName}`,
+    `
+      <p style="margin:0 0 12px 0;">${greeting}</p>
+      <div style="padding:14px 16px; border-radius:12px; background:#FEF2F2; border:1px solid #FECACA; color:#991B1B; margin-bottom:14px;">
+        <strong>${escapeHtml(opts.studentName)}</strong> was marked <strong>ABSENT</strong> in today's class session.
+      </div>
+      <table style="width:100%; border-collapse:collapse; font-size:13px;">
+        <tr><td style="padding:5px 0; color:#6B665D;">Subject:</td><td style="padding:5px 0; font-weight:700;">${escapeHtml(opts.subject)}</td></tr>
+        <tr><td style="padding:5px 0; color:#6B665D;">Batch:</td><td style="padding:5px 0; font-weight:700;">${escapeHtml(opts.batchName)}</td></tr>
+        <tr><td style="padding:5px 0; color:#6B665D;">Faculty:</td><td style="padding:5px 0; font-weight:700;">${escapeHtml(opts.teacherName)}</td></tr>
+        <tr><td style="padding:5px 0; color:#6B665D;">Date &amp; Time:</td><td style="padding:5px 0; font-weight:700;">${escapeHtml(opts.dateIst)} \u2022 ${escapeHtml(opts.timeLabel)}</td></tr>
+      </table>
+      <p style="margin:14px 0 0 0; font-size:12.5px; color:#6B665D;">Please contact the institute office if this absence was pre-informed.</p>
+    `
+  );
+}
+function buildTestReportEmailHtml(opts) {
+  const greeting = opts.parentName ? `Dear ${escapeHtml(opts.parentName)},` : "Dear Parent/Guardian,";
+  const weakHtml = Array.isArray(opts.weakTopics) && opts.weakTopics.length > 0 ? `<p style="margin:12px 0 0 0; font-size:12.5px;"><strong>Focus Areas:</strong> ${escapeHtml(opts.weakTopics.slice(0, 5).join(", "))}</p>` : "";
+  return wrapBrandedEmailShell(
+    opts.institute,
+    "Test Scorecard Released",
+    `${opts.examTitle} \u2014 ${opts.studentName}`,
+    `
+      <p style="margin:0 0 12px 0;">${greeting}</p>
+      <p style="margin:0 0 14px 0;">Test results for <strong>${escapeHtml(opts.studentName)}</strong> have been published:</p>
+      <div style="padding:14px 16px; border-radius:12px; background:#FAF7F2; border:1px solid #E5DACE;">
+        <div style="font-size:15px; font-weight:800; color:#171613;">${escapeHtml(opts.examTitle)} (${escapeHtml(opts.subject)})</div>
+        <div style="font-size:24px; font-weight:900; margin:6px 0; color:#171613;">${opts.percentage}% <span style="font-size:13px; font-weight:600; color:#6B665D;">(${opts.marksObtained}/${opts.totalMarks} Marks)</span></div>
+        <div style="font-size:12.5px; color:#4A4741;">
+          Correct: <strong style="color:#15803D;">${opts.correctCount}</strong> &nbsp;\u2022&nbsp;
+          Wrong: <strong style="color:#B91C1C;">${opts.incorrectCount}</strong> &nbsp;\u2022&nbsp;
+          Skipped: <strong>${opts.unansweredCount}</strong>
+          ${opts.rank ? ` &nbsp;\u2022&nbsp; Batch Rank: <strong>#${opts.rank}/${opts.totalParticipants || "-"}</strong>` : ""}
+        </div>
+      </div>
+      ${weakHtml}
+    `
+  );
+}
+function buildMonthlyPdfCoverEmailHtml(institute, report, parentName) {
+  const greeting = parentName ? `Dear ${escapeHtml(parentName)},` : "Dear Parent/Guardian,";
+  return wrapBrandedEmailShell(
+    institute,
+    `Monthly Progress PDF \u2022 ${report.period.label}`,
+    `${report.student.name}'s Monthly Report Card`,
+    `
+      <p style="margin:0 0 12px 0;">${greeting}</p>
+      <p style="margin:0 0 14px 0;">Please find attached the official <strong>${escapeHtml(report.period.label)} Monthly Performance Report PDF</strong> for <strong>${escapeHtml(report.student.name)}</strong>.</p>
+      <table style="width:100%; border-collapse:separate; border-spacing:8px 0; margin:0 -8px 14px -8px;">
+        <tr>
+          <td style="padding:12px; border-radius:12px; background:#ECFDF5; border:1px solid #A7F3D0; text-align:center;">
+            <div style="font-size:10px; font-weight:800; color:#047857; text-transform:uppercase;">Attendance</div>
+            <div style="font-size:20px; font-weight:900; color:#065F46;">${report.attendance.summary.attendancePercent}%</div>
+          </td>
+          <td style="padding:12px; border-radius:12px; background:#F5F3FF; border:1px solid #DDD6FE; text-align:center;">
+            <div style="font-size:10px; font-weight:800; color:#5B21B6; text-transform:uppercase;">Avg Test Score</div>
+            <div style="font-size:20px; font-weight:900; color:#4C1D95;">${report.tests.summary.avgPercentage}%</div>
+          </td>
+          <td style="padding:12px; border-radius:12px; background:#EFF6FF; border:1px solid #BFDBFE; text-align:center;">
+            <div style="font-size:10px; font-weight:800; color:#1D4ED8; text-transform:uppercase;">Notes Done</div>
+            <div style="font-size:20px; font-weight:900; color:#1E40AF;">${report.notesCompletion.summary.completionPercent}%</div>
+          </td>
+        </tr>
+      </table>
+      ${report.student.teacherRemark ? `<div style="padding:12px 14px; border-radius:10px; background:#FAF7F2; border:1px solid #E5DACE; font-size:12.5px;"><strong>Teacher Remark:</strong> ${escapeHtml(report.student.teacherRemark)}</div>` : ""}
+      <p style="margin:14px 0 0 0; font-size:12px; color:#6B665D;">Full attendance calendar, test scorecard breakdown, subject analytics &amp; faculty sign-off are included in the attached A4 PDF.</p>
+    `
+  );
+}
+
+// src/institute/notifications/whatsappProvider.ts
+function normalizeIndianWhatsAppPhone(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const digits = raw.replace(/[^\d]/g, "");
+  if (!digits) return null;
+  const trimmed = digits.startsWith("00") ? digits.slice(2) : digits;
+  if (trimmed.length === 10 && /^[6-9]\d{9}$/.test(trimmed)) {
+    return `91${trimmed}`;
+  }
+  if (trimmed.length === 11 && trimmed.startsWith("0") && /^0[6-9]\d{9}$/.test(trimmed)) {
+    return `91${trimmed.slice(1)}`;
+  }
+  if (trimmed.length >= 11 && trimmed.length <= 15) {
+    return trimmed;
+  }
+  return null;
+}
+function resolveWhatsAppCredentials(settings) {
+  const byokPhoneId = String(settings?.whatsappByok?.phoneNumberId || "").trim();
+  const byokToken = String(settings?.whatsappByok?.accessToken || "").trim();
+  if (byokPhoneId && byokToken) {
+    return { configured: true, phoneNumberId: byokPhoneId, accessToken: byokToken, source: "byok" };
+  }
+  const envPhoneId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+  const envToken = String(process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
+  if (envPhoneId && envToken) {
+    return { configured: true, phoneNumberId: envPhoneId, accessToken: envToken, source: "platform_env" };
+  }
+  return { configured: false, phoneNumberId: "", accessToken: "", source: "none" };
+}
+async function sendParentWhatsApp(params) {
+  const normalizedPhone = normalizeIndianWhatsAppPhone(params.toPhoneRaw);
+  if (!normalizedPhone) {
+    return { ok: false, error: "Invalid or missing parent WhatsApp mobile number." };
+  }
+  const creds = resolveWhatsAppCredentials(params.settings);
+  if (!creds.configured) {
+    return {
+      ok: true,
+      simulated: true,
+      recipient: normalizedPhone,
+      messageId: `sim-wa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    };
+  }
+  const templateName = String(params.templateName || "").trim();
+  const languageCode = String(params.templateLanguage || params.settings?.whatsappByok?.languageCode || "en").trim() || "en";
+  const body = {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: normalizedPhone
+  };
+  if (templateName) {
+    const components = [];
+    if (params.documentUrl) {
+      components.push({
+        type: "header",
+        parameters: [
+          {
+            type: "document",
+            document: {
+              link: params.documentUrl,
+              filename: params.documentFilename || "Monthly_Report.pdf"
+            }
+          }
+        ]
+      });
+    }
+    if (Array.isArray(params.templateBodyParams) && params.templateBodyParams.length > 0) {
+      components.push({
+        type: "body",
+        parameters: params.templateBodyParams.map((val) => ({
+          type: "text",
+          text: String(val || "-").slice(0, 1024)
+        }))
+      });
+    }
+    body.type = "template";
+    body.template = {
+      name: templateName,
+      language: { code: languageCode },
+      ...components.length > 0 ? { components } : {}
+    };
+  } else if (params.documentUrl) {
+    body.type = "document";
+    body.document = {
+      link: params.documentUrl,
+      filename: params.documentFilename || "Monthly_Report.pdf",
+      caption: params.bodyText.slice(0, 1024)
+    };
+  } else {
+    body.type = "text";
+    body.text = {
+      preview_url: false,
+      body: params.bodyText.slice(0, 4096)
+    };
+  }
+  try {
+    const resp = await fetch(`https://graph.facebook.com/v21.0/${creds.phoneNumberId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(body)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        recipient: normalizedPhone,
+        error: data?.error?.message || `WhatsApp Cloud API HTTP ${resp.status}`
+      };
+    }
+    const msgId = data?.messages?.[0]?.id || `wa-${Date.now()}`;
+    return {
+      ok: true,
+      simulated: false,
+      recipient: normalizedPhone,
+      messageId: msgId
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      recipient: normalizedPhone,
+      error: err?.message || "WhatsApp request failed."
+    };
+  }
+}
+
+// src/institute/notifications/parentNotificationService.ts
 var import_crypto5 = __toESM(require("crypto"), 1);
+function genNotifId() {
+  return `notif-${Date.now()}-${import_crypto5.default.randomBytes(3).toString("hex")}`;
+}
+function getIstDateTimeParts(date = /* @__PURE__ */ new Date()) {
+  const istMs = date.getTime() + 330 * 60 * 1e3;
+  const d = new Date(istMs);
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  const hour = d.getUTCHours();
+  const mm = String(month).padStart(2, "0");
+  const dd = String(day).padStart(2, "0");
+  return {
+    dateIst: `${year}-${mm}-${dd}`,
+    monthIst: `${year}-${mm}`,
+    year,
+    month,
+    day,
+    hour
+  };
+}
+function getPreviousMonthKey(monthIst) {
+  const [yStr, mStr] = monthIst.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (m === 1) return `${y - 1}-12`;
+  return `${y}-${String(m - 1).padStart(2, "0")}`;
+}
+function formatIstTimeLabel(iso) {
+  const d = iso ? new Date(iso) : /* @__PURE__ */ new Date();
+  if (Number.isNaN(d.getTime())) return "Class Session";
+  return d.toLocaleTimeString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true
+  });
+}
+function getDefaultParentNotificationSettings() {
+  return {
+    enabled: false,
+    fallbackToEmail: true,
+    dailyDigest: {
+      channel: "email",
+      sendHourIst: 19
+    },
+    instantAbsent: {
+      channel: "whatsapp"
+    },
+    testReport: {
+      channel: "both",
+      autoSendOnSubmit: false,
+      autoSendOnRelease: true
+    },
+    monthlyReportPdf: {
+      channel: "both",
+      sendDayOfMonth: 2,
+      sendHourIst: 9
+    },
+    emailSenderName: "",
+    replyToEmail: "",
+    whatsappByok: {}
+  };
+}
+function getEffectiveParentNotificationSettings(institute) {
+  const defaults = getDefaultParentNotificationSettings();
+  const raw = institute.featureFlags?.parentNotifications || {};
+  const validChannel = (val, fb) => val === "off" || val === "email" || val === "whatsapp" || val === "both" ? val : fb;
+  return {
+    enabled: Boolean(raw.enabled),
+    fallbackToEmail: raw.fallbackToEmail !== void 0 ? Boolean(raw.fallbackToEmail) : defaults.fallbackToEmail,
+    dailyDigest: {
+      channel: validChannel(raw.dailyDigest?.channel, defaults.dailyDigest.channel),
+      sendHourIst: Math.max(6, Math.min(22, Number(raw.dailyDigest?.sendHourIst ?? defaults.dailyDigest.sendHourIst)))
+    },
+    instantAbsent: {
+      channel: validChannel(raw.instantAbsent?.channel, defaults.instantAbsent.channel)
+    },
+    testReport: {
+      channel: validChannel(raw.testReport?.channel, defaults.testReport.channel),
+      autoSendOnSubmit: Boolean(raw.testReport?.autoSendOnSubmit),
+      autoSendOnRelease: raw.testReport?.autoSendOnRelease !== void 0 ? Boolean(raw.testReport.autoSendOnRelease) : defaults.testReport.autoSendOnRelease
+    },
+    monthlyReportPdf: {
+      channel: validChannel(raw.monthlyReportPdf?.channel, defaults.monthlyReportPdf.channel),
+      sendDayOfMonth: Math.max(1, Math.min(28, Number(raw.monthlyReportPdf?.sendDayOfMonth ?? defaults.monthlyReportPdf.sendDayOfMonth))),
+      sendHourIst: Math.max(6, Math.min(22, Number(raw.monthlyReportPdf?.sendHourIst ?? defaults.monthlyReportPdf.sendHourIst)))
+    },
+    emailSenderName: typeof raw.emailSenderName === "string" ? raw.emailSenderName.trim() : "",
+    replyToEmail: typeof raw.replyToEmail === "string" ? raw.replyToEmail.trim() : "",
+    whatsappByok: {
+      phoneNumberId: raw.whatsappByok?.phoneNumberId || "",
+      accessToken: raw.whatsappByok?.accessToken || "",
+      dailyTemplateName: raw.whatsappByok?.dailyTemplateName || "",
+      absentTemplateName: raw.whatsappByok?.absentTemplateName || "",
+      testTemplateName: raw.whatsappByok?.testTemplateName || "",
+      monthlyPdfTemplateName: raw.whatsappByok?.monthlyPdfTemplateName || "",
+      languageCode: raw.whatsappByok?.languageCode || "en"
+    }
+  };
+}
+function maskParentNotificationSettingsForClient(settings) {
+  const token = String(settings.whatsappByok?.accessToken || "").trim();
+  const maskedToken = token.length > 6 ? `\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022${token.slice(-4)}` : token ? "\u2022\u2022\u2022\u2022\u2022\u2022" : "";
+  return {
+    ...settings,
+    whatsappByok: {
+      ...settings.whatsappByok || {},
+      accessToken: maskedToken,
+      hasAccessToken: Boolean(token)
+    }
+  };
+}
+async function dispatchParentMessage(target) {
+  const {
+    institute,
+    settings,
+    studentMemberId,
+    studentName,
+    channel,
+    eventType,
+    referenceKey,
+    forceResend
+  } = target;
+  const outcome = { sent: 0, simulated: 0, failed: 0, skipped: 0, logs: [] };
+  if (channel === "off") return outcome;
+  const wantWhatsapp = channel === "whatsapp" || channel === "both";
+  let wantEmail = channel === "email" || channel === "both";
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const senderName = settings.emailSenderName || institute.branding?.instituteName || institute.name || "EliteLearnX Reports";
+  const replyTo = settings.replyToEmail || institute.branding?.contactEmail || institute.contactEmail;
+  let whatsappSucceededOrSimulated = false;
+  if (wantWhatsapp) {
+    const alreadySentWa = !forceResend && eventType !== "test_preview" && instituteStore.hasDeliveredNotification(institute.id, studentMemberId, eventType, referenceKey, "whatsapp");
+    if (alreadySentWa) {
+      outcome.skipped++;
+      whatsappSucceededOrSimulated = true;
+    } else {
+      const normalized = normalizeIndianWhatsAppPhone(target.parentPhone);
+      if (!normalized) {
+        outcome.skipped++;
+        outcome.logs.push({
+          id: genNotifId(),
+          instituteId: institute.id,
+          studentMemberId,
+          studentName,
+          channel: "whatsapp",
+          eventType,
+          referenceKey,
+          recipient: target.parentPhone || "(missing)",
+          status: "skipped",
+          subjectOrSummary: target.whatsappText.slice(0, 120),
+          attachmentFileName: target.attachmentFileName,
+          pdfStoragePath: target.pdfStoragePath,
+          errorMessage: "Parent WhatsApp number missing or invalid.",
+          createdAt: nowIso
+        });
+        if (settings.fallbackToEmail) wantEmail = true;
+      } else {
+        const waRes = await sendParentWhatsApp({
+          toPhoneRaw: normalized,
+          bodyText: target.whatsappText,
+          templateName: target.whatsappTemplateName,
+          templateLanguage: settings.whatsappByok?.languageCode,
+          templateBodyParams: target.whatsappTemplateParams,
+          documentUrl: target.whatsappDocumentUrl,
+          documentFilename: target.whatsappDocumentFilename,
+          settings
+        });
+        const status = waRes.ok ? waRes.simulated ? "simulated" : "sent" : "failed";
+        if (status === "sent") {
+          outcome.sent++;
+          whatsappSucceededOrSimulated = true;
+        } else if (status === "simulated") {
+          outcome.simulated++;
+          whatsappSucceededOrSimulated = true;
+        } else {
+          outcome.failed++;
+          if (settings.fallbackToEmail) wantEmail = true;
+        }
+        outcome.logs.push({
+          id: genNotifId(),
+          instituteId: institute.id,
+          studentMemberId,
+          studentName,
+          channel: "whatsapp",
+          eventType,
+          referenceKey,
+          recipient: normalized,
+          status,
+          subjectOrSummary: target.whatsappText.slice(0, 140),
+          attachmentFileName: target.attachmentFileName,
+          pdfStoragePath: target.pdfStoragePath,
+          providerMessageId: waRes.messageId,
+          errorMessage: waRes.error,
+          createdAt: nowIso
+        });
+      }
+    }
+  }
+  if (wantEmail) {
+    const alreadySentEmail = !forceResend && eventType !== "test_preview" && instituteStore.hasDeliveredNotification(institute.id, studentMemberId, eventType, referenceKey, "email");
+    if (alreadySentEmail) {
+      outcome.skipped++;
+    } else if (!isValidEmailAddress(target.parentEmail)) {
+      if (!whatsappSucceededOrSimulated || channel === "both" || channel === "email") {
+        outcome.skipped++;
+        outcome.logs.push({
+          id: genNotifId(),
+          instituteId: institute.id,
+          studentMemberId,
+          studentName,
+          channel: "email",
+          eventType,
+          referenceKey,
+          recipient: target.parentEmail || "(missing)",
+          status: "skipped",
+          subjectOrSummary: target.emailSubject,
+          attachmentFileName: target.attachmentFileName,
+          pdfStoragePath: target.pdfStoragePath,
+          errorMessage: "Parent email missing or invalid.",
+          createdAt: nowIso
+        });
+      }
+    } else {
+      const emRes = await sendParentEmail({
+        to: target.parentEmail,
+        subject: target.emailSubject,
+        html: target.emailHtml,
+        fromName: senderName,
+        replyTo,
+        attachments: target.emailAttachments
+      });
+      const status = emRes.ok ? emRes.simulated ? "simulated" : "sent" : "failed";
+      if (status === "sent") outcome.sent++;
+      else if (status === "simulated") outcome.simulated++;
+      else outcome.failed++;
+      outcome.logs.push({
+        id: genNotifId(),
+        instituteId: institute.id,
+        studentMemberId,
+        studentName,
+        channel: "email",
+        eventType,
+        referenceKey,
+        recipient: target.parentEmail,
+        status,
+        subjectOrSummary: target.emailSubject,
+        attachmentFileName: target.attachmentFileName,
+        pdfStoragePath: target.pdfStoragePath,
+        providerMessageId: emRes.messageId,
+        errorMessage: emRes.error,
+        createdAt: nowIso
+      });
+    }
+  }
+  return outcome;
+}
+function getActiveStudentsForInstitute(instituteId) {
+  return instituteStore.getMembers().filter((m) => m.instituteId === instituteId && m.role === "institute_student" && m.status === "active");
+}
+async function sendInstantAbsentAlertsForSession(institute, session) {
+  const settings = getEffectiveParentNotificationSettings(institute);
+  if (!settings.enabled || settings.instantAbsent.channel === "off") {
+    return { totalAbsent: 0, sent: 0, simulated: 0, skipped: 0, failed: 0 };
+  }
+  const students = getActiveStudentsForInstitute(institute.id).filter(
+    (s) => Array.isArray(s.batchIds) && s.batchIds.includes(session.batchId)
+  );
+  const records = instituteStore.getAttendanceRecordsForSession(session.id);
+  const presentIds = new Set(
+    records.filter((r) => r.status === "present").map((r) => r.studentId)
+  );
+  const explicitAbsentIds = new Set(
+    records.filter((r) => r.status === "absent").map((r) => r.studentId)
+  );
+  const absentStudents = students.filter((s) => {
+    const isPresent = presentIds.has(s.userId) || presentIds.has(s.id);
+    const isExplicitAbsent = explicitAbsentIds.has(s.userId) || explicitAbsentIds.has(s.id);
+    return isExplicitAbsent || !isPresent;
+  });
+  const { dateIst } = getIstDateTimeParts(new Date(session.createdAt || Date.now()));
+  const timeLabel = formatIstTimeLabel(session.createdAt);
+  const instName = institute.branding?.instituteName || institute.name;
+  let sent = 0, simulated = 0, failed = 0, skipped = 0;
+  const allLogs = [];
+  for (const stu of absentStudents) {
+    const out = await dispatchParentMessage({
+      institute,
+      settings,
+      studentMemberId: stu.id,
+      studentName: stu.name,
+      parentEmail: stu.parentEmail,
+      parentPhone: stu.parentPhone,
+      channel: settings.instantAbsent.channel,
+      eventType: "instant_absent",
+      referenceKey: session.id,
+      emailSubject: `[Absent Alert] ${stu.name} missed ${session.subject} (${dateIst})`,
+      emailHtml: buildInstantAbsentEmailHtml({
+        institute,
+        studentName: stu.name,
+        parentName: stu.parentName,
+        subject: session.subject,
+        batchName: session.batchName,
+        teacherName: session.teacherName,
+        dateIst,
+        timeLabel
+      }),
+      whatsappText: `[${instName}] Attendance Alert: ${stu.name} was marked ABSENT in ${session.subject} (${session.batchName}) on ${dateIst} at ${timeLabel}.`,
+      whatsappTemplateName: settings.whatsappByok?.absentTemplateName || process.env.WHATSAPP_TEMPLATE_ABSENT || void 0,
+      whatsappTemplateParams: [stu.name, session.subject, session.batchName, `${dateIst} ${timeLabel}`, instName]
+    });
+    sent += out.sent;
+    simulated += out.simulated;
+    failed += out.failed;
+    skipped += out.skipped;
+    allLogs.push(...out.logs);
+  }
+  if (allLogs.length > 0) {
+    instituteStore.appendNotificationLogs(allLogs);
+    await instituteStore.flushNotificationLogsOnly().catch(() => false);
+  }
+  return { totalAbsent: absentStudents.length, sent, simulated, skipped, failed };
+}
+async function sendTestReportAlertsForExam(institute, exam, opts = {}) {
+  const settings = getEffectiveParentNotificationSettings(institute);
+  const channel = opts.channelOverride || settings.testReport.channel;
+  if (!opts.channelOverride && (!settings.enabled || channel === "off")) {
+    return { totalAttempts: 0, sent: 0, simulated: 0, skipped: 0, failed: 0 };
+  }
+  const students = getActiveStudentsForInstitute(institute.id);
+  const attempts = instituteStore.getExamAttempts().filter(
+    (a) => a.instituteId === institute.id && a.examId === exam.id && (a.status === "submitted" || a.status === "auto_submitted")
+  );
+  const sortedPeers = [...attempts].sort(
+    (a, b) => Number(b.marksObtained ?? b.score ?? 0) - Number(a.marksObtained ?? a.score ?? 0) || Number(a.totalTimeSeconds || 0) - Number(b.totalTimeSeconds || 0)
+  );
+  const instName = institute.branding?.instituteName || institute.name;
+  let sent = 0, simulated = 0, failed = 0, skipped = 0;
+  const allLogs = [];
+  for (const stu of students) {
+    if (opts.studentMemberId && stu.id !== opts.studentMemberId && stu.userId !== opts.studentMemberId) {
+      continue;
+    }
+    const candidateIds = new Set([stu.id, stu.userId, stu.loginId].filter(Boolean));
+    const att = sortedPeers.find((a) => candidateIds.has(a.studentUserId));
+    if (!att) continue;
+    const rankIdx = sortedPeers.findIndex((p) => p.id === att.id);
+    const marksObtained = Number(att.marksObtained ?? att.score ?? 0);
+    const totalMarks = Number(att.totalMarksPossible || att.totalMarks || exam.totalMarks || att.totalQuestions || 0);
+    const pct = Number(att.percentage ?? 0);
+    const correct = Number(att.correctCount || 0);
+    const wrong = Number(att.incorrectCount ?? att.wrongCount ?? 0);
+    const skippedQ = Number(att.unansweredCount || 0);
+    const out = await dispatchParentMessage({
+      institute,
+      settings,
+      studentMemberId: stu.id,
+      studentName: stu.name,
+      parentEmail: stu.parentEmail,
+      parentPhone: stu.parentPhone,
+      channel,
+      eventType: "test_report",
+      referenceKey: exam.id,
+      forceResend: opts.forceResend,
+      emailSubject: `[Test Report] ${stu.name}: ${pct}% in ${exam.title}`,
+      emailHtml: buildTestReportEmailHtml({
+        institute,
+        studentName: stu.name,
+        parentName: stu.parentName,
+        examTitle: exam.title,
+        subject: exam.subject,
+        marksObtained,
+        totalMarks,
+        percentage: pct,
+        correctCount: correct,
+        incorrectCount: wrong,
+        unansweredCount: skippedQ,
+        rank: rankIdx >= 0 ? rankIdx + 1 : null,
+        totalParticipants: sortedPeers.length,
+        weakTopics: att.weakTopics
+      }),
+      whatsappText: `[${instName}] Test Report \u2014 ${stu.name}: Scored ${marksObtained}/${totalMarks} (${pct}%) in ${exam.title} (${exam.subject}). Correct: ${correct}, Wrong: ${wrong}${rankIdx >= 0 ? `, Rank: #${rankIdx + 1}/${sortedPeers.length}` : ""}.`,
+      whatsappTemplateName: settings.whatsappByok?.testTemplateName || process.env.WHATSAPP_TEMPLATE_TEST_REPORT || void 0,
+      whatsappTemplateParams: [stu.name, exam.title, `${marksObtained}/${totalMarks} (${pct}%)`, instName]
+    });
+    sent += out.sent;
+    simulated += out.simulated;
+    failed += out.failed;
+    skipped += out.skipped;
+    allLogs.push(...out.logs);
+  }
+  if (allLogs.length > 0) {
+    instituteStore.appendNotificationLogs(allLogs);
+    await instituteStore.flushNotificationLogsOnly().catch(() => false);
+  }
+  return { totalAttempts: sortedPeers.length, sent, simulated, skipped, failed };
+}
+async function runDailyDigestForInstitute(institute, dateIstOverride, opts = {}) {
+  const settings = getEffectiveParentNotificationSettings(institute);
+  const channel = opts.channelOverride || settings.dailyDigest.channel;
+  const dateIst = dateIstOverride || getIstDateTimeParts().dateIst;
+  if (!opts.channelOverride && (!settings.enabled || channel === "off")) {
+    return { dateIst, eligibleStudents: 0, sent: 0, simulated: 0, skipped: 0, failed: 0 };
+  }
+  const students = getActiveStudentsForInstitute(institute.id);
+  const sessions2 = instituteStore.listAttendanceSessions(institute.id).filter((s) => {
+    const sDate = getIstDateTimeParts(new Date(s.createdAt)).dateIst;
+    return sDate === dateIst;
+  });
+  const allAttempts = instituteStore.getExamAttempts().filter((a) => {
+    if (a.instituteId !== institute.id) return false;
+    if (a.status !== "submitted" && a.status !== "auto_submitted") return false;
+    const subDate = getIstDateTimeParts(new Date(a.submittedAt || a.createdAt || 0)).dateIst;
+    return subDate === dateIst;
+  });
+  const examsMap = new Map(
+    instituteStore.getExams().filter((e) => e.instituteId === institute.id).map((e) => [e.id, e])
+  );
+  const instName = institute.branding?.instituteName || institute.name;
+  let eligibleStudents = 0;
+  let sent = 0, simulated = 0, failed = 0, skipped = 0;
+  const allLogs = [];
+  for (const stu of students) {
+    const studentBatchIds = new Set(stu.batchIds || []);
+    const candidateIds = new Set([stu.id, stu.userId, stu.loginId].filter(Boolean));
+    const attendanceLines = [];
+    for (const sess of sessions2) {
+      const recs = instituteStore.getAttendanceRecordsForSession(sess.id);
+      const myRec = recs.find((r) => candidateIds.has(r.studentId));
+      if (!myRec && !studentBatchIds.has(sess.batchId)) continue;
+      if (!myRec && sess.status === "active") continue;
+      attendanceLines.push({
+        subject: myRec?.subject || sess.subject,
+        batchName: myRec?.batchName || sess.batchName,
+        status: myRec?.status || "absent",
+        timeLabel: formatIstTimeLabel(myRec?.timestamp || sess.createdAt)
+      });
+    }
+    const testLines = [];
+    for (const att of allAttempts) {
+      if (!candidateIds.has(att.studentUserId)) continue;
+      const ex = examsMap.get(att.examId);
+      const released = ex ? ex.resultReleaseMode === "manual" ? Boolean(ex.resultsReleased) : ex.resultsReleased !== false : att.resultsReleased !== false;
+      if (!released) continue;
+      const marks = Number(att.marksObtained ?? att.score ?? 0);
+      const total = Number(att.totalMarksPossible || att.totalMarks || ex?.totalMarks || att.totalQuestions || 0);
+      testLines.push({
+        title: ex?.title || att.examTitle || "Test",
+        subject: ex?.subject || att.examSubject || "General",
+        marksText: `${marks}/${total}`,
+        percentage: Number(att.percentage ?? 0)
+      });
+    }
+    if (attendanceLines.length === 0 && testLines.length === 0) {
+      continue;
+    }
+    eligibleStudents++;
+    const presentCnt = attendanceLines.filter((a) => a.status === "present").length;
+    const attSummary = attendanceLines.length > 0 ? `Attendance ${presentCnt}/${attendanceLines.length}` : "No classes";
+    const testSummary = testLines.length > 0 ? `; Tests: ${testLines.map((t) => `${t.title} (${t.percentage}%)`).join(", ")}` : "";
+    const out = await dispatchParentMessage({
+      institute,
+      settings,
+      studentMemberId: stu.id,
+      studentName: stu.name,
+      parentEmail: stu.parentEmail,
+      parentPhone: stu.parentPhone,
+      channel,
+      eventType: "daily_digest",
+      referenceKey: dateIst,
+      forceResend: opts.forceResend,
+      emailSubject: `[Daily Report] ${stu.name} \u2014 ${dateIst} (${attSummary})`,
+      emailHtml: buildDailyDigestEmailHtml({
+        institute,
+        studentName: stu.name,
+        parentName: stu.parentName,
+        dateIst,
+        attendanceLines,
+        testLines
+      }),
+      whatsappText: `[${instName}] Daily Update (${dateIst}) for ${stu.name}: ${attSummary}${testSummary}.`,
+      whatsappTemplateName: settings.whatsappByok?.dailyTemplateName || process.env.WHATSAPP_TEMPLATE_DAILY_DIGEST || void 0,
+      whatsappTemplateParams: [stu.name, dateIst, `${attSummary}${testSummary}`, instName]
+    });
+    sent += out.sent;
+    simulated += out.simulated;
+    failed += out.failed;
+    skipped += out.skipped;
+    allLogs.push(...out.logs);
+  }
+  if (allLogs.length > 0) {
+    instituteStore.appendNotificationLogs(allLogs);
+    await instituteStore.flushNotificationLogsOnly().catch(() => false);
+  }
+  return { dateIst, eligibleStudents, sent, simulated, skipped, failed };
+}
+async function sendMonthlyPdfForStudent(institute, student, monthKey, opts = {}) {
+  const settings = getEffectiveParentNotificationSettings(institute);
+  const channel = opts.channelOverride || settings.monthlyReportPdf.channel;
+  const report = buildStudentMonthlyReportData(institute, student, {
+    rawMonth: monthKey,
+    forStudentViewer: false,
+    teacherRemarkOverride: opts.teacherRemarkOverride
+  });
+  const rendered = await renderAndCacheMonthlyReportPdf(report, {
+    teacherRemark: opts.teacherRemarkOverride ?? student.crmNotes,
+    renderHtmlToPdf: opts.renderHtmlToPdf
+  });
+  const instName = institute.branding?.instituteName || institute.name;
+  const out = await dispatchParentMessage({
+    institute,
+    settings,
+    studentMemberId: student.id,
+    studentName: student.name,
+    parentEmail: student.parentEmail,
+    parentPhone: student.parentPhone,
+    channel: channel === "off" ? "email" : channel,
+    eventType: "monthly_pdf",
+    referenceKey: report.period.month,
+    forceResend: opts.forceResend,
+    emailSubject: `[Monthly Report PDF] ${student.name} \u2014 ${report.period.label}`,
+    emailHtml: buildMonthlyPdfCoverEmailHtml(institute, report, student.parentName),
+    emailAttachments: [{ filename: rendered.fileName, content: rendered.pdfBuffer }],
+    whatsappText: `[${instName}] ${report.period.label} Monthly Report Card for ${student.name}: Attendance ${report.attendance.summary.attendancePercent}% | Avg Test ${report.tests.summary.avgPercentage}% | Notes ${report.notesCompletion.summary.completionPercent}%. Attached PDF below.`,
+    whatsappTemplateName: settings.whatsappByok?.monthlyPdfTemplateName || process.env.WHATSAPP_TEMPLATE_MONTHLY_PDF || void 0,
+    whatsappTemplateParams: [
+      student.name,
+      report.period.label,
+      `${report.attendance.summary.attendancePercent}%`,
+      `${report.tests.summary.avgPercentage}%`,
+      instName
+    ],
+    whatsappDocumentUrl: rendered.signedUrl,
+    whatsappDocumentFilename: rendered.fileName,
+    attachmentFileName: rendered.fileName,
+    pdfStoragePath: rendered.storagePath
+  });
+  if (out.logs.length > 0) {
+    instituteStore.appendNotificationLogs(out.logs);
+    await instituteStore.flushNotificationLogsOnly().catch(() => false);
+  }
+  return {
+    ok: out.sent > 0 || out.simulated > 0,
+    monthKey: report.period.month,
+    fileName: rendered.fileName,
+    storagePath: rendered.storagePath,
+    signedUrl: rendered.signedUrl,
+    ...out
+  };
+}
+async function runMonthlyPdfBatchForInstitute(institute, monthKey, opts = {}) {
+  const settings = getEffectiveParentNotificationSettings(institute);
+  const channel = opts.channelOverride || settings.monthlyReportPdf.channel;
+  if (!opts.channelOverride && (!settings.enabled || channel === "off")) {
+    return { monthKey, totalStudents: 0, eligibleStudents: 0, sent: 0, simulated: 0, skipped: 0, failed: 0 };
+  }
+  const students = getActiveStudentsForInstitute(institute.id);
+  let eligibleStudents = 0;
+  let sent = 0, simulated = 0, skipped = 0, failed = 0;
+  const targets = [];
+  for (const stu of students) {
+    const needEmail = channel === "email" || channel === "both";
+    const needWa = channel === "whatsapp" || channel === "both";
+    const emailDone = !needEmail || instituteStore.hasDeliveredNotification(institute.id, stu.id, "monthly_pdf", monthKey, "email");
+    const waDone = !needWa || instituteStore.hasDeliveredNotification(institute.id, stu.id, "monthly_pdf", monthKey, "whatsapp");
+    if (!opts.forceResend && emailDone && waDone) {
+      skipped++;
+      continue;
+    }
+    const previewReport = buildStudentMonthlyReportData(institute, stu, { rawMonth: monthKey });
+    const hasActivity = previewReport.attendance.summary.totalSessions > 0 || previewReport.tests.summary.totalTests > 0 || previewReport.activity.activeDaysCountInMonth > 0;
+    if (!hasActivity && !opts.forceResend) {
+      skipped++;
+      continue;
+    }
+    eligibleStudents++;
+    targets.push(stu);
+  }
+  if (targets.length === 0) {
+    return {
+      monthKey,
+      totalStudents: students.length,
+      eligibleStudents: 0,
+      sent: 0,
+      simulated: 0,
+      skipped,
+      failed: 0
+    };
+  }
+  await withPdfBrowser(async (renderHtmlToPdf) => {
+    for (const stu of targets) {
+      try {
+        const res = await sendMonthlyPdfForStudent(institute, stu, monthKey, {
+          channelOverride: channel,
+          forceResend: opts.forceResend,
+          renderHtmlToPdf
+        });
+        sent += res.sent;
+        simulated += res.simulated;
+        skipped += res.skipped;
+        failed += res.failed;
+      } catch (err) {
+        failed++;
+        instituteStore.appendNotificationLogs([
+          {
+            id: genNotifId(),
+            instituteId: institute.id,
+            studentMemberId: stu.id,
+            studentName: stu.name,
+            channel: channel === "whatsapp" ? "whatsapp" : "email",
+            eventType: "monthly_pdf",
+            referenceKey: monthKey,
+            recipient: stu.parentEmail || stu.parentPhone || "(unknown)",
+            status: "failed",
+            subjectOrSummary: `Monthly PDF (${monthKey})`,
+            errorMessage: err?.message || "PDF generation failed.",
+            createdAt: (/* @__PURE__ */ new Date()).toISOString()
+          }
+        ]);
+      }
+    }
+  });
+  await instituteStore.flushNotificationLogsOnly().catch(() => false);
+  return {
+    monthKey,
+    totalStudents: students.length,
+    eligibleStudents,
+    sent,
+    simulated,
+    skipped,
+    failed
+  };
+}
+async function sendTestPreviewNotification(institute, opts) {
+  const settings = getEffectiveParentNotificationSettings(institute);
+  const students = getActiveStudentsForInstitute(institute.id);
+  const sampleStudent = students[0] || {
+    id: "sample-stu-preview",
+    instituteId: institute.id,
+    userId: "sample-usr-preview",
+    role: "institute_student",
+    name: "Aarav Sharma (Preview)",
+    loginId: `ELX-${institute.code || "INST"}-STU-0001`,
+    email: opts.email || institute.contactEmail || "",
+    phone: opts.phone || "",
+    parentName: "Parent",
+    parentEmail: opts.email || "",
+    parentPhone: opts.phone || "",
+    batchIds: [],
+    status: "active",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const { dateIst, monthIst } = getIstDateTimeParts();
+  const targetEmail = opts.email?.trim() || institute.contactEmail;
+  const targetPhone = opts.phone?.trim() || institute.contactPhone || institute.branding?.whatsappNumber;
+  const monthKey = opts.monthKey || monthIst;
+  let emailSubject = `[Preview] ${institute.name} Parent Report`;
+  let emailHtml = "";
+  let emailAttachments;
+  let whatsappText = `[${institute.name}] Test Preview notification.`;
+  let whatsappDocUrl = null;
+  let whatsappDocName;
+  let pdfStoragePath;
+  if (opts.eventType === "monthly_pdf") {
+    const report = buildStudentMonthlyReportData(institute, sampleStudent, { rawMonth: monthKey });
+    const rendered = await renderAndCacheMonthlyReportPdf(report);
+    emailSubject = `[Preview Monthly PDF] ${sampleStudent.name} \u2014 ${report.period.label}`;
+    emailHtml = buildMonthlyPdfCoverEmailHtml(institute, report, "Admin Preview");
+    emailAttachments = [{ filename: rendered.fileName, content: rendered.pdfBuffer }];
+    whatsappText = `[${institute.name}] Preview Monthly Report PDF (${report.period.label}) for ${sampleStudent.name}.`;
+    whatsappDocUrl = rendered.signedUrl;
+    whatsappDocName = rendered.fileName;
+    pdfStoragePath = rendered.storagePath;
+  } else if (opts.eventType === "instant_absent") {
+    emailSubject = `[Preview Absent Alert] ${sampleStudent.name}`;
+    emailHtml = buildInstantAbsentEmailHtml({
+      institute,
+      studentName: sampleStudent.name,
+      parentName: "Parent",
+      subject: "Physics",
+      batchName: "Morning Batch",
+      teacherName: "Faculty",
+      dateIst,
+      timeLabel: "09:30 AM"
+    });
+    whatsappText = `[${institute.name}] Preview Absent Alert: ${sampleStudent.name} was marked ABSENT in Physics on ${dateIst}.`;
+  } else if (opts.eventType === "test_report") {
+    emailSubject = `[Preview Test Report] ${sampleStudent.name}: 88%`;
+    emailHtml = buildTestReportEmailHtml({
+      institute,
+      studentName: sampleStudent.name,
+      parentName: "Parent",
+      examTitle: "Sample Unit Test",
+      subject: "Physics",
+      marksObtained: 88,
+      totalMarks: 100,
+      percentage: 88,
+      correctCount: 22,
+      incorrectCount: 2,
+      unansweredCount: 1,
+      rank: 3,
+      totalParticipants: 30,
+      weakTopics: ["Optics"]
+    });
+    whatsappText = `[${institute.name}] Preview Test Report: ${sampleStudent.name} scored 88/100 (88%) in Sample Unit Test.`;
+  } else {
+    emailSubject = `[Preview Daily Digest] ${sampleStudent.name} \u2014 ${dateIst}`;
+    emailHtml = buildDailyDigestEmailHtml({
+      institute,
+      studentName: sampleStudent.name,
+      parentName: "Parent",
+      dateIst,
+      attendanceLines: [{ subject: "Physics", batchName: "Batch A", status: "present", timeLabel: "09:00 AM" }],
+      testLines: [{ title: "Daily Quiz #1", subject: "Physics", marksText: "18/20", percentage: 90 }]
+    });
+    whatsappText = `[${institute.name}] Preview Daily Update (${dateIst}) for ${sampleStudent.name}: Attendance 1/1; Tests: Daily Quiz #1 (90%).`;
+  }
+  const out = await dispatchParentMessage({
+    institute,
+    settings,
+    studentMemberId: sampleStudent.id,
+    studentName: `${sampleStudent.name} (Test Preview)`,
+    parentEmail: targetEmail,
+    parentPhone: targetPhone,
+    channel: opts.channel,
+    eventType: "test_preview",
+    referenceKey: `preview-${Date.now()}`,
+    forceResend: true,
+    emailSubject,
+    emailHtml,
+    emailAttachments,
+    whatsappText,
+    whatsappDocumentUrl: whatsappDocUrl,
+    whatsappDocumentFilename: whatsappDocName,
+    attachmentFileName: whatsappDocName,
+    pdfStoragePath
+  });
+  if (out.logs.length > 0) {
+    instituteStore.appendNotificationLogs(out.logs);
+    await instituteStore.flushNotificationLogsOnly().catch(() => false);
+  }
+  return {
+    ...out,
+    liveProviders: {
+      emailConfigured: isEmailProviderConfigured(),
+      whatsappConfigured: resolveWhatsAppCredentials(settings).configured
+    }
+  };
+}
+async function runScheduledParentNotifications(now = /* @__PURE__ */ new Date()) {
+  const ist = getIstDateTimeParts(now);
+  const prevMonthKey = getPreviousMonthKey(ist.monthIst);
+  const institutes = instituteStore.getInstitutes().filter((i) => i.status === "approved" || i.status === "active");
+  const results = [];
+  for (const inst of institutes) {
+    const settings = getEffectiveParentNotificationSettings(inst);
+    if (!settings.enabled) continue;
+    const entry = {
+      instituteId: inst.id,
+      instituteName: inst.name
+    };
+    if (settings.dailyDigest.channel !== "off" && ist.hour === settings.dailyDigest.sendHourIst) {
+      try {
+        entry.daily = await runDailyDigestForInstitute(inst, ist.dateIst);
+      } catch (err) {
+        entry.daily = { error: err?.message || "Daily digest error" };
+      }
+    }
+    if (settings.monthlyReportPdf.channel !== "off" && ist.day === settings.monthlyReportPdf.sendDayOfMonth && ist.hour === settings.monthlyReportPdf.sendHourIst) {
+      try {
+        entry.monthlyPdf = await runMonthlyPdfBatchForInstitute(inst, prevMonthKey);
+      } catch (err) {
+        entry.monthlyPdf = { error: err?.message || "Monthly PDF batch error" };
+      }
+    }
+    if (entry.daily || entry.monthlyPdf) {
+      results.push(entry);
+    }
+  }
+  return {
+    ranAtIst: `${ist.dateIst} ${String(ist.hour).padStart(2, "0")}:00 IST`,
+    prevMonthKey,
+    processedInstitutes: results.length,
+    results
+  };
+}
+
+// src/utils/faceBiometrics.ts
+var import_crypto6 = __toESM(require("crypto"), 1);
 var import_genai2 = require("@google/genai");
 
 // src/server/services/aiProviders.ts
@@ -7209,10 +10936,10 @@ function markChallengeConsumed(challengeId, expiresAt) {
   consumedChallenges.set(challengeId, Math.max(expiresAt || 0, nowMs + CHALLENGE_TTL_MS * 2));
 }
 function computeRollingQrToken(sessionId, secretToken, windowIndex) {
-  return import_crypto5.default.createHmac("sha256", secretToken).update(`${sessionId}:${windowIndex}`).digest("hex").slice(0, 16);
+  return import_crypto6.default.createHmac("sha256", secretToken).update(`${sessionId}:${windowIndex}`).digest("hex").slice(0, 16);
 }
 function computeRollingPasscode(sessionId, secretToken, windowIndex) {
-  return import_crypto5.default.createHmac("sha256", secretToken).update(`passcode:${sessionId}:${windowIndex}`).digest("hex").slice(0, 6).toUpperCase();
+  return import_crypto6.default.createHmac("sha256", secretToken).update(`passcode:${sessionId}:${windowIndex}`).digest("hex").slice(0, 6).toUpperCase();
 }
 function verifyStrictLiveSessionCode(session, token, passcode, nowMs = Date.now()) {
   if (session.status !== "active") {
@@ -7250,12 +10977,12 @@ function verifyStrictLiveSessionCode(session, token, passcode, nowMs = Date.now(
   return { valid: false, windowIndex: currentWindow, error: "Live QR token or 6-character code is required." };
 }
 function pickRandomLivenessChallenge() {
-  const idx = import_crypto5.default.randomInt(0, LIVENESS_CHALLENGES.length);
+  const idx = import_crypto6.default.randomInt(0, LIVENESS_CHALLENGES.length);
   return LIVENESS_CHALLENGES[idx];
 }
 function signLivenessChallenge(params) {
   const payload = {
-    challengeId: import_crypto5.default.randomBytes(12).toString("hex"),
+    challengeId: import_crypto6.default.randomBytes(12).toString("hex"),
     sessionId: params.sessionId,
     instituteId: params.instituteId,
     studentId: params.studentId,
@@ -7264,7 +10991,7 @@ function signLivenessChallenge(params) {
     expiresAt: Date.now() + (params.ttlMs || CHALLENGE_TTL_MS)
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
-  const sig = import_crypto5.default.createHmac("sha256", params.secretToken).update(encoded).digest("base64url");
+  const sig = import_crypto6.default.createHmac("sha256", params.secretToken).update(encoded).digest("base64url");
   return { token: `${encoded}.${sig}`, payload };
 }
 function verifyLivenessChallengeToken(params) {
@@ -7275,10 +11002,10 @@ function verifyLivenessChallengeToken(params) {
   if (!encoded || !sig) {
     return { valid: false, error: "Malformed liveness challenge token." };
   }
-  const expectedSig = import_crypto5.default.createHmac("sha256", params.secretToken).update(encoded).digest("base64url");
+  const expectedSig = import_crypto6.default.createHmac("sha256", params.secretToken).update(encoded).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !import_crypto5.default.timingSafeEqual(sigBuf, expBuf)) {
+  if (sigBuf.length !== expBuf.length || !import_crypto6.default.timingSafeEqual(sigBuf, expBuf)) {
     return { valid: false, error: "Challenge signature mismatch. Please rescan the live QR/code." };
   }
   let payload;
@@ -7597,7 +11324,7 @@ Strict forensic rules:
 
 // src/institute/instituteRouter.ts
 function genId(prefix) {
-  return `${prefix}-${Date.now().toString(36)}-${import_crypto6.default.randomBytes(4).toString("hex")}`;
+  return `${prefix}-${Date.now().toString(36)}-${import_crypto7.default.randomBytes(4).toString("hex")}`;
 }
 function resolveInitialMemberPassword(explicitPassword, instituteDefault) {
   const explicit = typeof explicitPassword === "string" ? explicitPassword.trim() : "";
@@ -7683,7 +11410,7 @@ function normalizeQuestionItem(raw, index, fallbackTopic) {
     }
   }
   return {
-    id: String(raw.id || `q-${index + 1}-${import_crypto6.default.createHash("md5").update(qText).digest("hex").slice(0, 6)}`),
+    id: String(raw.id || `q-${index + 1}-${import_crypto7.default.createHash("md5").update(qText).digest("hex").slice(0, 6)}`),
     question: qText,
     options: opts,
     correctAnswerIndex: correctIndex,
@@ -7772,7 +11499,7 @@ function sanitizeAndEnforceMcqs(rawQuestions, countNum, sourceTitles) {
       }
     }
     sanitized.push({
-      id: `q-${sanitized.length + 1}-${import_crypto6.default.randomBytes(3).toString("hex")}`,
+      id: `q-${sanitized.length + 1}-${import_crypto7.default.randomBytes(3).toString("hex")}`,
       question: qText,
       options: rawOpts,
       correctAnswerIndex: correctIndex,
@@ -7786,7 +11513,7 @@ function sanitizeAndEnforceMcqs(rawQuestions, countNum, sourceTitles) {
     const idx = sanitized.length + 1;
     const t = sourceTitles[idx % (sourceTitles.length || 1)] || "Study Assessment";
     sanitized.push({
-      id: `q-${idx}-${import_crypto6.default.randomBytes(3).toString("hex")}`,
+      id: `q-${idx}-${import_crypto7.default.randomBytes(3).toString("hex")}`,
       question: `Key concept synthesis question ${idx} regarding ${t}`,
       options: [
         `Primary validated principle ${idx}`,
@@ -8101,13 +11828,18 @@ function registerInstituteRoutes(app2, deps) {
       return null;
     }
     if (member && member.mustResetPassword && effectiveRole !== "platform_admin") {
-      res.status(403).json({
-        success: false,
-        errorCode: "MUST_RESET_PASSWORD",
-        mustResetPassword: true,
-        error: "For your security, please replace your temporary password before accessing institute resources."
-      });
-      return null;
+      const freshMustReset = await instituteStore.checkFreshMemberMustResetFromSupabase(member.id);
+      if (freshMustReset === false) {
+        member.mustResetPassword = false;
+      } else {
+        res.status(403).json({
+          success: false,
+          errorCode: "MUST_RESET_PASSWORD",
+          mustResetPassword: true,
+          error: "For your security, please replace your temporary password before accessing institute resources."
+        });
+        return null;
+      }
     }
     return {
       userId: auth.userId,
@@ -8188,6 +11920,17 @@ function registerInstituteRoutes(app2, deps) {
     const members = instituteStore.getMembers().filter(
       (m) => (m.userId === auth.userId || userEmailClean && m.email && m.email.toLowerCase().trim() === userEmailClean) && m.status !== "deleted"
     );
+    const membersNeedingFreshCheck = members.filter((m) => m.mustResetPassword);
+    if (membersNeedingFreshCheck.length > 0) {
+      await Promise.all(
+        membersNeedingFreshCheck.map(async (m) => {
+          const freshFlag = await instituteStore.checkFreshMemberMustResetFromSupabase(m.id);
+          if (freshFlag !== null) {
+            m.mustResetPassword = freshFlag;
+          }
+        })
+      );
+    }
     const memberships = members.map((m) => {
       const inst = institutes.find((i) => i.id === m.instituteId);
       if (!inst) return null;
@@ -8219,39 +11962,40 @@ function registerInstituteRoutes(app2, deps) {
         });
       }
     }
-    const mySavedNotes = serverDb2.getNotes().filter((n) => n.userId === auth.userId && !n.isDeleted).slice(0, 50).map((n) => ({
+    const hasTeacherOrAdminRole = auth.isPlatformAdmin || memberships.some((item) => item?.member?.role === "teacher" || item?.member?.role === "institute_admin");
+    const mySavedNotes = hasTeacherOrAdminRole ? serverDb2.getNotes().filter((n) => n.userId === auth.userId && !n.isDeleted).slice(0, 50).map((n) => ({
       id: n.id,
       title: n.title,
       hasHandwritten: Boolean(n.handwrittenText),
       createdAt: n.date || n.createdAt
-    }));
-    const mySavedQuizzes = serverDb2.getQuizzes().filter((q) => q.userId === auth.userId).slice(0, 50).map((q) => ({
+    })) : [];
+    const mySavedQuizzes = hasTeacherOrAdminRole ? serverDb2.getQuizzes().filter((q) => q.userId === auth.userId).slice(0, 50).map((q) => ({
       id: q.id,
       noteId: q.noteId,
       title: q.title,
       questionCount: Array.isArray(q.questions) ? q.questions.length : 0,
       createdAt: q.createdAt
-    }));
-    const mySavedFlashcards = serverDb2.getFlashcardSets().filter((f) => f.userId === auth.userId).slice(0, 50).map((f) => ({
+    })) : [];
+    const mySavedFlashcards = hasTeacherOrAdminRole ? serverDb2.getFlashcardSets().filter((f) => f.userId === auth.userId).slice(0, 50).map((f) => ({
       id: f.id,
       noteId: f.noteId,
       title: f.title,
       cardCount: Array.isArray(f.cards) ? f.cards.length : 0,
       createdAt: f.createdAt
-    }));
-    const mySavedMindmaps = serverDb2.getMindMaps().filter((m) => m.userId === auth.userId).slice(0, 50).map((m) => ({
+    })) : [];
+    const mySavedMindmaps = hasTeacherOrAdminRole ? serverDb2.getMindMaps().filter((m) => m.userId === auth.userId).slice(0, 50).map((m) => ({
       id: m.id,
       noteId: m.noteId,
       title: m.title,
       createdAt: m.createdAt
-    }));
-    const mySavedLearningPaths = serverDb2.getLearningPathCourses().filter((lp) => lp.userId === auth.userId).slice(0, 50).map((lp) => ({
+    })) : [];
+    const mySavedLearningPaths = hasTeacherOrAdminRole ? serverDb2.getLearningPathCourses().filter((lp) => lp.userId === auth.userId).slice(0, 50).map((lp) => ({
       id: lp.id,
       noteId: lp.noteId,
       title: lp.title,
       lessonCount: Array.isArray(lp.lessons) ? lp.lessons.length : 0,
       createdAt: lp.createdAt
-    }));
+    })) : [];
     return res.json({
       success: true,
       isPlatformAdmin: auth.isPlatformAdmin,
@@ -8711,20 +12455,22 @@ function registerInstituteRoutes(app2, deps) {
           }
         }
         if (!isValidPassword && inst && matchedMember2) {
-          const customStudentPass = (inst.defaultStudentPassword || "Student@123").trim();
-          const customTeacherPass = (inst.defaultTeacherPassword || "Teacher@123").trim();
-          if (matchedMember2.role === "institute_student") {
-            if (rawPassword === customStudentPass || rawPassword === "Student@123") isValidPassword = true;
-          } else if (matchedMember2.role === "teacher" || matchedMember2.role === "institute_admin") {
-            if (rawPassword === customTeacherPass || rawPassword === "Teacher@123") isValidPassword = true;
-          }
-          if (isValidPassword) {
-            targetUser2.passwordHash = hashPassword(rawPassword);
-            serverDb2.setUsers(users);
-            usersMutated2 = true;
-            matchedMember2.mustResetPassword = true;
-            instituteStore.setMembers(members);
-            membersMutated2 = true;
+          const eligibleForDefaultFallback = (matchedMember2.role === "institute_student" || matchedMember2.role === "teacher") && (!targetUser2.passwordHash || matchedMember2.mustResetPassword === true);
+          if (eligibleForDefaultFallback) {
+            const customStudentPass = (inst.defaultStudentPassword || "Student@123").trim();
+            const customTeacherPass = (inst.defaultTeacherPassword || "Teacher@123").trim();
+            if (matchedMember2.role === "institute_student") {
+              if (rawPassword === customStudentPass || rawPassword === "Student@123") isValidPassword = true;
+            } else if (matchedMember2.role === "teacher") {
+              if (rawPassword === customTeacherPass || rawPassword === "Teacher@123") isValidPassword = true;
+            }
+            if (isValidPassword) {
+              targetUser2.passwordHash = hashPassword(rawPassword);
+              serverDb2.setUsers(users);
+              usersMutated2 = true;
+              matchedMember2.mustResetPassword = true;
+              membersMutated2 = true;
+            }
           }
         }
         if (!isValidPassword) {
@@ -8789,17 +12535,15 @@ function registerInstituteRoutes(app2, deps) {
       if (matchedMember?.id) {
         instituteStore.recordMemberLogin(matchedMember.id, matchedMember.instituteId);
       }
-      if (usersMutated) {
-        await serverDb2.flushCriticalSync();
-      } else {
-        await serverDb2.syncSessionsToSupabase(true);
-      }
-      if (membersMutated) {
-        await instituteStore.flushCriticalSync();
-      }
-      if (matchedMember?.id) {
-        await instituteStore.flushMemberCrmMetaOnly();
-      }
+      await Promise.all([
+        usersMutated ? serverDb2.flushCriticalSync() : serverDb2.syncSessionsToSupabase(true),
+        membersMutated && matchedMember?.id && !String(matchedMember.id).startsWith("mem-admin-") ? instituteStore.syncSingleMemberMustResetToSupabase(
+          matchedMember.id,
+          Boolean(matchedMember.mustResetPassword),
+          matchedMember.userId
+        ) : Promise.resolve(),
+        matchedMember?.id ? instituteStore.flushMemberCrmMetaOnly() : Promise.resolve()
+      ]);
       const safeUser = sanitizeUserForClient(targetUser);
       const enrichedUser = {
         ...safeUser,
@@ -8826,15 +12570,17 @@ function registerInstituteRoutes(app2, deps) {
     if (!auth) {
       return res.status(401).json({ success: false, error: "Unauthorized" });
     }
-    const { newPassword, confirmPassword } = req.body;
-    const passCheck = validateStrongPassword(String(newPassword || ""));
+    const { newPassword, confirmPassword } = req.body || {};
+    const cleanNewPass = String(newPassword || "").trim();
+    const cleanConfirm = String(confirmPassword || "").trim();
+    const passCheck = validateStrongPassword(cleanNewPass);
     if (!passCheck.isValid) {
       return res.status(400).json({
         success: false,
         error: passCheck.reason
       });
     }
-    if (newPassword !== confirmPassword) {
+    if (cleanNewPass !== cleanConfirm) {
       return res.status(400).json({ success: false, error: "Passwords do not match." });
     }
     const users = serverDb2.getUsers();
@@ -8842,7 +12588,6 @@ function registerInstituteRoutes(app2, deps) {
     if (uIdx === -1) {
       return res.status(404).json({ success: false, error: "User not found." });
     }
-    const cleanNewPass = String(newPassword || "").trim();
     if (users[uIdx].passwordHash && verifyPassword(cleanNewPass, users[uIdx].passwordHash).valid) {
       return res.status(400).json({
         success: false,
@@ -8853,23 +12598,31 @@ function registerInstituteRoutes(app2, deps) {
     serverDb2.setUsers(users);
     const authEmailClean = (auth.userObj?.email || users[uIdx]?.email || "").toLowerCase().trim();
     const members = instituteStore.getMembers();
+    const updatedMemberIds = [];
+    let primaryUpdatedMember = null;
     for (const m of members) {
       if (m.userId === auth.userId || authEmailClean && m.email && m.email.toLowerCase().trim() === authEmailClean) {
         m.mustResetPassword = false;
         m.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        if (!m.id.startsWith("mem-admin-")) {
+          updatedMemberIds.push(m.id);
+        }
+        if (!primaryUpdatedMember) primaryUpdatedMember = m;
       }
     }
-    instituteStore.setMembers(members);
     await serverDb2.refreshSessionsFromSupabase();
     serverDb2.revokeUserSessions(auth.userId);
     const freshSession = serverDb2.issueSessionPair(auth.userId, { tokenPrefix: "inst-sess-" });
-    await serverDb2.flushCriticalSync();
-    await instituteStore.flushCriticalSync();
+    await Promise.all([
+      serverDb2.flushCriticalSync(),
+      ...updatedMemberIds.map((id) => instituteStore.syncSingleMemberMustResetToSupabase(id, false))
+    ]);
     return res.json({
       success: true,
       token: freshSession.token,
       refreshToken: freshSession.refreshToken,
       expiresAt: freshSession.expiresAt,
+      member: primaryUpdatedMember,
       message: "Your personal password has been set successfully."
     });
   });
@@ -9234,7 +12987,7 @@ function registerInstituteRoutes(app2, deps) {
     const safeInstCode = String(params.institute.code || "INST").toUpperCase();
     let loginId = `ELX-${safeInstCode}-STU-${seqNum}`;
     while (members.some((m) => m.loginId && m.loginId.toLowerCase() === loginId.toLowerCase())) {
-      loginId = `ELX-${safeInstCode}-STU-${seqNum}-${import_crypto6.default.randomBytes(2).toString("hex").toUpperCase()}`;
+      loginId = `ELX-${safeInstCode}-STU-${seqNum}-${import_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`;
     }
     const internalEmail = cleanEmail || `${loginId.toLowerCase()}@student.${safeInstCode.toLowerCase()}.elitelearnx.local`;
     const startIso = params.planStartDate ? new Date(params.planStartDate).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
@@ -10120,6 +13873,51 @@ function registerInstituteRoutes(app2, deps) {
         studentsNeededToActivate: Math.max(0, effectiveThreshold - batch.studentIds.length)
       }
     });
+  });
+  app2.delete("/api/institute/:instituteId/batches/:batchId", async (req, res) => {
+    const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+      "platform_admin",
+      "institute_admin"
+    ]);
+    if (!ctx) return;
+    try {
+      const result = await instituteStore.deleteBatchFromCloud(ctx.institute.id, req.params.batchId);
+      if (!result) {
+        return res.status(404).json({ success: false, error: "Batch not found." });
+      }
+      const supabasePathsToDelete = [];
+      for (const att of result.orphanedAttachments) {
+        if (att.storageBackend === "local" || att.storagePath.startsWith("local:")) {
+          const diskPath = resolveSafeLocalUploadPath(att.storagePath);
+          if (diskPath && import_fs5.default.existsSync(diskPath)) {
+            try {
+              import_fs5.default.unlinkSync(diskPath);
+            } catch (_) {
+            }
+          }
+        } else {
+          supabasePathsToDelete.push(att.storagePath);
+        }
+      }
+      if (supabasePathsToDelete.length > 0 && USE_SUPABASE) {
+        const adminClient = getSupabaseAdmin();
+        if (adminClient?.storage) {
+          await adminClient.storage.from(CLASSROOM_STORAGE_BUCKET).remove(supabasePathsToDelete).catch(() => {
+          });
+        }
+      }
+      return res.json({
+        success: true,
+        batchId: req.params.batchId,
+        batchName: result.batch.name,
+        unassignedMembersCount: result.unassignedMembersCount,
+        deletedTimetableCount: result.deletedTimetableCount,
+        deletedClassroomPostsCount: result.deletedClassroomPostsCount,
+        message: `Batch "${result.batch.name}" permanently deleted.`
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to delete batch." });
+    }
   });
   app2.post("/api/institute/:instituteId/folders", async (req, res) => {
     const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
@@ -11284,7 +15082,7 @@ ${combinedContent}
         else if (Array.isArray(objAny.mcqs)) parsedQuestions = objAny.mcqs;
       }
       const sanitizedQuestions = sanitizeAndEnforceMcqs(parsedQuestions, targetCount, resolved.titles);
-      const canonicalSetId = `inst-qset-${Date.now()}-${import_crypto6.default.randomBytes(3).toString("hex")}`;
+      const canonicalSetId = `inst-qset-${Date.now()}-${import_crypto7.default.randomBytes(3).toString("hex")}`;
       return res.json({
         success: true,
         canonicalSetId,
@@ -11596,6 +15394,7 @@ ${combinedContent}
           createdAt: nowIso
         });
         instituteStore.setNotices(notices);
+        await instituteStore.flushCriticalSync();
       }
       return res.json({
         success: true,
@@ -12032,6 +15831,15 @@ ${combinedContent}
     } catch (wtErr) {
     }
     const canSeeDetails = exam.resultsReleased || exam.resultReleaseMode === "immediate";
+    if (canSeeDetails) {
+      const notifCfg = getEffectiveParentNotificationSettings(ctx.institute);
+      if (notifCfg.enabled && notifCfg.testReport.channel !== "off" && notifCfg.testReport.autoSendOnSubmit) {
+        sendTestReportAlertsForExam(ctx.institute, exam, {
+          studentMemberId: ctx.member?.id || ctx.userId
+        }).catch(() => {
+        });
+      }
+    }
     return res.json({
       success: true,
       duplicate: false,
@@ -12110,6 +15918,13 @@ ${combinedContent}
     exam.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     instituteStore.setExams(exams);
     await instituteStore.flushExamReportsToSupabase();
+    if (resultsReleased === true) {
+      const notifCfg = getEffectiveParentNotificationSettings(ctx.institute);
+      if (notifCfg.enabled && notifCfg.testReport.channel !== "off" && notifCfg.testReport.autoSendOnRelease) {
+        sendTestReportAlertsForExam(ctx.institute, exam).catch(() => {
+        });
+      }
+    }
     return res.json({ success: true, exam });
   });
   app2.get("/api/institute/:instituteId/reports/exam/:examId", async (req, res) => {
@@ -12667,6 +16482,7 @@ ${combinedContent}
     };
     notices.unshift(notice);
     instituteStore.setNotices(notices);
+    await instituteStore.flushCriticalSync();
     return res.json({ success: true, notice });
   });
   app2.delete("/api/institute/:instituteId/notices/:noticeId", async (req, res) => {
@@ -12676,7 +16492,7 @@ ${combinedContent}
       "teacher"
     ]);
     if (!ctx) return;
-    const deleted = instituteStore.deleteNotice(ctx.institute.id, req.params.noticeId);
+    const deleted = await instituteStore.deleteNoticeFromCloud(ctx.institute.id, req.params.noticeId);
     if (!deleted) {
       return res.status(404).json({ success: false, error: "Notice not found." });
     }
@@ -12700,6 +16516,7 @@ ${combinedContent}
     if (!notice.readByUserIds.includes(ctx.userId)) {
       notice.readByUserIds.push(ctx.userId);
       instituteStore.setNotices(notices);
+      await instituteStore.flushCriticalSync();
     }
     return res.json({ success: true });
   });
@@ -12757,6 +16574,7 @@ ${combinedContent}
     };
     timetable.push(entry);
     instituteStore.setTimetable(timetable);
+    await instituteStore.flushCriticalSync();
     return res.json({ success: true, entry });
   });
   app2.delete("/api/institute/:instituteId/timetable/:timetableId", async (req, res) => {
@@ -12766,7 +16584,7 @@ ${combinedContent}
       "teacher"
     ]);
     if (!ctx) return;
-    const deleted = instituteStore.deleteTimetableEntry(ctx.institute.id, req.params.timetableId);
+    const deleted = await instituteStore.deleteTimetableEntryFromCloud(ctx.institute.id, req.params.timetableId);
     if (!deleted) {
       return res.status(404).json({ success: false, error: "Timetable entry not found." });
     }
@@ -12874,7 +16692,7 @@ ${combinedContent}
       const buffer = Buffer.from(JSON.stringify(requestData));
       const base64Payload = buffer.toString("base64");
       const stringToSign = base64Payload + "/pg/v1/pay" + saltKey;
-      const sha256 = import_crypto6.default.createHash("sha256").update(stringToSign).digest("hex");
+      const sha256 = import_crypto7.default.createHash("sha256").update(stringToSign).digest("hex");
       const xVerify = sha256 + "###" + saltIndex;
       const gatewayUrl = isProd ? "https://api.phonepe.com/apis/hermes/pg/v1/pay" : "https://api-preprod.phonepe.com/apis/pg-sandbox/pg/v1/pay";
       const simulationUrl = !isProd ? `/payment/phonepe/simulate?txnId=${txnId}&userId=${ctx.userId}&instituteId=${ctx.institute.id}&amountInr=${numericAmount}&purpose=institute_topup&amount=${amountInPaise}&base64=${encodeURIComponent(base64Payload)}&xVerify=${encodeURIComponent(xVerify)}&redirectUrl=${encodeURIComponent(redirectUrl)}` : void 0;
@@ -13848,9 +17666,9 @@ ${combinedContent}
       }
       await instituteStore.refreshAttendanceAndFacesFromSupabase();
       const now = /* @__PURE__ */ new Date();
-      const secretToken = import_crypto6.default.randomBytes(16).toString("hex");
+      const secretToken = import_crypto7.default.randomBytes(16).toString("hex");
       const session = {
-        id: `att-sess-${Date.now()}-${import_crypto6.default.randomBytes(4).toString("hex")}`,
+        id: `att-sess-${Date.now()}-${import_crypto7.default.randomBytes(4).toString("hex")}`,
         instituteId,
         teacherId: ctx.userId,
         teacherName: ctx.member?.name || ctx.userObj?.name || "Teacher",
@@ -13940,6 +17758,11 @@ ${combinedContent}
         return res.status(404).json({ success: false, error: "Session not found." });
       }
       await instituteStore.flushAttendanceAndFacesOnly();
+      const notifCfg = getEffectiveParentNotificationSettings(ctx.institute);
+      if (notifCfg.enabled && notifCfg.instantAbsent.channel !== "off") {
+        sendInstantAbsentAlertsForSession(ctx.institute, ended).catch(() => {
+        });
+      }
       return res.json({ success: true, session: ended, message: "Attendance session successfully ended." });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message || "Failed to end session." });
@@ -14284,7 +18107,7 @@ ${combinedContent}
         });
       }
       const record = {
-        id: `att-rec-${Date.now()}-${import_crypto6.default.randomBytes(4).toString("hex")}`,
+        id: `att-rec-${Date.now()}-${import_crypto7.default.randomBytes(4).toString("hex")}`,
         sessionId: session.id,
         instituteId,
         batchId: session.batchId,
@@ -14506,7 +18329,13 @@ ${combinedContent}
           status: rec ? rec.status : isStillOpen ? "pending" : "absent",
           verificationMethod: rec?.verificationMethod,
           distanceMeters: rec?.distanceMeters,
-          faceConfidenceScore: rec?.faceConfidenceScore
+          faceConfidenceScore: rec?.faceConfidenceScore,
+          isManualOverride: Boolean(rec?.isManualOverride || rec?.verificationMethod === "manual_override"),
+          manualRemark: rec?.manualRemark,
+          manualUpdatedByName: rec?.manualUpdatedByName,
+          manualUpdatedByRole: rec?.manualUpdatedByRole,
+          manualUpdatedAt: rec?.manualUpdatedAt,
+          previousStatus: rec?.previousStatus
         });
       }
       for (const rec of uniqueEnrichedRecords) {
@@ -14526,7 +18355,13 @@ ${combinedContent}
           status: rec.status,
           verificationMethod: rec.verificationMethod,
           distanceMeters: rec.distanceMeters,
-          faceConfidenceScore: rec.faceConfidenceScore
+          faceConfidenceScore: rec.faceConfidenceScore,
+          isManualOverride: Boolean(rec.isManualOverride || rec.verificationMethod === "manual_override"),
+          manualRemark: rec.manualRemark,
+          manualUpdatedByName: rec.manualUpdatedByName,
+          manualUpdatedByRole: rec.manualUpdatedByRole,
+          manualUpdatedAt: rec.manualUpdatedAt,
+          previousStatus: rec.previousStatus
         });
       }
       entries.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -14836,7 +18671,13 @@ ${combinedContent}
           status: rec ? rec.status : isOpen ? "pending" : "absent",
           verificationMethod: rec?.verificationMethod,
           distanceMeters: rec?.distanceMeters,
-          faceConfidenceScore: rec?.faceConfidenceScore
+          faceConfidenceScore: rec?.faceConfidenceScore,
+          isManualOverride: Boolean(rec?.isManualOverride || rec?.verificationMethod === "manual_override"),
+          manualRemark: rec?.manualRemark,
+          manualUpdatedByName: rec?.manualUpdatedByName,
+          manualUpdatedByRole: rec?.manualUpdatedByRole,
+          manualUpdatedAt: rec?.manualUpdatedAt,
+          previousStatus: rec?.previousStatus
         });
       }
       for (const rec of uniqueRecords) {
@@ -14857,7 +18698,13 @@ ${combinedContent}
           status: rec.status,
           verificationMethod: rec.verificationMethod,
           distanceMeters: rec.distanceMeters,
-          faceConfidenceScore: rec.faceConfidenceScore
+          faceConfidenceScore: rec.faceConfidenceScore,
+          isManualOverride: Boolean(rec.isManualOverride || rec.verificationMethod === "manual_override"),
+          manualRemark: rec.manualRemark,
+          manualUpdatedByName: rec.manualUpdatedByName,
+          manualUpdatedByRole: rec.manualUpdatedByRole,
+          manualUpdatedAt: rec.manualUpdatedAt,
+          previousStatus: rec.previousStatus
         });
       }
       entries.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -14945,6 +18792,181 @@ ${combinedContent}
       });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message || "Failed to load student CRM dossier." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/crm/students/:memberId/attendance/manual-override", async (req, res) => {
+    try {
+      const { instituteId, memberId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshAttendanceAndFacesFromSupabase();
+      const members = instituteStore.getMembers();
+      const student = members.find(
+        (m) => m.instituteId === instituteId && m.status !== "deleted" && m.role === "institute_student" && (m.id === memberId || m.userId === memberId)
+      );
+      if (!student) {
+        return res.status(404).json({ success: false, error: "Student not found in this institute." });
+      }
+      const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === instituteId);
+      const studentBatchIds = new Set(student.batchIds || []);
+      for (const b of allBatches) {
+        if ((b.studentIds || []).includes(student.userId)) studentBatchIds.add(b.id);
+      }
+      if (ctx.effectiveRole === "teacher") {
+        const teacherBatchIds = new Set(ctx.member?.batchIds || []);
+        for (const b of allBatches) {
+          if ((b.teacherIds || []).includes(ctx.userId)) teacherBatchIds.add(b.id);
+        }
+        const sharesBatch = Array.from(studentBatchIds).some((bId) => teacherBatchIds.has(bId));
+        if (!sharesBatch) {
+          return res.status(403).json({
+            success: false,
+            error: "Access Denied: You can only update attendance for students in your assigned batches."
+          });
+        }
+      }
+      const rawSessionId = String(req.body?.sessionId || "").trim();
+      const rawStatus = String(req.body?.status || "").trim().toLowerCase();
+      const cleanRemark = String(req.body?.remark || "").trim().replace(/\s+/g, " ");
+      if (!rawSessionId) {
+        return res.status(400).json({ success: false, error: "sessionId is required." });
+      }
+      if (rawStatus !== "present" && rawStatus !== "absent") {
+        return res.status(400).json({ success: false, error: "Status must be either present or absent." });
+      }
+      if (cleanRemark.length < 3 || cleanRemark.length > 500) {
+        return res.status(400).json({
+          success: false,
+          error: "Please provide a valid remark/reason (3 to 500 characters) explaining why attendance was changed manually."
+        });
+      }
+      const candidateStudentIds = new Set(
+        [student.id, student.userId, student.loginId].filter(Boolean)
+      );
+      const sessionObj = instituteStore.listAttendanceSessions(instituteId).find((s) => s.id === rawSessionId);
+      const existing = instituteStore.getAttendanceRecordsForSession(rawSessionId).find((r) => r.instituteId === instituteId && candidateStudentIds.has(r.studentId));
+      if (!sessionObj && !existing) {
+        return res.status(404).json({
+          success: false,
+          error: "Attendance session or record not found for manual update."
+        });
+      }
+      const batchMap = new Map(allBatches.map((b) => [b.id, b.name]));
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const updaterName = ctx.member?.name || ctx.userObj?.name || (ctx.effectiveRole === "teacher" ? "Teacher" : "Institute Admin");
+      const resolvedBatchId = existing?.batchId || sessionObj?.batchId || Array.from(studentBatchIds)[0] || "";
+      const resolvedBatchName = existing?.batchName || sessionObj?.batchName || batchMap.get(resolvedBatchId) || "General";
+      const resolvedSubject = existing?.subject || sessionObj?.subject || resolvedBatchName || "General";
+      const resolvedTimestamp = existing?.timestamp || sessionObj?.createdAt || nowIso;
+      const updatedRecord = {
+        id: existing?.id || genId("att"),
+        sessionId: rawSessionId,
+        instituteId,
+        batchId: resolvedBatchId,
+        batchName: resolvedBatchName,
+        subject: resolvedSubject,
+        teacherId: existing?.teacherId || sessionObj?.teacherId || ctx.userId,
+        teacherName: existing?.teacherName || sessionObj?.teacherName || updaterName,
+        studentId: existing?.studentId || student.id || student.userId,
+        studentName: existing?.studentName || student.name || "Student",
+        studentLoginId: existing?.studentLoginId || student.loginId || "",
+        timestamp: resolvedTimestamp,
+        status: rawStatus,
+        verificationMethod: "manual_override",
+        studentLat: existing?.studentLat || 0,
+        studentLng: existing?.studentLng || 0,
+        distanceMeters: existing?.distanceMeters || 0,
+        faceVerified: existing?.faceVerified || false,
+        faceConfidenceScore: existing?.faceConfidenceScore || 0,
+        capturedFacePhotoUrl: existing?.capturedFacePhotoUrl || "",
+        deviceInfo: existing?.deviceInfo || "",
+        ipAddress: existing?.ipAddress || "",
+        isManualOverride: true,
+        manualRemark: cleanRemark,
+        manualUpdatedById: ctx.userId,
+        manualUpdatedByName: updaterName,
+        manualUpdatedByRole: ctx.effectiveRole,
+        manualUpdatedAt: nowIso,
+        previousStatus: existing?.status || "absent"
+      };
+      instituteStore.recordAttendance(updatedRecord);
+      await instituteStore.flushAttendanceAndFacesOnly();
+      return res.json({
+        success: true,
+        message: `Attendance updated to ${rawStatus.toUpperCase()} manually.`,
+        record: updatedRecord
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to update attendance manually." });
+    }
+  });
+  app2.get("/api/institute/:instituteId/reports/student-monthly", async (req, res) => {
+    try {
+      const { instituteId } = req.params;
+      const ctx = await authorizeInstituteAccess(req, res, instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase()
+      ]);
+      const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
+      if (autoCount > 0) {
+        await instituteStore.flushExamReportsToSupabase();
+      }
+      const members = instituteStore.getMembers();
+      let student;
+      if (ctx.effectiveRole === "institute_student") {
+        student = (ctx.member && ctx.member.instituteId === instituteId && ctx.member.status !== "deleted" ? ctx.member : void 0) || members.find(
+          (m) => m.instituteId === instituteId && m.status !== "deleted" && m.role === "institute_student" && (m.userId === ctx.userId || m.id === ctx.userId)
+        );
+      } else {
+        const requestedId = String(req.query.studentMemberId || "").trim();
+        if (!requestedId) {
+          return res.status(400).json({ success: false, error: "studentMemberId query parameter is required." });
+        }
+        student = members.find(
+          (m) => m.instituteId === instituteId && m.status !== "deleted" && m.role === "institute_student" && (m.id === requestedId || m.userId === requestedId)
+        );
+      }
+      if (!student) {
+        return res.status(404).json({ success: false, error: "Student not found in this institute." });
+      }
+      const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === instituteId);
+      const studentBatchIds = new Set(student.batchIds || []);
+      for (const b of allBatches) {
+        if ((b.studentIds || []).includes(student.userId)) studentBatchIds.add(b.id);
+      }
+      if (ctx.effectiveRole === "teacher") {
+        const teacherBatchIds = new Set(ctx.member?.batchIds || []);
+        const sharesBatch = Array.from(studentBatchIds).some((bId) => teacherBatchIds.has(bId));
+        if (!sharesBatch) {
+          return res.status(403).json({
+            success: false,
+            error: "Access Denied: Student is not in your assigned batches."
+          });
+        }
+      }
+      const payload = buildStudentMonthlyReportData(ctx.institute, student, {
+        rawMonth: String(req.query.month || ""),
+        forStudentViewer: ctx.effectiveRole === "institute_student"
+      });
+      return res.json(payload);
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: err.message || "Failed to generate student monthly report."
+      });
     }
   });
   app2.get("/api/institute/:instituteId/crm/teachers/:memberId", async (req, res) => {
@@ -15072,6 +19094,1041 @@ ${combinedContent}
       return res.status(500).json({ success: false, error: err.message || "Failed to load teacher CRM dossier." });
     }
   });
+  const CLASSROOM_STORAGE_BUCKET = "institute-classroom-files";
+  const CLASSROOM_MAX_FILE_BYTES = 25 * 1024 * 1024;
+  const CLASSROOM_LOCAL_UPLOAD_DIR = import_path5.default.join(process.cwd(), "data", "classroom_uploads");
+  let classroomBucketVerified = false;
+  const CLASSROOM_ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".doc",
+    ".docx",
+    ".ppt",
+    ".pptx",
+    ".xls",
+    ".xlsx",
+    ".csv",
+    ".txt"
+  ]);
+  const CLASSROOM_ALLOWED_MIME_TYPES = /* @__PURE__ */ new Set([
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "text/csv",
+    "application/csv",
+    "text/plain",
+    "application/octet-stream"
+  ]);
+  function sanitizeClassroomFileName(rawName) {
+    const base = import_path5.default.basename(String(rawName || "document")).replace(/[\0<>:"/\\|?*]+/g, "_").trim();
+    const cleaned = base.replace(/\s+/g, "_").slice(0, 120);
+    return cleaned || "document";
+  }
+  function classifyAttachmentKind(mimeType, fileName) {
+    const mime = String(mimeType || "").toLowerCase();
+    const ext = import_path5.default.extname(String(fileName || "")).toLowerCase();
+    if (mime === "application/pdf" || ext === ".pdf") return "pdf";
+    if (mime.startsWith("image/") || [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)) return "image";
+    if (mime.includes("word") || ext === ".doc" || ext === ".docx" || ext === ".txt") return "doc";
+    if (mime.includes("presentation") || mime.includes("powerpoint") || ext === ".ppt" || ext === ".pptx") return "slide";
+    if (mime.includes("spreadsheet") || mime.includes("excel") || mime.includes("csv") || [".xls", ".xlsx", ".csv"].includes(ext)) return "sheet";
+    return "other";
+  }
+  function isAllowedClassroomFile(fileName, mimeType) {
+    const ext = import_path5.default.extname(String(fileName || "")).toLowerCase();
+    const mime = String(mimeType || "").toLowerCase().split(";")[0].trim();
+    if (!CLASSROOM_ALLOWED_EXTENSIONS.has(ext)) return false;
+    if (mime && !CLASSROOM_ALLOWED_MIME_TYPES.has(mime)) return false;
+    return true;
+  }
+  function validateClassroomExternalLinks(rawLinks) {
+    if (!Array.isArray(rawLinks)) return [];
+    const out = [];
+    for (const item of rawLinks.slice(0, 10)) {
+      if (!item || typeof item !== "object") continue;
+      const rawUrl2 = String(item.url || "").trim();
+      if (!rawUrl2) continue;
+      try {
+        const parsed = new URL(rawUrl2);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+        const title = String(item.title || parsed.hostname || "Reference Link").trim().slice(0, 120);
+        out.push({
+          id: String(item.id || genId("clnk")).slice(0, 64),
+          title,
+          url: parsed.toString()
+        });
+      } catch {
+      }
+    }
+    return out;
+  }
+  function sanitizeClassroomAttachments(rawAttachments, instituteId) {
+    if (!Array.isArray(rawAttachments)) return [];
+    const out = [];
+    for (const att of rawAttachments.slice(0, 15)) {
+      if (!att || typeof att !== "object") continue;
+      const storagePath = String(att.storagePath || "").trim();
+      const backend = att.storageBackend === "local" || storagePath.startsWith("local:") ? "local" : "supabase";
+      const expectedPrefix = backend === "local" ? `local:${instituteId}/` : `${instituteId}/`;
+      if (!storagePath.startsWith(expectedPrefix) || storagePath.includes("..")) {
+        continue;
+      }
+      const fileName = sanitizeClassroomFileName(att.fileName || "file");
+      const mimeType = String(att.mimeType || "application/octet-stream").slice(0, 120);
+      if (!isAllowedClassroomFile(fileName, mimeType)) continue;
+      const fileSize = Math.max(0, Math.min(CLASSROOM_MAX_FILE_BYTES, Number(att.fileSize || 0)));
+      out.push({
+        id: String(att.id || genId("catt")).slice(0, 64),
+        fileName,
+        mimeType,
+        fileSize,
+        storagePath,
+        storageBackend: backend,
+        kind: classifyAttachmentKind(mimeType, fileName),
+        uploadedAt: String(att.uploadedAt || (/* @__PURE__ */ new Date()).toISOString())
+      });
+    }
+    return out;
+  }
+  function resolveSafeLocalUploadPath(storagePath) {
+    if (!storagePath.startsWith("local:")) return null;
+    const rel = storagePath.slice("local:".length);
+    if (!rel || rel.includes("..") || import_path5.default.isAbsolute(rel)) return null;
+    const baseDir = import_path5.default.resolve(CLASSROOM_LOCAL_UPLOAD_DIR);
+    const resolved = import_path5.default.resolve(baseDir, rel);
+    if (!resolved.startsWith(baseDir + import_path5.default.sep)) return null;
+    return resolved;
+  }
+  async function ensureClassroomStorageBucket(adminClient) {
+    if (classroomBucketVerified || !adminClient?.storage) return;
+    try {
+      const { data, error } = await adminClient.storage.getBucket(CLASSROOM_STORAGE_BUCKET);
+      if (data && !error) {
+        classroomBucketVerified = true;
+        return;
+      }
+      const { error: createErr } = await adminClient.storage.createBucket(CLASSROOM_STORAGE_BUCKET, {
+        public: false,
+        fileSizeLimit: CLASSROOM_MAX_FILE_BYTES
+      });
+      if (!createErr || String(createErr.message || "").toLowerCase().includes("already exists")) {
+        classroomBucketVerified = true;
+      } else {
+        console.warn("[Classroom Storage] Could not auto-create bucket:", createErr.message);
+      }
+    } catch (e) {
+      console.warn("[Classroom Storage] Bucket check warning:", e?.message || e);
+    }
+  }
+  function getAllowedBatchesForActor(ctx) {
+    const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === ctx.institute.id && !b.archived && b.status !== "archived");
+    if (ctx.effectiveRole === "platform_admin" || ctx.effectiveRole === "institute_admin") {
+      return allBatches;
+    }
+    const memberBatchSet = new Set(Array.isArray(ctx.member?.batchIds) ? ctx.member.batchIds : []);
+    if (ctx.effectiveRole === "teacher") {
+      return allBatches.filter(
+        (b) => memberBatchSet.has(b.id) || Array.isArray(b.teacherIds) && b.teacherIds.includes(ctx.userId)
+      );
+    }
+    return allBatches.filter(
+      (b) => memberBatchSet.has(b.id) || Array.isArray(b.studentIds) && b.studentIds.includes(ctx.userId)
+    );
+  }
+  app2.post("/api/institute/:instituteId/classroom/upload-url", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      const { batchId, fileName, mimeType = "application/octet-stream", fileSize = 0 } = req.body || {};
+      if (!batchId || !fileName) {
+        return res.status(400).json({ success: false, error: "batchId and fileName are required." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some((b) => b.id === batchId)) {
+        return res.status(403).json({
+          success: false,
+          error: "You do not have permission to upload classroom files to this batch."
+        });
+      }
+      const safeName = sanitizeClassroomFileName(fileName);
+      const cleanMime = String(mimeType || "application/octet-stream").split(";")[0].trim().toLowerCase();
+      if (!isAllowedClassroomFile(safeName, cleanMime)) {
+        return res.status(400).json({
+          success: false,
+          error: "Unsupported file type. Allowed: PDF, Images (PNG/JPG/WEBP), Word, PowerPoint, Excel, CSV, TXT."
+        });
+      }
+      const sizeNum = Number(fileSize || 0);
+      if (sizeNum > CLASSROOM_MAX_FILE_BYTES) {
+        return res.status(400).json({
+          success: false,
+          error: "File exceeds the 25 MB maximum upload size."
+        });
+      }
+      const attachmentId = genId("catt");
+      const relativeStoragePath = `${ctx.institute.id}/${batchId}/${attachmentId}_${safeName}`;
+      const kind = classifyAttachmentKind(cleanMime, safeName);
+      const adminClient = USE_SUPABASE ? getSupabaseAdmin() : null;
+      if (adminClient?.storage) {
+        await ensureClassroomStorageBucket(adminClient);
+        const { data, error } = await adminClient.storage.from(CLASSROOM_STORAGE_BUCKET).createSignedUploadUrl(relativeStoragePath);
+        if (!error && data?.signedUrl && data?.token) {
+          return res.json({
+            success: true,
+            mode: "supabase",
+            bucket: CLASSROOM_STORAGE_BUCKET,
+            attachmentId,
+            fileName: safeName,
+            mimeType: cleanMime || "application/octet-stream",
+            storagePath: data.path || relativeStoragePath,
+            signedUrl: data.signedUrl,
+            token: data.token,
+            kind
+          });
+        }
+        console.warn("[Classroom Upload URL] Supabase signed upload fallback to local:", error?.message);
+      }
+      const localStoragePath = `local:${relativeStoragePath}`;
+      return res.json({
+        success: true,
+        mode: "local",
+        attachmentId,
+        fileName: safeName,
+        mimeType: cleanMime || "application/octet-stream",
+        storagePath: localStoragePath,
+        uploadUrl: `/api/institute/${ctx.institute.id}/classroom/upload-local`,
+        kind
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to prepare file upload." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/classroom/upload-local", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      const { storagePath, fileBase64, mimeType = "", fileName = "" } = req.body || {};
+      if (!storagePath || !fileBase64 || typeof storagePath !== "string" || typeof fileBase64 !== "string") {
+        return res.status(400).json({ success: false, error: "storagePath and fileBase64 are required." });
+      }
+      if (!storagePath.startsWith(`local:${ctx.institute.id}/`)) {
+        return res.status(403).json({ success: false, error: "Invalid tenant storage path." });
+      }
+      const targetPath = resolveSafeLocalUploadPath(storagePath);
+      if (!targetPath) {
+        return res.status(400).json({ success: false, error: "Unsafe storage path." });
+      }
+      const safeName = sanitizeClassroomFileName(fileName || import_path5.default.basename(targetPath));
+      if (!isAllowedClassroomFile(safeName, mimeType)) {
+        return res.status(400).json({ success: false, error: "Unsupported file type." });
+      }
+      const cleanB64 = fileBase64.includes(",") ? fileBase64.split(",").pop() : fileBase64;
+      const buf = Buffer.from(cleanB64, "base64");
+      if (buf.length === 0 || buf.length > CLASSROOM_MAX_FILE_BYTES) {
+        return res.status(400).json({ success: false, error: "Invalid or oversized file payload (max 25 MB)." });
+      }
+      import_fs5.default.mkdirSync(import_path5.default.dirname(targetPath), { recursive: true });
+      import_fs5.default.writeFileSync(targetPath, buf);
+      return res.json({ success: true, storagePath, fileSize: buf.length });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Local file upload failed." });
+    }
+  });
+  app2.get("/api/institute/:instituteId/classroom/posts", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      const allowedBatchMap = new Map(allowedBatches.map((b) => [b.id, b]));
+      const filterBatchId = String(req.query.batchId || "").trim();
+      const filterSubject = String(req.query.subject || "").trim().toLowerCase();
+      const filterPostType = String(req.query.postType || "").trim();
+      const searchQ = String(req.query.search || "").trim().toLowerCase();
+      const allPosts = instituteStore.getClassroomPosts().filter((p) => {
+        if (p.instituteId !== ctx.institute.id) return false;
+        if (!allowedBatchMap.has(p.batchId)) return false;
+        if (p.status === "archived") return false;
+        if (ctx.effectiveRole === "institute_student") {
+          return p.status === "published";
+        }
+        if (ctx.effectiveRole === "teacher" && p.status === "draft") {
+          return p.createdByUserId === ctx.userId;
+        }
+        return true;
+      });
+      const batchScopedPosts = filterBatchId && filterBatchId !== "all" ? allPosts.filter((p) => p.batchId === filterBatchId) : allPosts;
+      const subjectSet = /* @__PURE__ */ new Set();
+      for (const p of batchScopedPosts) {
+        if (p.subject && p.subject.trim()) subjectSet.add(p.subject.trim());
+      }
+      const subjects = Array.from(subjectSet).sort((a, b) => a.localeCompare(b));
+      const filteredPosts = batchScopedPosts.filter((p) => {
+        if (filterSubject && filterSubject !== "all" && p.subject.trim().toLowerCase() !== filterSubject) {
+          return false;
+        }
+        if (filterPostType && filterPostType !== "all" && p.postType !== filterPostType) {
+          return false;
+        }
+        if (searchQ) {
+          const haystack = [
+            p.title,
+            p.subject,
+            p.bodyText,
+            p.createdByName,
+            ...(p.attachments || []).map((a) => a.fileName),
+            ...(p.links || []).map((l) => l.title)
+          ].join(" ").toLowerCase();
+          if (!haystack.includes(searchQ)) return false;
+        }
+        return true;
+      });
+      filteredPosts.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+      const allComments = instituteStore.getClassroomComments().filter((c) => c.instituteId === ctx.institute.id);
+      const commentCountByPost = /* @__PURE__ */ new Map();
+      for (const c of allComments) {
+        commentCountByPost.set(c.postId, (commentCountByPost.get(c.postId) || 0) + 1);
+      }
+      const enrichedPosts = filteredPosts.map((p) => ({
+        ...p,
+        batchName: allowedBatchMap.get(p.batchId)?.name || p.batchName || "Batch",
+        commentCount: commentCountByPost.get(p.id) || 0
+      }));
+      return res.json({
+        success: true,
+        posts: enrichedPosts,
+        subjects,
+        batches: allowedBatches.map((b) => ({
+          id: b.id,
+          name: b.name,
+          courseOrSubject: b.courseOrSubject || b.subject || ""
+        }))
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to load classroom posts." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/classroom/posts", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      const {
+        batchIds,
+        batchId,
+        subject,
+        postType = "material",
+        title,
+        bodyText = "",
+        attachments = [],
+        links = [],
+        dueDate = null,
+        isPinned = false,
+        status = "published"
+      } = req.body || {};
+      const targetBatchIds = Array.isArray(batchIds) && batchIds.length > 0 ? Array.from(new Set(batchIds.map((id) => String(id).trim()).filter(Boolean))) : batchId ? [String(batchId).trim()] : [];
+      if (targetBatchIds.length === 0) {
+        return res.status(400).json({ success: false, error: "Select at least one target batch." });
+      }
+      const cleanSubject = String(subject || "").trim().slice(0, 80);
+      const cleanTitle = String(title || "").trim().slice(0, 200);
+      if (!cleanSubject) {
+        return res.status(400).json({ success: false, error: "Subject is required." });
+      }
+      if (!cleanTitle) {
+        return res.status(400).json({ success: false, error: "Title is required." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      const allowedBatchMap = new Map(allowedBatches.map((b) => [b.id, b]));
+      for (const bId of targetBatchIds) {
+        if (!allowedBatchMap.has(bId)) {
+          return res.status(403).json({
+            success: false,
+            error: "You can only publish to your assigned active batches."
+          });
+        }
+      }
+      const validPostType = ["material", "assignment", "announcement"].includes(postType) ? postType : "material";
+      const validStatus = status === "draft" ? "draft" : "published";
+      const cleanAttachments = sanitizeClassroomAttachments(attachments, ctx.institute.id);
+      const cleanLinks = validateClassroomExternalLinks(links);
+      let cleanDueDate = null;
+      if (dueDate) {
+        const d = new Date(dueDate);
+        if (!isNaN(d.getTime())) cleanDueDate = d.toISOString();
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const authorName = ctx.member?.name || ctx.userObj?.name || "Instructor";
+      const createdPosts = [];
+      for (const bId of targetBatchIds) {
+        const post = {
+          id: genId("cpost"),
+          instituteId: ctx.institute.id,
+          batchId: bId,
+          batchName: allowedBatchMap.get(bId)?.name || "Batch",
+          subject: cleanSubject,
+          postType: validPostType,
+          title: cleanTitle,
+          bodyText: String(bodyText || "").trim().slice(0, 15e3),
+          attachments: cleanAttachments.map((a) => ({ ...a })),
+          links: cleanLinks.map((l) => ({ ...l })),
+          dueDate: cleanDueDate,
+          isPinned: Boolean(isPinned),
+          status: validStatus,
+          createdByUserId: ctx.userId,
+          createdByName: authorName,
+          createdByRole: ctx.effectiveRole,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        instituteStore.upsertClassroomPost(post);
+        createdPosts.push(post);
+      }
+      await instituteStore.flushClassroomOnly();
+      return res.json({
+        success: true,
+        posts: createdPosts.map((p) => ({ ...p, commentCount: 0 }))
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to publish classroom post." });
+    }
+  });
+  app2.patch("/api/institute/:instituteId/classroom/posts/:postId", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const existing = instituteStore.getClassroomPosts().find((p) => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+      if (!existing) {
+        return res.status(404).json({ success: false, error: "Classroom post not found." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some((b) => b.id === existing.batchId)) {
+        return res.status(403).json({ success: false, error: "You do not have permission to edit posts in this batch." });
+      }
+      const body = req.body || {};
+      const updated = {
+        ...existing,
+        subject: body.subject !== void 0 ? String(body.subject).trim().slice(0, 80) || existing.subject : existing.subject,
+        postType: body.postType && ["material", "assignment", "announcement"].includes(body.postType) ? body.postType : existing.postType,
+        title: body.title !== void 0 ? String(body.title).trim().slice(0, 200) || existing.title : existing.title,
+        bodyText: body.bodyText !== void 0 ? String(body.bodyText).trim().slice(0, 15e3) : existing.bodyText,
+        attachments: body.attachments !== void 0 ? sanitizeClassroomAttachments(body.attachments, ctx.institute.id) : existing.attachments,
+        links: body.links !== void 0 ? validateClassroomExternalLinks(body.links) : existing.links,
+        dueDate: body.dueDate === null || body.dueDate === "" ? null : body.dueDate !== void 0 && !isNaN(new Date(body.dueDate).getTime()) ? new Date(body.dueDate).toISOString() : existing.dueDate,
+        isPinned: body.isPinned !== void 0 ? Boolean(body.isPinned) : existing.isPinned,
+        status: body.status && ["published", "draft", "archived"].includes(body.status) ? body.status : existing.status,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      instituteStore.upsertClassroomPost(updated);
+      await instituteStore.flushClassroomOnly();
+      const commentCount = instituteStore.getClassroomComments().filter((c) => c.postId === updated.id && c.instituteId === ctx.institute.id).length;
+      return res.json({
+        success: true,
+        post: { ...updated, commentCount }
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to update classroom post." });
+    }
+  });
+  app2.delete("/api/institute/:instituteId/classroom/posts/:postId", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const existing = instituteStore.getClassroomPosts().find((p) => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+      if (!existing) {
+        return res.status(404).json({ success: false, error: "Classroom post not found." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some((b) => b.id === existing.batchId)) {
+        return res.status(403).json({ success: false, error: "You do not have permission to delete posts in this batch." });
+      }
+      const removed = instituteStore.deleteClassroomPost(ctx.institute.id, existing.id);
+      if (!removed) {
+        return res.status(404).json({ success: false, error: "Classroom post not found." });
+      }
+      await instituteStore.flushClassroomOnly();
+      const remainingPaths = /* @__PURE__ */ new Set();
+      for (const p of instituteStore.getClassroomPosts()) {
+        for (const a of p.attachments || []) {
+          remainingPaths.add(a.storagePath);
+        }
+      }
+      const supabasePathsToDelete = [];
+      for (const att of removed.attachments || []) {
+        if (remainingPaths.has(att.storagePath)) continue;
+        if (att.storageBackend === "local" || att.storagePath.startsWith("local:")) {
+          const diskPath = resolveSafeLocalUploadPath(att.storagePath);
+          if (diskPath && import_fs5.default.existsSync(diskPath)) {
+            try {
+              import_fs5.default.unlinkSync(diskPath);
+            } catch (_) {
+            }
+          }
+        } else {
+          supabasePathsToDelete.push(att.storagePath);
+        }
+      }
+      if (supabasePathsToDelete.length > 0 && USE_SUPABASE) {
+        const adminClient = getSupabaseAdmin();
+        if (adminClient?.storage) {
+          await adminClient.storage.from(CLASSROOM_STORAGE_BUCKET).remove(supabasePathsToDelete).catch(() => {
+          });
+        }
+      }
+      return res.json({ success: true, message: "Classroom post deleted." });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to delete classroom post." });
+    }
+  });
+  app2.get(
+    "/api/institute/:instituteId/classroom/posts/:postId/attachments/:attachmentId/url",
+    async (req, res) => {
+      try {
+        const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+          "platform_admin",
+          "institute_admin",
+          "teacher",
+          "institute_student"
+        ]);
+        if (!ctx) return;
+        await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+        const post = instituteStore.getClassroomPosts().find((p) => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+        if (!post || post.status === "archived") {
+          return res.status(404).json({ success: false, error: "Classroom post not found." });
+        }
+        if (ctx.effectiveRole === "institute_student" && post.status !== "published") {
+          return res.status(403).json({ success: false, error: "This post is not published yet." });
+        }
+        const allowedBatches = getAllowedBatchesForActor(ctx);
+        if (!allowedBatches.some((b) => b.id === post.batchId)) {
+          return res.status(403).json({ success: false, error: "You do not have access to this batch resource." });
+        }
+        const attachment = (post.attachments || []).find((a) => a.id === req.params.attachmentId);
+        if (!attachment) {
+          return res.status(404).json({ success: false, error: "Attachment not found." });
+        }
+        const forceDownload = req.query.download === "1" || req.query.download === "true";
+        if (attachment.storageBackend === "local" || attachment.storagePath.startsWith("local:")) {
+          return res.json({
+            success: true,
+            mode: "local",
+            url: `/api/institute/${ctx.institute.id}/classroom/posts/${post.id}/attachments/${attachment.id}/file${forceDownload ? "?download=1" : ""}`,
+            fileName: attachment.fileName,
+            mimeType: attachment.mimeType,
+            kind: attachment.kind
+          });
+        }
+        const adminClient = USE_SUPABASE ? getSupabaseAdmin() : null;
+        if (!adminClient?.storage) {
+          return res.status(503).json({ success: false, error: "Cloud file storage is currently unavailable." });
+        }
+        const options = forceDownload ? { download: attachment.fileName } : void 0;
+        const { data, error } = await adminClient.storage.from(CLASSROOM_STORAGE_BUCKET).createSignedUrl(attachment.storagePath, 600, options);
+        if (error || !data?.signedUrl) {
+          return res.status(500).json({ success: false, error: error?.message || "Could not generate download link." });
+        }
+        return res.json({
+          success: true,
+          mode: "supabase",
+          url: data.signedUrl,
+          fileName: attachment.fileName,
+          mimeType: attachment.mimeType,
+          kind: attachment.kind
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message || "Failed to resolve attachment URL." });
+      }
+    }
+  );
+  app2.get(
+    "/api/institute/:instituteId/classroom/posts/:postId/attachments/:attachmentId/file",
+    async (req, res) => {
+      try {
+        const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+          "platform_admin",
+          "institute_admin",
+          "teacher",
+          "institute_student"
+        ]);
+        if (!ctx) return;
+        const post = instituteStore.getClassroomPosts().find((p) => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+        if (!post || ctx.effectiveRole === "institute_student" && post.status !== "published") {
+          return res.status(404).json({ success: false, error: "Post not found." });
+        }
+        const allowedBatches = getAllowedBatchesForActor(ctx);
+        if (!allowedBatches.some((b) => b.id === post.batchId)) {
+          return res.status(403).json({ success: false, error: "Access denied." });
+        }
+        const attachment = (post.attachments || []).find((a) => a.id === req.params.attachmentId);
+        if (!attachment) {
+          return res.status(404).json({ success: false, error: "Attachment not found." });
+        }
+        const diskPath = resolveSafeLocalUploadPath(attachment.storagePath);
+        if (!diskPath || !import_fs5.default.existsSync(diskPath)) {
+          return res.status(404).json({ success: false, error: "Uploaded file not found on server." });
+        }
+        const forceDownload = req.query.download === "1" || req.query.download === "true";
+        res.setHeader("Content-Type", attachment.mimeType || "application/octet-stream");
+        res.setHeader(
+          "Content-Disposition",
+          `${forceDownload ? "attachment" : "inline"}; filename="${encodeURIComponent(attachment.fileName)}"`
+        );
+        return res.sendFile(diskPath);
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message || "Failed to stream file." });
+      }
+    }
+  );
+  app2.get("/api/institute/:instituteId/classroom/posts/:postId/comments", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const post = instituteStore.getClassroomPosts().find((p) => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+      if (!post || post.status === "archived") {
+        return res.status(404).json({ success: false, error: "Classroom post not found." });
+      }
+      if (ctx.effectiveRole === "institute_student" && post.status !== "published") {
+        return res.status(403).json({ success: false, error: "Post is not published." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some((b) => b.id === post.batchId)) {
+        return res.status(403).json({ success: false, error: "You do not have access to this batch." });
+      }
+      const comments = instituteStore.getClassroomComments().filter((c) => c.instituteId === ctx.institute.id && c.postId === post.id).sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      return res.json({ success: true, comments });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to load comments." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/classroom/posts/:postId/comments", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const post = instituteStore.getClassroomPosts().find((p) => p.id === req.params.postId && p.instituteId === ctx.institute.id);
+      if (!post || post.status === "archived") {
+        return res.status(404).json({ success: false, error: "Classroom post not found." });
+      }
+      if (ctx.effectiveRole === "institute_student" && post.status !== "published") {
+        return res.status(403).json({ success: false, error: "Cannot comment on an unpublished draft." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some((b) => b.id === post.batchId)) {
+        return res.status(403).json({ success: false, error: "You do not have access to this batch." });
+      }
+      const cleanBody = String(req.body?.body || "").trim().slice(0, 2e3);
+      if (!cleanBody) {
+        return res.status(400).json({ success: false, error: "Comment text cannot be empty." });
+      }
+      const comment = {
+        id: genId("ccom"),
+        instituteId: ctx.institute.id,
+        postId: post.id,
+        batchId: post.batchId,
+        authorUserId: ctx.userId,
+        authorName: ctx.member?.name || ctx.userObj?.name || "Member",
+        authorRole: ctx.effectiveRole,
+        body: cleanBody,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      instituteStore.addClassroomComment(comment);
+      await instituteStore.flushClassroomOnly();
+      return res.json({ success: true, comment });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to post comment." });
+    }
+  });
+  app2.delete("/api/institute/:instituteId/classroom/comments/:commentId", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher",
+        "institute_student"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshClassroomFromSupabase(ctx.institute.id);
+      const comment = instituteStore.getClassroomComments().find((c) => c.id === req.params.commentId && c.instituteId === ctx.institute.id);
+      if (!comment) {
+        return res.status(404).json({ success: false, error: "Comment not found." });
+      }
+      const allowedBatches = getAllowedBatchesForActor(ctx);
+      if (!allowedBatches.some((b) => b.id === comment.batchId)) {
+        return res.status(403).json({ success: false, error: "You do not have access to this batch." });
+      }
+      const isAuthor = comment.authorUserId === ctx.userId;
+      const isModerator = ctx.effectiveRole === "platform_admin" || ctx.effectiveRole === "institute_admin" || ctx.effectiveRole === "teacher";
+      if (!isAuthor && !isModerator) {
+        return res.status(403).json({ success: false, error: "You can only delete your own comments." });
+      }
+      instituteStore.deleteClassroomComment(ctx.institute.id, comment.id);
+      await instituteStore.flushClassroomOnly();
+      return res.json({ success: true, message: "Comment deleted." });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to delete comment." });
+    }
+  });
+  app2.get("/api/institute/:instituteId/notifications/settings", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id);
+      const settings = getEffectiveParentNotificationSettings(ctx.institute);
+      const activeStudents = instituteStore.getMembers().filter(
+        (m) => m.instituteId === ctx.institute.id && m.role === "institute_student" && m.status === "active"
+      );
+      const withParentEmail = activeStudents.filter((s) => Boolean(s.parentEmail && s.parentEmail.includes("@"))).length;
+      const withParentWhatsapp = activeStudents.filter((s) => Boolean(normalizeIndianWhatsAppPhone(s.parentPhone))).length;
+      const withAnyContact = activeStudents.filter(
+        (s) => Boolean(s.parentEmail && s.parentEmail.includes("@")) || Boolean(normalizeIndianWhatsAppPhone(s.parentPhone))
+      ).length;
+      return res.json({
+        success: true,
+        settings: maskParentNotificationSettingsForClient(settings),
+        providers: {
+          emailConfigured: isEmailProviderConfigured(),
+          whatsappConfigured: resolveWhatsAppCredentials(settings).configured,
+          whatsappSource: resolveWhatsAppCredentials(settings).source,
+          pdfEngine: detectPdfEngineReadiness()
+        },
+        coverage: {
+          totalActiveStudents: activeStudents.length,
+          withParentEmail,
+          withParentWhatsapp,
+          withAnyContact,
+          missingBoth: Math.max(0, activeStudents.length - withAnyContact)
+        },
+        recentLogs: instituteStore.getNotificationLogs(ctx.institute.id).slice(0, 60)
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to load notification settings." });
+    }
+  });
+  app2.put("/api/institute/:instituteId/notifications/settings", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin"
+      ]);
+      if (!ctx) return;
+      const body = req.body || {};
+      const existing = getEffectiveParentNotificationSettings(ctx.institute);
+      const validChannel = (v, fb) => v === "off" || v === "email" || v === "whatsapp" || v === "both" ? v : fb;
+      const incomingByok = body.whatsappByok || {};
+      const incomingToken = String(incomingByok.accessToken || "").trim();
+      const preservedToken = incomingToken && !incomingToken.startsWith("\u2022\u2022") ? incomingToken : existing.whatsappByok?.accessToken || "";
+      const updated = {
+        enabled: body.enabled !== void 0 ? Boolean(body.enabled) : existing.enabled,
+        fallbackToEmail: body.fallbackToEmail !== void 0 ? Boolean(body.fallbackToEmail) : existing.fallbackToEmail,
+        dailyDigest: {
+          channel: validChannel(body.dailyDigest?.channel, existing.dailyDigest.channel),
+          sendHourIst: Math.max(6, Math.min(22, Number(body.dailyDigest?.sendHourIst ?? existing.dailyDigest.sendHourIst)))
+        },
+        instantAbsent: {
+          channel: validChannel(body.instantAbsent?.channel, existing.instantAbsent.channel)
+        },
+        testReport: {
+          channel: validChannel(body.testReport?.channel, existing.testReport.channel),
+          autoSendOnSubmit: body.testReport?.autoSendOnSubmit !== void 0 ? Boolean(body.testReport.autoSendOnSubmit) : existing.testReport.autoSendOnSubmit,
+          autoSendOnRelease: body.testReport?.autoSendOnRelease !== void 0 ? Boolean(body.testReport.autoSendOnRelease) : existing.testReport.autoSendOnRelease
+        },
+        monthlyReportPdf: {
+          channel: validChannel(body.monthlyReportPdf?.channel, existing.monthlyReportPdf.channel),
+          sendDayOfMonth: Math.max(
+            1,
+            Math.min(28, Number(body.monthlyReportPdf?.sendDayOfMonth ?? existing.monthlyReportPdf.sendDayOfMonth))
+          ),
+          sendHourIst: Math.max(
+            6,
+            Math.min(22, Number(body.monthlyReportPdf?.sendHourIst ?? existing.monthlyReportPdf.sendHourIst))
+          )
+        },
+        emailSenderName: body.emailSenderName !== void 0 ? String(body.emailSenderName).trim() : existing.emailSenderName,
+        replyToEmail: body.replyToEmail !== void 0 ? String(body.replyToEmail).trim() : existing.replyToEmail,
+        whatsappByok: {
+          phoneNumberId: incomingByok.phoneNumberId !== void 0 ? String(incomingByok.phoneNumberId).trim() : existing.whatsappByok?.phoneNumberId || "",
+          accessToken: preservedToken,
+          dailyTemplateName: incomingByok.dailyTemplateName !== void 0 ? String(incomingByok.dailyTemplateName).trim() : existing.whatsappByok?.dailyTemplateName || "",
+          absentTemplateName: incomingByok.absentTemplateName !== void 0 ? String(incomingByok.absentTemplateName).trim() : existing.whatsappByok?.absentTemplateName || "",
+          testTemplateName: incomingByok.testTemplateName !== void 0 ? String(incomingByok.testTemplateName).trim() : existing.whatsappByok?.testTemplateName || "",
+          monthlyPdfTemplateName: incomingByok.monthlyPdfTemplateName !== void 0 ? String(incomingByok.monthlyPdfTemplateName).trim() : existing.whatsappByok?.monthlyPdfTemplateName || "",
+          languageCode: incomingByok.languageCode !== void 0 ? String(incomingByok.languageCode || "en").trim() : existing.whatsappByok?.languageCode || "en"
+        }
+      };
+      const institutes = instituteStore.getInstitutes();
+      const targetInst = institutes.find((i) => i.id === ctx.institute.id) || ctx.institute;
+      targetInst.featureFlags = {
+        ...targetInst.featureFlags || {},
+        parentNotifications: updated
+      };
+      targetInst.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      instituteStore.setInstitutes(institutes);
+      await instituteStore.flushCriticalSync();
+      return res.json({
+        success: true,
+        settings: maskParentNotificationSettingsForClient(updated),
+        providers: {
+          emailConfigured: isEmailProviderConfigured(),
+          whatsappConfigured: resolveWhatsAppCredentials(updated).configured,
+          whatsappSource: resolveWhatsAppCredentials(updated).source,
+          pdfEngine: detectPdfEngineReadiness()
+        },
+        message: "Parent notification settings saved."
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to save notification settings." });
+    }
+  });
+  app2.get("/api/institute/:instituteId/notifications/logs", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin"
+      ]);
+      if (!ctx) return;
+      await instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id);
+      let logs = instituteStore.getNotificationLogs(ctx.institute.id);
+      const eventType = String(req.query.eventType || "").trim();
+      const channel = String(req.query.channel || "").trim();
+      const status = String(req.query.status || "").trim();
+      const limit = Math.max(1, Math.min(250, Number(req.query.limit || 100)));
+      if (eventType && eventType !== "all") logs = logs.filter((l) => l.eventType === eventType);
+      if (channel && channel !== "all") logs = logs.filter((l) => l.channel === channel);
+      if (status && status !== "all") logs = logs.filter((l) => l.status === status);
+      return res.json({ success: true, logs: logs.slice(0, limit) });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to load logs." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/notifications/test-preview", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin"
+      ]);
+      if (!ctx) return;
+      const eventType = String(req.body?.eventType || "daily_digest");
+      const channel = ["email", "whatsapp", "both"].includes(req.body?.channel) ? req.body.channel : "email";
+      const result = await sendTestPreviewNotification(ctx.institute, {
+        eventType,
+        channel,
+        email: req.body?.email ? String(req.body.email).trim() : void 0,
+        phone: req.body?.phone ? String(req.body.phone).trim() : void 0,
+        monthKey: req.body?.month ? String(req.body.month).trim() : void 0
+      });
+      return res.json({
+        success: true,
+        ...result,
+        message: result.sent > 0 ? "Live test preview sent!" : result.simulated > 0 ? "Preview generated in Dry-Run mode (add Resend/WhatsApp API keys for live delivery)." : "Preview completed with warnings \u2014 check recipient address/number."
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to send test preview." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/notifications/send-daily-now", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin"
+      ]);
+      if (!ctx) return;
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id)
+      ]);
+      const dateIst = req.body?.dateIst ? String(req.body.dateIst).trim() : getIstDateTimeParts().dateIst;
+      const channelOverride = req.body?.channelOverride;
+      const forceResend = Boolean(req.body?.forceResend);
+      const summary = await runDailyDigestForInstitute(ctx.institute, dateIst, {
+        channelOverride,
+        forceResend
+      });
+      return res.json({
+        success: true,
+        summary,
+        message: `Daily digest processed for ${summary.eligibleStudents} active student(s) on ${summary.dateIst}.`
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to run daily digest." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/notifications/send-monthly-pdf", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      const studentMemberId = req.body?.studentMemberId ? String(req.body.studentMemberId).trim() : "";
+      if (!studentMemberId && ctx.effectiveRole === "teacher") {
+        return res.status(403).json({
+          success: false,
+          error: "Only Institute Admins can batch-send Monthly PDFs to all students."
+        });
+      }
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id)
+      ]);
+      const rawMonth = req.body?.month ? String(req.body.month).trim() : "";
+      const monthKey = /^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth) ? rawMonth : getPreviousMonthKey(getIstDateTimeParts().monthIst);
+      const channelOverride = req.body?.channelOverride;
+      const forceResend = Boolean(req.body?.forceResend);
+      if (studentMemberId) {
+        const student = instituteStore.getMembers().find(
+          (m) => m.instituteId === ctx.institute.id && m.role === "institute_student" && m.status !== "deleted" && (m.id === studentMemberId || m.userId === studentMemberId)
+        );
+        if (!student) {
+          return res.status(404).json({ success: false, error: "Student not found." });
+        }
+        if (ctx.effectiveRole === "teacher") {
+          const teacherBatches = new Set(ctx.member?.batchIds || []);
+          const sharesBatch = (student.batchIds || []).some((bId) => teacherBatches.has(bId));
+          if (!sharesBatch) {
+            return res.status(403).json({ success: false, error: "Student is not in your assigned batches." });
+          }
+        }
+        const singleResult = await sendMonthlyPdfForStudent(ctx.institute, student, monthKey, {
+          channelOverride,
+          forceResend: req.body?.forceResend === void 0 ? true : Boolean(req.body.forceResend),
+          teacherRemarkOverride: typeof req.body?.teacherRemark === "string" ? req.body.teacherRemark : void 0
+        });
+        return res.json({
+          success: true,
+          mode: "single",
+          result: singleResult,
+          message: singleResult.sent > 0 ? `Monthly PDF sent to ${student.name}'s parent!` : singleResult.simulated > 0 ? `Monthly PDF (${singleResult.fileName}) generated & logged in Preview Mode.` : `Could not deliver (${singleResult.logs[0]?.errorMessage || "missing parent email/phone"}).`
+        });
+      }
+      const summary = await runMonthlyPdfBatchForInstitute(ctx.institute, monthKey, {
+        channelOverride,
+        forceResend
+      });
+      return res.json({
+        success: true,
+        mode: "batch",
+        summary,
+        message: `Monthly PDFs processed for ${summary.eligibleStudents}/${summary.totalStudents} student(s) (${monthKey}).`
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to send Monthly PDF." });
+    }
+  });
+  app2.post("/api/institute/:instituteId/notifications/send-test-report", async (req, res) => {
+    try {
+      const ctx = await authorizeInstituteAccess(req, res, req.params.instituteId, [
+        "platform_admin",
+        "institute_admin",
+        "teacher"
+      ]);
+      if (!ctx) return;
+      const examId = String(req.body?.examId || "").trim();
+      if (!examId) {
+        return res.status(400).json({ success: false, error: "examId is required." });
+      }
+      const exam = instituteStore.getExams().find((e) => e.id === examId && e.instituteId === ctx.institute.id);
+      if (!exam) {
+        return res.status(404).json({ success: false, error: "Exam not found." });
+      }
+      await Promise.all([
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase(ctx.institute.id)
+      ]);
+      const summary = await sendTestReportAlertsForExam(ctx.institute, exam, {
+        studentMemberId: req.body?.studentMemberId ? String(req.body.studentMemberId).trim() : void 0,
+        channelOverride: req.body?.channelOverride,
+        forceResend: Boolean(req.body?.forceResend)
+      });
+      return res.json({
+        success: true,
+        summary,
+        message: `Test report notifications processed for ${summary.totalAttempts} submission(s).`
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Failed to send test report alerts." });
+    }
+  });
+  const handleCronParentNotifications = async (req, res) => {
+    const cronSecret = (process.env.CRON_SECRET || "").trim();
+    const authHeader = String(req.headers.authorization || "").trim();
+    if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
+      return res.status(401).json({ success: false, error: "Unauthorized cron invocation." });
+    }
+    try {
+      await Promise.all([
+        instituteStore.refreshAttendanceAndFacesFromSupabase(),
+        instituteStore.refreshMemberCrmMetaFromSupabase(),
+        instituteStore.refreshExamReportsFromSupabase(),
+        instituteStore.refreshNotificationLogsFromSupabase()
+      ]);
+      const result = await runScheduledParentNotifications(/* @__PURE__ */ new Date());
+      return res.json({ success: true, ...result });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err?.message || "Cron execution failed." });
+    }
+  };
+  app2.post("/api/cron/parent-notifications", handleCronParentNotifications);
+  app2.get("/api/cron/parent-notifications", handleCronParentNotifications);
 }
 
 // src/server/routes/folderRoutes.ts
@@ -15771,7 +20828,7 @@ function registerFolderRoutes(app2, deps) {
 }
 
 // src/server/routes/masterQuizRoutes.ts
-var import_crypto7 = __toESM(require("crypto"), 1);
+var import_crypto8 = __toESM(require("crypto"), 1);
 
 // src/server/services/roomLifecycleManager.ts
 var import_livekit_server_sdk = require("livekit-server-sdk");
@@ -15941,7 +20998,7 @@ function registerMasterQuizRoutes(app2, deps) {
   }
   async function persistMasterQuizRoom(roomState) {
     const persistentRoom = {
-      id: toUuid(roomState.code) || import_crypto7.default.randomUUID(),
+      id: toUuid(roomState.code) || import_crypto8.default.randomUUID(),
       roomCode: roomState.code,
       hostUserId: roomState.hostUserId,
       hostName: roomState.hostName,
@@ -16029,7 +21086,7 @@ function registerMasterQuizRoutes(app2, deps) {
     const { ownerId, roomCode, quizMode, questions, questionCount, sourceNoteIds = [] } = params;
     const createdAtIso = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAtIso = new Date(Date.now() + 15 * 24 * 60 * 60 * 1e3).toISOString();
-    const setRecordId = roomCode ? toUuid(roomCode) : import_crypto7.default.randomUUID();
+    const setRecordId = roomCode ? toUuid(roomCode) : import_crypto8.default.randomUUID();
     const record = {
       id: setRecordId,
       ownerId,
@@ -17473,15 +22530,15 @@ ${combinedContent}
 }
 
 // src/server/routes/weakTopicsRoutes.ts
-var import_fs4 = __toESM(require("fs"), 1);
-var import_path4 = __toESM(require("path"), 1);
-var import_crypto8 = __toESM(require("crypto"), 1);
-var CANONICAL_EXPLANATIONS_FILE = import_path4.default.join(process.cwd(), "data", "canonical_weakpoint_explanations.json");
+var import_fs6 = __toESM(require("fs"), 1);
+var import_path6 = __toESM(require("path"), 1);
+var import_crypto9 = __toESM(require("crypto"), 1);
+var CANONICAL_EXPLANATIONS_FILE = import_path6.default.join(process.cwd(), "data", "canonical_weakpoint_explanations.json");
 var canonicalExplanationCache = /* @__PURE__ */ new Map();
 function loadCanonicalExplanationsFromDisk() {
   try {
-    if (import_fs4.default.existsSync(CANONICAL_EXPLANATIONS_FILE)) {
-      const data = JSON.parse(import_fs4.default.readFileSync(CANONICAL_EXPLANATIONS_FILE, "utf-8"));
+    if (import_fs6.default.existsSync(CANONICAL_EXPLANATIONS_FILE)) {
+      const data = JSON.parse(import_fs6.default.readFileSync(CANONICAL_EXPLANATIONS_FILE, "utf-8"));
       if (Array.isArray(data)) {
         for (const item of data) {
           if (item && item.canonicalKey && item.explanation) {
@@ -17498,12 +22555,12 @@ function loadCanonicalExplanationsFromDisk() {
 function saveCanonicalExplanationsToDisk() {
   if (process.env.DISABLE_LOCAL_DISK_DB === "true") return;
   try {
-    const dir = import_path4.default.dirname(CANONICAL_EXPLANATIONS_FILE);
-    if (!import_fs4.default.existsSync(dir)) {
-      import_fs4.default.mkdirSync(dir, { recursive: true });
+    const dir = import_path6.default.dirname(CANONICAL_EXPLANATIONS_FILE);
+    if (!import_fs6.default.existsSync(dir)) {
+      import_fs6.default.mkdirSync(dir, { recursive: true });
     }
     const list = Array.from(canonicalExplanationCache.values());
-    import_fs4.default.writeFileSync(CANONICAL_EXPLANATIONS_FILE, JSON.stringify(list, null, 2), "utf-8");
+    import_fs6.default.writeFileSync(CANONICAL_EXPLANATIONS_FILE, JSON.stringify(list, null, 2), "utf-8");
   } catch (err) {
     console.warn("[EliteLearnX] Non-fatal error saving canonical explanations to disk:", err);
   }
@@ -17512,7 +22569,7 @@ function computeCanonicalExplanationKey(sourceType, questionOrCardText, correctA
   const cleanQ = (questionOrCardText || "").toLowerCase().replace(/\s+/g, " ").trim();
   const cleanA = (correctAnswer || "").toLowerCase().replace(/\s+/g, " ").trim();
   const raw = `${sourceType}:${cleanQ}::${cleanA}`;
-  return import_crypto8.default.createHash("sha256").update(raw).digest("hex");
+  return import_crypto9.default.createHash("sha256").update(raw).digest("hex");
 }
 loadCanonicalExplanationsFromDisk();
 function registerWeakTopicsRoutes(app2, deps) {
@@ -19177,7 +24234,7 @@ Return ONLY a valid JSON array of ${questionCount} questions. No markdown, no ba
     if (!noteId || !summaryText) {
       return res.status(400).json({ error: "Missing noteId or summaryText." });
     }
-    const resolvedIdempotencyKey = idempotencyKey || userId + ":" + noteId + ":" + import_crypto8.default.createHash("sha256").update(summaryText.trim()).digest("hex");
+    const resolvedIdempotencyKey = idempotencyKey || userId + ":" + noteId + ":" + import_crypto9.default.createHash("sha256").update(summaryText.trim()).digest("hex");
     console.log(`[SUMMARY_AUDIT] Starting analysis for user: ${userId}, note: ${noteId}`);
     let note = void 0;
     if (USE_SUPABASE3 && !userId.startsWith("guest-session-")) {
@@ -19476,7 +24533,7 @@ misconceptions=${(audit.misconceptions || []).length}`);
 }
 
 // src/server/routes/paymentRoutes.ts
-var import_crypto9 = __toESM(require("crypto"), 1);
+var import_crypto10 = __toESM(require("crypto"), 1);
 function registerPaymentRoutes(app2, deps) {
   const {
     useSupabase: USE_SUPABASE3,
@@ -19632,7 +24689,7 @@ function registerPaymentRoutes(app2, deps) {
       const buffer = Buffer.from(JSON.stringify(requestData));
       const base64Payload = buffer.toString("base64");
       const stringToSign = base64Payload + "/pg/v1/pay" + saltKey;
-      const sha256 = import_crypto9.default.createHash("sha256").update(stringToSign).digest("hex");
+      const sha256 = import_crypto10.default.createHash("sha256").update(stringToSign).digest("hex");
       const xVerify = sha256 + "###" + saltIndex;
       const response = await fetch("https://api.phonepe.com/apis/hermes/pg/v1/pay", {
         method: "POST",
@@ -19697,7 +24754,7 @@ function registerPaymentRoutes(app2, deps) {
     if (!merchantId || !saltKey) {
       return res.status(500).json({ error: "Payment gateway credentials are not configured on server." });
     }
-    const txnId = "TXN_" + Date.now() + "_" + import_crypto9.default.randomBytes(4).toString("hex");
+    const txnId = "TXN_" + Date.now() + "_" + import_crypto10.default.randomBytes(4).toString("hex");
     const amountInPaise = Math.round(finalPrice * 83.5 * 100);
     serverDb.registerPendingPaymentTxn({
       txnId,
@@ -19731,7 +24788,7 @@ function registerPaymentRoutes(app2, deps) {
     const buffer = Buffer.from(JSON.stringify(requestData));
     const base64Payload = buffer.toString("base64");
     const stringToSign = base64Payload + "/pg/v1/pay" + saltKey;
-    const sha256 = import_crypto9.default.createHash("sha256").update(stringToSign).digest("hex");
+    const sha256 = import_crypto10.default.createHash("sha256").update(stringToSign).digest("hex");
     const xVerify = sha256 + "###" + saltIndex;
     const gatewayUrl = isProd ? "https://api.phonepe.com/apis/hermes/pg/v1/pay" : "https://api-preprod.phonepe.com/apis/pg-sandbox/pg/v1/pay";
     try {
@@ -19779,7 +24836,7 @@ function registerPaymentRoutes(app2, deps) {
     const bufA = Buffer.from(a.toLowerCase().trim());
     const bufB = Buffer.from(b.toLowerCase().trim());
     if (bufA.length !== bufB.length) return false;
-    return import_crypto9.default.timingSafeEqual(bufA, bufB);
+    return import_crypto10.default.timingSafeEqual(bufA, bufB);
   }
   async function fulfillPaymentTransaction(pendingTxn, txnId) {
     const userId = pendingTxn.userId;
@@ -19837,7 +24894,7 @@ function registerPaymentRoutes(app2, deps) {
         }
         if (tierName !== "Free" && plan && plan.price > 0) {
           const subPayload = {
-            id: import_crypto9.default.randomUUID(),
+            id: import_crypto10.default.randomUUID(),
             user_id: userId,
             plan: tierName,
             status: "active",
@@ -19889,7 +24946,7 @@ function registerPaymentRoutes(app2, deps) {
         console.warn("[PHONEPE_WEBHOOK_REJECTED] PhonePe salt key is unconfigured on server.");
         return res.status(503).json({ success: false, error: "Payment gateway webhook secret unconfigured." });
       }
-      const expectedHash = import_crypto9.default.createHash("sha256").update(base64Response + saltKey).digest("hex");
+      const expectedHash = import_crypto10.default.createHash("sha256").update(base64Response + saltKey).digest("hex");
       if (!safeCompareHex(receivedHash, expectedHash) || receivedIndex !== saltIndex) {
         console.warn("[PHONEPE_WEBHOOK_REJECTED] Invalid X-VERIFY signature mismatch.");
         return res.status(401).json({ success: false, error: "Invalid signature." });
@@ -19982,7 +25039,7 @@ function registerPaymentRoutes(app2, deps) {
       try {
         const statusBaseUrl = pendingTxn.env === "production" ? "https://api.phonepe.com/apis/hermes" : "https://api-preprod.phonepe.com/apis/pg-sandbox";
         const statusPath = `/pg/v1/status/${pendingTxn.merchantId}/${txnId}`;
-        const sha256 = import_crypto9.default.createHash("sha256").update(statusPath + pendingTxn.saltKey).digest("hex");
+        const sha256 = import_crypto10.default.createHash("sha256").update(statusPath + pendingTxn.saltKey).digest("hex");
         const statusResp = await fetch(`${statusBaseUrl}${statusPath}`, {
           method: "GET",
           headers: {
@@ -22239,7 +27296,7 @@ function createSupabaseSchemaChecks(deps) {
 }
 
 // src/server/services/learningHelpers.ts
-var import_crypto10 = __toESM(require("crypto"), 1);
+var import_crypto11 = __toESM(require("crypto"), 1);
 var UNIVERSAL_QUIZ_QUALITY_PROMPT2 = `You are the assessment-generation engine for EliteLearnX, an AI-powered student learning platform. Generate high-quality, educationally valuable quizzes using ONLY the supplied Pass 1 generated notes as the authoritative source.
 
 1. SOURCE GROUNDING:
@@ -22562,7 +27619,7 @@ function createLearningHelpers(deps) {
         if (data.isCorrect === true || data.isFirstAttempt === false) {
           return null;
         }
-        const newId = import_crypto10.default.randomUUID();
+        const newId = import_crypto11.default.randomUUID();
         const insertPayload = {
           id: newId,
           user_id: userUuid,
@@ -22699,7 +27756,7 @@ function createLearningHelpers(deps) {
         const noteUuid = noteId ? toUuid(noteId) : null;
         const dueDate = new Date(Date.now() + 15 * 24 * 60 * 60 * 1e3).toISOString();
         await client.from("revision_reminders").insert({
-          id: import_crypto10.default.randomUUID(),
+          id: import_crypto11.default.randomUUID(),
           user_id: userUuid,
           note_id: noteUuid,
           note_title: noteTitle || "Study Material",
@@ -22728,7 +27785,7 @@ function createLearningHelpers(deps) {
 }
 
 // src/server/routes/extractionAndChatRoutes.ts
-var import_fs5 = __toESM(require("fs"), 1);
+var import_fs7 = __toESM(require("fs"), 1);
 var import_zlib = __toESM(require("zlib"), 1);
 var import_worker_threads = require("worker_threads");
 var import_officeparser = require("officeparser");
@@ -23794,7 +28851,7 @@ function registerExtractionAndChatRoutes(app2, deps) {
         try {
           const logEntry = `[${(/* @__PURE__ */ new Date()).toISOString()}] ERROR: ${error?.stack || error?.message || error}
 `;
-          import_fs5.default.appendFileSync("./error.log", logEntry);
+          import_fs7.default.appendFileSync("./error.log", logEntry);
         } catch (logErr) {
           console.error("Failed to write to error.log", logErr);
         }
@@ -24541,9 +29598,9 @@ ${pdfContext}`;
 }
 
 // src/server/routes/gamificationRoutes.ts
-var import_crypto11 = __toESM(require("crypto"), 1);
-var import_fs6 = __toESM(require("fs"), 1);
-var import_path5 = __toESM(require("path"), 1);
+var import_crypto12 = __toESM(require("crypto"), 1);
+var import_fs8 = __toESM(require("fs"), 1);
+var import_path7 = __toESM(require("path"), 1);
 function registerGamificationRoutes(app2, deps) {
   const {
     useSupabase: USE_SUPABASE3,
@@ -24714,29 +29771,29 @@ function registerGamificationRoutes(app2, deps) {
       return () => {
       };
     }
-    const safeId = import_crypto11.default.createHash("sha256").update(resourceId).digest("hex").substring(0, 24);
-    const lockDir = import_path5.default.join(process.cwd(), "data", "locks", `lock_${safeId}`);
+    const safeId = import_crypto12.default.createHash("sha256").update(resourceId).digest("hex").substring(0, 24);
+    const lockDir = import_path7.default.join(process.cwd(), "data", "locks", `lock_${safeId}`);
     try {
-      import_fs6.default.mkdirSync(import_path5.default.dirname(lockDir), { recursive: true });
+      import_fs8.default.mkdirSync(import_path7.default.dirname(lockDir), { recursive: true });
     } catch (e) {
     }
     const start2 = Date.now();
     while (true) {
       try {
-        import_fs6.default.mkdirSync(lockDir);
+        import_fs8.default.mkdirSync(lockDir);
         return () => {
           try {
-            import_fs6.default.rmdirSync(lockDir);
+            import_fs8.default.rmdirSync(lockDir);
           } catch (e) {
           }
         };
       } catch (err) {
         if (err.code === "EEXIST") {
           try {
-            const stats = import_fs6.default.statSync(lockDir);
+            const stats = import_fs8.default.statSync(lockDir);
             if (Date.now() - stats.mtimeMs > timeoutMs) {
               try {
-                import_fs6.default.rmdirSync(lockDir);
+                import_fs8.default.rmdirSync(lockDir);
               } catch (e) {
               }
               continue;
@@ -24746,7 +29803,7 @@ function registerGamificationRoutes(app2, deps) {
           if (Date.now() - start2 > timeoutMs) {
             console.warn(`[IPC_LOCK_TIMEOUT] Exceeded ${timeoutMs}ms waiting for lock ${safeId}, breaking lock`);
             try {
-              import_fs6.default.rmdirSync(lockDir);
+              import_fs8.default.rmdirSync(lockDir);
             } catch (e) {
             }
             continue;
@@ -30156,7 +35213,7 @@ function formatLineText(text) {
 }
 
 // src/server/services/supabasePersist.ts
-var import_crypto12 = __toESM(require("crypto"), 1);
+var import_crypto13 = __toESM(require("crypto"), 1);
 function createSupabasePersist(deps) {
   const { useSupabase: USE_SUPABASE3, generateId: generateId2, ensureUserInSupabase: ensureUserInSupabase2 } = deps;
   function addJobToDb2(job) {
@@ -30673,7 +35730,7 @@ function createSupabasePersist(deps) {
       }
     } else {
       const { error: inErr } = await client.from("flashcard_progress").insert({
-        id: import_crypto12.default.randomUUID(),
+        id: import_crypto13.default.randomUUID(),
         user_id: userUuid,
         set_id: setUuid,
         card_index: cardIndex,
@@ -30982,11 +36039,11 @@ function createSupabasePersist(deps) {
 }
 
 // src/server/services/coreHelpers.ts
-var import_path6 = __toESM(require("path"), 1);
+var import_path8 = __toESM(require("path"), 1);
 function generateId() {
   return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
 }
-var GUEST_TRACK_FILE = import_path6.default.join(process.cwd(), "data", "guest_track.json");
+var GUEST_TRACK_FILE = import_path8.default.join(process.cwd(), "data", "guest_track.json");
 function computeDeviceKey(req) {
   const ip = req.headers["x-forwarded-for"] || req.socket?.remoteAddress || req.ip || "";
   const ua = req.headers["user-agent"] || "";
@@ -34596,9 +39653,9 @@ function registerAuthRoutes(app2, deps) {
 }
 
 // src/server/routes/notesRoutes.ts
-var import_crypto13 = __toESM(require("crypto"), 1);
-var import_fs7 = __toESM(require("fs"), 1);
-var import_path7 = __toESM(require("path"), 1);
+var import_crypto14 = __toESM(require("crypto"), 1);
+var import_fs9 = __toESM(require("fs"), 1);
+var import_path9 = __toESM(require("path"), 1);
 
 // src/utils/titleFormatter.ts
 function isUrlOrLink(str) {
@@ -35367,7 +40424,7 @@ ${step1Notes}
       }
       job.videoTitle = finalNoteTitle;
       job.source_name = finalNoteTitle;
-      const finalNoteId = import_crypto13.default.randomUUID();
+      const finalNoteId = import_crypto14.default.randomUUID();
       const finalNote = {
         id: finalNoteId,
         userId: job.userId,
@@ -35552,7 +40609,7 @@ noteId=${job.noteId}`);
     }
     let videoId = "";
     if (finalExtractedText) {
-      const textHash = import_crypto13.default.createHash("sha256").update((finalExtractedText || finalVideoTitle || "").trim()).digest("hex").substring(0, 16);
+      const textHash = import_crypto14.default.createHash("sha256").update((finalExtractedText || finalVideoTitle || "").trim()).digest("hex").substring(0, 16);
       videoId = "text-source-" + textHash;
     } else {
       if (!youtubeUrl || youtubeUrl === "text-source") {
@@ -35969,9 +41026,9 @@ noteId=${noteId}`);
         note = notes.find((n) => n.id === noteId);
         if (!note && process.env.DISABLE_LOCAL_DISK_DB !== "true") {
           try {
-            const dbPath = import_path7.default.join(process.cwd(), "data", "db.json");
-            if (import_fs7.default.existsSync(dbPath)) {
-              const raw = JSON.parse(import_fs7.default.readFileSync(dbPath, "utf-8"));
+            const dbPath = import_path9.default.join(process.cwd(), "data", "db.json");
+            if (import_fs9.default.existsSync(dbPath)) {
+              const raw = JSON.parse(import_fs9.default.readFileSync(dbPath, "utf-8"));
               if (raw && raw.notes) {
                 const fileNote = raw.notes.find((n) => n.id === noteId);
                 if (fileNote) {
@@ -36105,9 +41162,9 @@ noteId=${noteId}`);
       note = notes.find((n) => n.id === id);
       if (!note && process.env.DISABLE_LOCAL_DISK_DB !== "true") {
         try {
-          const dbPath = import_path7.default.join(process.cwd(), "data", "db.json");
-          if (import_fs7.default.existsSync(dbPath)) {
-            const raw = JSON.parse(import_fs7.default.readFileSync(dbPath, "utf-8"));
+          const dbPath = import_path9.default.join(process.cwd(), "data", "db.json");
+          if (import_fs9.default.existsSync(dbPath)) {
+            const raw = JSON.parse(import_fs9.default.readFileSync(dbPath, "utf-8"));
             if (raw && raw.notes) {
               const fileNote = raw.notes.find((n) => n.id === id);
               if (fileNote) {
@@ -36142,9 +41199,9 @@ noteId=${noteId}`);
           note.handwrittenText = localNote.handwrittenText;
         } else if (process.env.DISABLE_LOCAL_DISK_DB !== "true") {
           try {
-            const dbPath = import_path7.default.join(process.cwd(), "data", "db.json");
-            if (import_fs7.default.existsSync(dbPath)) {
-              const raw = JSON.parse(import_fs7.default.readFileSync(dbPath, "utf-8"));
+            const dbPath = import_path9.default.join(process.cwd(), "data", "db.json");
+            if (import_fs9.default.existsSync(dbPath)) {
+              const raw = JSON.parse(import_fs9.default.readFileSync(dbPath, "utf-8"));
               if (raw && raw.notes) {
                 const fileNote = raw.notes.find((n) => n.id === id);
                 if (fileNote && fileNote.handwrittenText) {
@@ -36179,9 +41236,9 @@ noteId=${noteId}`);
             serverDb.setNotes(notes);
           }
           if (process.env.DISABLE_LOCAL_DISK_DB !== "true") {
-            const dbPath = import_path7.default.join(process.cwd(), "data", "db.json");
-            if (import_fs7.default.existsSync(dbPath)) {
-              const raw = JSON.parse(import_fs7.default.readFileSync(dbPath, "utf-8"));
+            const dbPath = import_path9.default.join(process.cwd(), "data", "db.json");
+            if (import_fs9.default.existsSync(dbPath)) {
+              const raw = JSON.parse(import_fs9.default.readFileSync(dbPath, "utf-8"));
               if (raw && Array.isArray(raw.notes)) {
                 const fIdx = raw.notes.findIndex((n) => n.id === id);
                 if (fIdx >= 0) {
@@ -36189,7 +41246,7 @@ noteId=${noteId}`);
                 } else {
                   raw.notes.push(note);
                 }
-                import_fs7.default.writeFileSync(dbPath, JSON.stringify(raw, null, 2));
+                import_fs9.default.writeFileSync(dbPath, JSON.stringify(raw, null, 2));
               }
             }
           }
@@ -36582,7 +41639,7 @@ noteId=${noteId}`);
 }
 
 // src/server/services/supabaseUserSync.ts
-var import_crypto14 = __toESM(require("crypto"), 1);
+var import_crypto15 = __toESM(require("crypto"), 1);
 function createSupabaseUserSync(deps) {
   const { useSupabase: USE_SUPABASE3, isAdmin: isAdmin2 } = deps;
   const ensuredUserCache = /* @__PURE__ */ new Map();
@@ -36697,7 +41754,7 @@ function createSupabaseUserSync(deps) {
         }).eq("id", existing.id);
       } else if (cleanEmail) {
         await client.from("users").insert({
-          id: targetUuid || import_crypto14.default.randomUUID(),
+          id: targetUuid || import_crypto15.default.randomUUID(),
           email: cleanEmail,
           name: name || "User",
           tier: "Free",
@@ -36834,7 +41891,7 @@ app.use((req, res, next) => {
       "img-src 'self' data: blob: https: http:",
       "media-src 'self' data: blob: https:",
       `connect-src ${connectSrc}`,
-      "frame-src 'self' https://accounts.google.com https://www.youtube.com https://www.youtube-nocookie.com https://*.phonepe.com https://mercury.phonepe.com https://mercury-t2.phonepe.com",
+      "frame-src 'self' blob: https://*.supabase.co https://accounts.google.com https://www.youtube.com https://www.youtube-nocookie.com https://*.phonepe.com https://mercury.phonepe.com https://mercury-t2.phonepe.com",
       "object-src 'none'",
       "base-uri 'self'"
     ].join("; ")
@@ -37601,12 +42658,12 @@ async function start() {
       }
     });
   } else {
-    let distPath = import_path8.default.join(process.cwd(), "dist");
+    let distPath = import_path10.default.join(process.cwd(), "dist");
     if (typeof __dirname !== "undefined") {
-      if (import_fs8.default.existsSync(import_path8.default.join(__dirname, "index.html"))) {
+      if (import_fs10.default.existsSync(import_path10.default.join(__dirname, "index.html"))) {
         distPath = __dirname;
-      } else if (import_fs8.default.existsSync(import_path8.default.join(__dirname, "dist", "index.html"))) {
-        distPath = import_path8.default.join(__dirname, "dist");
+      } else if (import_fs10.default.existsSync(import_path10.default.join(__dirname, "dist", "index.html"))) {
+        distPath = import_path10.default.join(__dirname, "dist");
       }
     }
     app.use(import_express.default.static(distPath, {
@@ -37619,7 +42676,7 @@ async function start() {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
-      res.sendFile(import_path8.default.join(distPath, "index.html"));
+      res.sendFile(import_path10.default.join(distPath, "index.html"));
     });
   }
   if (!globalAny.__server_instance) {

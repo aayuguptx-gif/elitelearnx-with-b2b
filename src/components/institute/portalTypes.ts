@@ -4,6 +4,7 @@ export type InstituteTabId =
   | 'students'
   | 'teachers'
   | 'batches'
+  | 'classroom'
   | 'library'
   | 'assignments'
   | 'test_maker'

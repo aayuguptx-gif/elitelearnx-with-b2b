@@ -15,6 +15,13 @@ export interface SafePdfExportOptions {
   margin?: number;
   useCORS?: boolean;
   letterRendering?: boolean;
+  scale?: number;
+  pagebreak?: {
+    mode?: string[];
+    avoid?: string | string[];
+    before?: string | string[];
+    after?: string | string[];
+  };
 }
 
 export interface SafePdfExportResult {
@@ -99,19 +106,28 @@ export async function exportElementToPdfSafe(
   isPdfExportInFlight = true;
   try {
     const html2pdfModule = (await import('html2pdf.js')).default;
-    const options = {
+    const effectiveScale =
+      typeof opts.scale === 'number' && opts.scale > 0
+        ? Math.min(budget.scale, opts.scale)
+        : budget.scale;
+
+    const options: any = {
       margin: opts.margin ?? 10,
       filename: opts.filename,
-      image: { type: 'jpeg' as const, quality: 0.88 },
+      image: { type: 'jpeg' as const, quality: 0.9 },
       html2canvas: {
-        scale: budget.scale,
+        scale: effectiveScale,
         useCORS: opts.useCORS ?? true,
         letterRendering: opts.letterRendering ?? true,
         logging: false,
         imageTimeout: 8000,
         removeContainer: true,
+        scrollX: 0,
+        scrollY: 0,
+        backgroundColor: '#ffffff',
       },
       jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' as const },
+      pagebreak: opts.pagebreak ?? { mode: ['css', 'legacy'] },
     };
 
     await html2pdfModule().from(element).set(options).save();

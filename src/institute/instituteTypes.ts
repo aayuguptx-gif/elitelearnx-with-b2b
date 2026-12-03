@@ -45,6 +45,66 @@ export interface InstituteOnboardingData {
   completedAt: string;
 }
 
+export type ParentNotificationChannel = 'off' | 'email' | 'whatsapp' | 'both';
+
+export type ParentNotificationEventType =
+  | 'daily_digest'
+  | 'instant_absent'
+  | 'test_report'
+  | 'monthly_pdf'
+  | 'test_preview';
+
+export interface ParentNotificationSettings {
+  enabled: boolean;
+  fallbackToEmail: boolean;
+  dailyDigest: {
+    channel: ParentNotificationChannel;
+    sendHourIst: number; // 0..23 IST (default 19 -> 7 PM IST)
+  };
+  instantAbsent: {
+    channel: ParentNotificationChannel;
+  };
+  testReport: {
+    channel: ParentNotificationChannel;
+    autoSendOnSubmit: boolean;
+    autoSendOnRelease: boolean;
+  };
+  monthlyReportPdf: {
+    channel: ParentNotificationChannel;
+    sendDayOfMonth: number; // 1..28 (default 2)
+    sendHourIst: number; // 0..23 IST (default 9 -> 9 AM IST)
+  };
+  emailSenderName?: string;
+  replyToEmail?: string;
+  whatsappByok?: {
+    phoneNumberId?: string;
+    accessToken?: string;
+    dailyTemplateName?: string;
+    absentTemplateName?: string;
+    testTemplateName?: string;
+    monthlyPdfTemplateName?: string;
+    languageCode?: string;
+  };
+}
+
+export interface InstituteNotificationLog {
+  id: string;
+  instituteId: string;
+  studentMemberId: string;
+  studentName: string;
+  channel: 'email' | 'whatsapp';
+  eventType: ParentNotificationEventType;
+  referenceKey: string;
+  recipient: string;
+  status: 'sent' | 'simulated' | 'failed' | 'skipped';
+  subjectOrSummary: string;
+  attachmentFileName?: string;
+  pdfStoragePath?: string;
+  providerMessageId?: string;
+  errorMessage?: string;
+  createdAt: string;
+}
+
 export interface InstituteFeatureFlags {
   enableAiNotes?: boolean;
   enableHandwrittenNotes?: boolean;
@@ -53,6 +113,7 @@ export interface InstituteFeatureFlags {
   enableMindMaps?: boolean;
   enableFlashcards?: boolean;
   removeWatermark?: boolean;
+  parentNotifications?: ParentNotificationSettings;
 }
 
 export interface Institute {
@@ -511,7 +572,7 @@ export interface AttendanceRecord {
   studentLoginId: string;
   timestamp: string;
   status: 'present' | 'flagged' | 'absent';
-  verificationMethod: 'dual_camera' | 'sequential_camera' | 'laptop_webcam';
+  verificationMethod: 'dual_camera' | 'sequential_camera' | 'laptop_webcam' | 'manual_override';
   studentLat: number;
   studentLng: number;
   distanceMeters: number;
@@ -520,6 +581,68 @@ export interface AttendanceRecord {
   capturedFacePhotoUrl?: string;
   deviceInfo?: string;
   ipAddress?: string;
+  // CRM manual attendance status override audit metadata
+  isManualOverride?: boolean;
+  manualRemark?: string;
+  manualUpdatedById?: string;
+  manualUpdatedByName?: string;
+  manualUpdatedByRole?: string;
+  manualUpdatedAt?: string;
+  previousStatus?: 'present' | 'flagged' | 'absent' | 'pending';
+}
+
+export type ClassroomPostType = 'material' | 'assignment' | 'announcement';
+
+export type ClassroomAttachmentKind = 'pdf' | 'image' | 'doc' | 'sheet' | 'slide' | 'other';
+
+export interface ClassroomAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  storagePath: string;
+  storageBackend: 'supabase' | 'local';
+  kind: ClassroomAttachmentKind;
+  uploadedAt: string;
+}
+
+export interface ClassroomExternalLink {
+  id: string;
+  title: string;
+  url: string;
+}
+
+export interface InstituteClassroomPost {
+  id: string;
+  instituteId: string;
+  batchId: string;
+  batchName?: string;
+  subject: string;
+  postType: ClassroomPostType;
+  title: string;
+  bodyText: string;
+  attachments: ClassroomAttachment[];
+  links: ClassroomExternalLink[];
+  dueDate?: string | null;
+  isPinned: boolean;
+  status: 'published' | 'draft' | 'archived';
+  createdByUserId: string;
+  createdByName: string;
+  createdByRole: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InstituteClassroomComment {
+  id: string;
+  instituteId: string;
+  postId: string;
+  batchId: string;
+  authorUserId: string;
+  authorName: string;
+  authorRole: 'platform_admin' | 'institute_admin' | 'teacher' | 'institute_student' | string;
+  body: string;
+  createdAt: string;
 }
 
 export interface InstituteDatabaseState {
@@ -537,5 +660,8 @@ export interface InstituteDatabaseState {
   walletTransactions: InstituteWalletTransaction[];
   attendanceSessions?: AttendanceSession[];
   attendanceRecords?: AttendanceRecord[];
+  classroomPosts?: InstituteClassroomPost[];
+  classroomComments?: InstituteClassroomComment[];
+  notificationLogs?: InstituteNotificationLog[];
   systemSettings?: InstituteSystemSettings;
 }

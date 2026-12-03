@@ -22,8 +22,18 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
   const {
     onNavigateHome,
     errorMsg,
+    setErrorMsg,
     isAlreadyLoggedIn,
+    setIsAlreadyLoggedIn,
     memberLoginLoading,
+    registerLoading,
+    passwordResetLoading,
+    showLoginPassword,
+    setShowLoginPassword,
+    showNewOnboardingPass,
+    setShowNewOnboardingPass,
+    showConfirmOnboardingPass,
+    setShowConfirmOnboardingPass,
     handleForceLogin,
     isPlatformAdmin,
     setIsPlatformAdmin,
@@ -86,6 +96,15 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
   } = ctx;
 
   if (mustResetPassword) {
+    const cleanNew = newOnboardingPass.trim();
+    const cleanConf = confirmOnboardingPass.trim();
+    const checks = [
+      { label: '8+ chars', ok: cleanNew.length >= 8 },
+      { label: 'Uppercase (A-Z)', ok: /[A-Z]/.test(cleanNew) },
+      { label: 'Number (0-9)', ok: /[0-9]/.test(cleanNew) },
+      { label: 'Symbol (!@#...)', ok: /[^A-Za-z0-9]/.test(cleanNew) },
+      { label: 'Matches', ok: Boolean(cleanNew) && cleanNew === cleanConf }
+    ];
     return (
       <div
         style={instituteScopeStyles}
@@ -99,7 +118,7 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
             </div>
             <div>
               <h2 className="text-lg font-bold text-[#171613] dark:text-white">Set Your Personal Password</h2>
-              <p className="text-xs text-[#625F58]">
+              <p className="text-xs text-[#625F58] dark:text-[#A19D95]">
                 For security, please replace your temporary institute password before continuing.
               </p>
             </div>
@@ -113,44 +132,89 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
           )}
 
           <form onSubmit={handleCompletePasswordOnboarding} className="space-y-4 text-xs">
-            <p className="text-[11px] text-[#625F58]">{STRONG_PASSWORD_HINT}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {checks.map((c) => (
+                <span
+                  key={c.label}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${
+                    c.ok
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60'
+                      : 'bg-[#FAF6F0] text-[#7D786F] border-[#E5DACE] dark:bg-[#262626] dark:text-[#9E998F] dark:border-[#343434]'
+                  }`}
+                >
+                  {c.ok && <Check className="h-2.5 w-2.5" />}
+                  <span>{c.label}</span>
+                </span>
+              ))}
+            </div>
             <div>
               <label className="block font-semibold uppercase text-[10px] mb-1">New Password</label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newOnboardingPass}
-                onChange={e => setNewOnboardingPass(e.target.value)}
-                placeholder="At least 8 chars, upper, digit & symbol"
-                className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3.5 py-2.5 outline-none focus:border-[#7C4DEF]"
-              />
+              <div className="relative">
+                <input
+                  type={showNewOnboardingPass ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  disabled={Boolean(passwordResetLoading)}
+                  value={newOnboardingPass}
+                  onChange={e => {
+                    setNewOnboardingPass(e.target.value);
+                    if (errorMsg) setErrorMsg?.('');
+                  }}
+                  placeholder="At least 8 chars, upper, digit & symbol"
+                  className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white pl-3.5 pr-10 py-2.5 outline-none focus:border-[#7C4DEF] disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowNewOnboardingPass?.((v: boolean) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7D786F] hover:text-[#171613] dark:hover:text-white cursor-pointer"
+                  aria-label={showNewOnboardingPass ? 'Hide password' : 'Show password'}
+                >
+                  {showNewOnboardingPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
             <div>
               <label className="block font-semibold uppercase text-[10px] mb-1">Confirm New Password</label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={confirmOnboardingPass}
-                onChange={e => setConfirmOnboardingPass(e.target.value)}
-                placeholder="Re-enter strong password"
-                className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3.5 py-2.5 outline-none focus:border-[#7C4DEF]"
-              />
+              <div className="relative">
+                <input
+                  type={showConfirmOnboardingPass ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  disabled={Boolean(passwordResetLoading)}
+                  value={confirmOnboardingPass}
+                  onChange={e => {
+                    setConfirmOnboardingPass(e.target.value);
+                    if (errorMsg) setErrorMsg?.('');
+                  }}
+                  placeholder="Re-enter strong password"
+                  className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white pl-3.5 pr-10 py-2.5 outline-none focus:border-[#7C4DEF] disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmOnboardingPass?.((v: boolean) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7D786F] hover:text-[#171613] dark:hover:text-white cursor-pointer"
+                  aria-label={showConfirmOnboardingPass ? 'Hide password' : 'Show password'}
+                >
+                  {showConfirmOnboardingPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
             <button
               type="submit"
-              className="w-full py-3 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer"
+              disabled={Boolean(passwordResetLoading)}
+              className="w-full py-3 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer disabled:opacity-60 flex items-center justify-center gap-2"
             >
-              Save Password & Enter Portal
+              {passwordResetLoading && <RefreshCw className="h-4 w-4 animate-spin" />}
+              <span>{passwordResetLoading ? 'Saving Password...' : 'Save Password & Enter Portal'}</span>
             </button>
             <button
               type="button"
+              disabled={Boolean(passwordResetLoading)}
               onClick={() => {
                 setMustResetPassword(false);
                 handleInstituteLogout();
               }}
-              className="w-full py-2 text-[11px] font-semibold text-[#625F58] hover:text-[#171613] cursor-pointer"
+              className="w-full py-2 text-[11px] font-semibold text-[#625F58] hover:text-[#171613] dark:hover:text-white cursor-pointer disabled:opacity-50"
             >
               Sign out & switch account
             </button>
@@ -660,9 +724,11 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
                 <div className="sm:col-span-2 pt-2">
                   <button
                     type="submit"
-                    className="w-full py-3.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold text-sm cursor-pointer shadow-xs"
+                    disabled={Boolean(registerLoading)}
+                    className="w-full py-3.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold text-sm cursor-pointer shadow-xs disabled:opacity-60 flex items-center justify-center gap-2"
                   >
-                    Create Institute Account & Open Dashboard
+                    {registerLoading && <RefreshCw className="h-4 w-4 animate-spin" />}
+                    <span>{registerLoading ? 'Creating Institute Account...' : 'Create Institute Account & Open Dashboard'}</span>
                   </button>
                 </div>
               </form>
@@ -675,22 +741,42 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
                   <input
                     type="text"
                     required
+                    disabled={Boolean(memberLoginLoading)}
                     value={loginIdentifier}
-                    onChange={e => setLoginIdentifier(e.target.value)}
+                    onChange={e => {
+                      setLoginIdentifier(e.target.value);
+                      if (isAlreadyLoggedIn) setIsAlreadyLoggedIn?.(false);
+                      if (errorMsg) setErrorMsg?.('');
+                    }}
                     placeholder="e.g. ELX-APEX01-STU-0001"
-                    className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3.5 py-2.5 outline-none focus:border-[#7C4DEF]"
+                    className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3.5 py-2.5 outline-none focus:border-[#7C4DEF] disabled:opacity-60"
                   />
                 </div>
                 <div>
                   <label className="block font-semibold uppercase text-[10px] mb-1">Password</label>
-                  <input
-                    type="password"
-                    required
-                    value={loginPassword}
-                    onChange={e => setLoginPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white px-3.5 py-2.5 outline-none focus:border-[#7C4DEF]"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showLoginPassword ? 'text' : 'password'}
+                      required
+                      disabled={Boolean(memberLoginLoading)}
+                      value={loginPassword}
+                      onChange={e => {
+                        setLoginPassword(e.target.value);
+                        if (isAlreadyLoggedIn) setIsAlreadyLoggedIn?.(false);
+                        if (errorMsg) setErrorMsg?.('');
+                      }}
+                      placeholder="••••••••"
+                      className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FFFCF7] dark:bg-[#222222] text-[#171613] dark:text-white pl-3.5 pr-10 py-2.5 outline-none focus:border-[#7C4DEF] disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowLoginPassword?.((v: boolean) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7D786F] hover:text-[#171613] dark:hover:text-white cursor-pointer"
+                      aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showLoginPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 {isAlreadyLoggedIn && handleForceLogin && (
@@ -708,9 +794,10 @@ export default function InstituteAuthAndGateView({ ctx }: { ctx: InstitutePortal
                 <button
                   type="submit"
                   disabled={Boolean(memberLoginLoading)}
-                  className="w-full py-3 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer disabled:opacity-60"
+                  className="w-full py-3 rounded-xl bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold cursor-pointer disabled:opacity-60 flex items-center justify-center gap-2"
                 >
-                  {memberLoginLoading ? 'Signing In...' : 'Sign In to Institute Portal'}
+                  {memberLoginLoading && <RefreshCw className="h-4 w-4 animate-spin" />}
+                  <span>{memberLoginLoading ? 'Signing In...' : 'Sign In to Institute Portal'}</span>
                 </button>
               </form>
             )}

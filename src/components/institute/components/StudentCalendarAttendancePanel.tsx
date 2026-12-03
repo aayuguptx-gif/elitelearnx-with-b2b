@@ -27,6 +27,11 @@ interface AttendanceEntry {
   verificationMethod?: string;
   distanceMeters?: number;
   faceConfidenceScore?: number;
+  isManualOverride?: boolean;
+  manualRemark?: string;
+  manualUpdatedByName?: string;
+  manualUpdatedByRole?: string;
+  manualUpdatedAt?: string;
 }
 
 interface SubjectStat {
@@ -452,31 +457,46 @@ export default function StudentCalendarAttendancePanel({
                 {selectedDayAttendanceEntries.map(entry => (
                   <div
                     key={entry.id}
-                    className="p-3 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] flex flex-wrap items-center justify-between gap-2"
+                    className="p-3 rounded-xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#383838] space-y-1.5"
                   >
-                    <div className="min-w-0">
-                      <p className="text-xs sm:text-sm font-bold text-[#171613] dark:text-white truncate">
-                        {entry.subject}
-                      </p>
-                      <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
-                        {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} •{' '}
-                        {entry.teacherName || 'Faculty'}
-                      </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <p className="text-xs sm:text-sm font-bold text-[#171613] dark:text-white truncate">
+                            {entry.subject}
+                          </p>
+                          {(entry.isManualOverride || entry.verificationMethod === 'manual_override') && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[9px] font-extrabold uppercase">
+                              Manual Update
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                          {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} •{' '}
+                          {entry.teacherName || 'Faculty'}
+                        </p>
+                      </div>
+                      <div className="shrink-0">
+                        {entry.status === 'pending' && onOpenAttendanceModal ? (
+                          <button
+                            type="button"
+                            onClick={onOpenAttendanceModal}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-bold cursor-pointer"
+                          >
+                            <Camera className="w-3 h-3" />
+                            Mark Live
+                          </button>
+                        ) : (
+                          renderStatusBadge(entry.status)
+                        )}
+                      </div>
                     </div>
-                    <div className="shrink-0">
-                      {entry.status === 'pending' && onOpenAttendanceModal ? (
-                        <button
-                          type="button"
-                          onClick={onOpenAttendanceModal}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-bold cursor-pointer"
-                        >
-                          <Camera className="w-3 h-3" />
-                          Mark Live
-                        </button>
-                      ) : (
-                        renderStatusBadge(entry.status)
-                      )}
-                    </div>
+                    {(entry.isManualOverride || entry.verificationMethod === 'manual_override') && entry.manualRemark && (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 text-[11px] text-amber-900 dark:text-amber-200">
+                        <span className="font-bold">Remark:</span> {entry.manualRemark}
+                        {entry.manualUpdatedByName ? ` • By ${entry.manualUpdatedByName}` : ''}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -613,25 +633,40 @@ export default function StudentCalendarAttendancePanel({
               {filteredReportEntries.map(entry => (
                 <div
                   key={entry.id}
-                  className="p-3 rounded-2xl bg-[#FCF8F5] dark:bg-[#242424] border border-[#E5DACE] dark:border-[#343434] flex items-center justify-between gap-2.5"
+                  className="p-3 rounded-2xl bg-[#FCF8F5] dark:bg-[#242424] border border-[#E5DACE] dark:border-[#343434] space-y-1.5"
                 >
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-[#171613] dark:text-white truncate">
-                      {entry.subject}
-                    </p>
-                    <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
-                      {new Date(entry.timestamp).toLocaleDateString([], {
-                        day: 'numeric',
-                        month: 'short',
-                        year: 'numeric'
-                      })}{' '}
-                      • {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </p>
-                    <p className="text-[10px] text-[#625F58] dark:text-[#A19D95]">
-                      Teacher: {entry.teacherName || 'Faculty'}
-                    </p>
+                  <div className="flex items-center justify-between gap-2.5">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <p className="text-xs font-bold text-[#171613] dark:text-white truncate">
+                          {entry.subject}
+                        </p>
+                        {(entry.isManualOverride || entry.verificationMethod === 'manual_override') && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[9px] font-extrabold uppercase">
+                            Manual
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                        {new Date(entry.timestamp).toLocaleDateString([], {
+                          day: 'numeric',
+                          month: 'short',
+                          year: 'numeric'
+                        })}{' '}
+                        • {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </p>
+                      <p className="text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                        Teacher: {entry.teacherName || 'Faculty'}
+                      </p>
+                    </div>
+                    <div className="shrink-0">{renderStatusBadge(entry.status)}</div>
                   </div>
-                  <div className="shrink-0">{renderStatusBadge(entry.status)}</div>
+                  {(entry.isManualOverride || entry.verificationMethod === 'manual_override') && entry.manualRemark && (
+                    <div className="px-2.5 py-1.5 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 text-[10px] text-amber-900 dark:text-amber-200">
+                      <span className="font-bold">Remark:</span> {entry.manualRemark}
+                      {entry.manualUpdatedByName ? ` • By ${entry.manualUpdatedByName}` : ''}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -645,34 +680,57 @@ export default function StudentCalendarAttendancePanel({
                     <th className="py-2.5 px-3">Subject / Class</th>
                     <th className="py-2.5 px-3">Teacher</th>
                     <th className="py-2.5 px-3">Time</th>
+                    <th className="py-2.5 px-3">Remarks / Update</th>
                     <th className="py-2.5 px-3 text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5DACE]/60 dark:divide-[#2E2E2E]">
-                  {filteredReportEntries.map(entry => (
-                    <tr key={entry.id} className="hover:bg-[#FCF8F5]/80 dark:hover:bg-[#242424]/60">
-                      <td className="py-2.5 px-3 font-medium text-[#171613] dark:text-white whitespace-nowrap">
-                        {new Date(entry.timestamp).toLocaleDateString([], {
-                          day: 'numeric',
-                          month: 'short',
-                          year: 'numeric'
-                        })}
-                      </td>
-                      <td className="py-2.5 px-3 font-bold text-[#7C4DEF] dark:text-[#C3B1FF]">
-                        {entry.subject}
-                      </td>
-                      <td className="py-2.5 px-3 text-[#625F58] dark:text-[#A19D95]">
-                        {entry.teacherName || 'Faculty'}
-                      </td>
-                      <td className="py-2.5 px-3 text-[#625F58] dark:text-[#A19D95] whitespace-nowrap">
-                        {new Date(entry.timestamp).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit'
-                        })}
-                      </td>
-                      <td className="py-2.5 px-3 text-right">{renderStatusBadge(entry.status)}</td>
-                    </tr>
-                  ))}
+                  {filteredReportEntries.map(entry => {
+                    const isManual = Boolean(entry.isManualOverride || entry.verificationMethod === 'manual_override');
+                    return (
+                      <tr key={entry.id} className="hover:bg-[#FCF8F5]/80 dark:hover:bg-[#242424]/60">
+                        <td className="py-2.5 px-3 font-medium text-[#171613] dark:text-white whitespace-nowrap">
+                          {new Date(entry.timestamp).toLocaleDateString([], {
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric'
+                          })}
+                        </td>
+                        <td className="py-2.5 px-3 font-bold text-[#7C4DEF] dark:text-[#C3B1FF]">
+                          {entry.subject}
+                        </td>
+                        <td className="py-2.5 px-3 text-[#625F58] dark:text-[#A19D95]">
+                          {entry.teacherName || 'Faculty'}
+                        </td>
+                        <td className="py-2.5 px-3 text-[#625F58] dark:text-[#A19D95] whitespace-nowrap">
+                          {new Date(entry.timestamp).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit'
+                          })}
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px]">
+                          {isManual ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[9px] font-extrabold uppercase mr-1.5">
+                                Manual
+                              </span>
+                              <span className="text-[#171613] dark:text-[#F3F1EC] font-medium">
+                                {entry.manualRemark || 'Updated manually'}
+                              </span>
+                              {entry.manualUpdatedByName && (
+                                <span className="block text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                                  By {entry.manualUpdatedByName}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[#A19D95]">Auto verified</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">{renderStatusBadge(entry.status)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

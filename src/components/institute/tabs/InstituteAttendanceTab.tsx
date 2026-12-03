@@ -157,7 +157,9 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       const matchBatch = r.batchName?.toLowerCase().includes(q);
       const matchSubject = r.subject?.toLowerCase().includes(q);
       const matchTeacher = r.teacherName?.toLowerCase().includes(q);
-      return matchName || matchLogin || matchBatch || matchSubject || matchTeacher;
+      const matchRemark = r.manualRemark?.toLowerCase().includes(q);
+      const matchUpdater = r.manualUpdatedByName?.toLowerCase().includes(q);
+      return matchName || matchLogin || matchBatch || matchSubject || matchTeacher || matchRemark || matchUpdater;
     }
     return true;
   });
@@ -197,6 +199,10 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       'Login ID',
       'Status',
       'Method',
+      'Manual Override',
+      'Manual Remark',
+      'Updated By',
+      'Updated At',
       'Distance (m)',
       'Face Confidence (%)',
       'Timestamp'
@@ -211,6 +217,10 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
       `"${r.studentLoginId}"`,
       `"${r.status}"`,
       `"${r.verificationMethod || 'camera'}"`,
+      `"${r.isManualOverride || r.verificationMethod === 'manual_override' ? 'Yes' : 'No'}"`,
+      `"${String(r.manualRemark || '').replace(/"/g, '""')}"`,
+      `"${String(r.manualUpdatedByName || '').replace(/"/g, '""')}"`,
+      `"${r.manualUpdatedAt ? new Date(r.manualUpdatedAt).toLocaleString() : ''}"`,
       r.distanceMeters || 0,
       r.faceConfidenceScore || '',
       `"${new Date(r.timestamp).toLocaleString()}"`
@@ -466,13 +476,17 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
                   <th className="py-3 px-3">Batch</th>
                   <th className="py-3 px-3">Date &amp; Time</th>
                   <th className="py-3 px-3">Method</th>
+                  <th className="py-3 px-3">Remark / Audit</th>
                   <th className="py-3 px-3">GPS</th>
                   <th className="py-3 px-3">Face Match</th>
                   <th className="py-3 px-3 text-right">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {filteredRecords.map(r => (
+                {filteredRecords.map(r => {
+                  const isManual = Boolean(r.isManualOverride || r.verificationMethod === 'manual_override');
+                  const statusUpper = String(r.status || 'present').toLowerCase();
+                  return (
                   <tr key={r.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors">
                     <td className="py-3 px-3">
                       <div className="font-bold text-slate-900 dark:text-white">
@@ -496,13 +510,38 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
                       {new Date(r.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </td>
                     <td className="py-3 px-3">
-                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800">
-                        {r.verificationMethod === 'laptop_webcam'
-                          ? 'Webcam'
-                          : r.verificationMethod === 'dual_camera'
-                          ? 'Dual Cam'
-                          : 'Sequential'}
-                      </span>
+                      {isManual ? (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 whitespace-nowrap">
+                          Manual Override
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800">
+                          {r.verificationMethod === 'laptop_webcam'
+                            ? 'Webcam'
+                            : r.verificationMethod === 'dual_camera'
+                            ? 'Dual Cam'
+                            : 'Sequential'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 max-w-[240px]">
+                      {isManual && r.manualRemark ? (
+                        <div className="space-y-0.5">
+                          <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200 leading-snug">
+                            {r.manualRemark}
+                          </p>
+                          {r.manualUpdatedByName && (
+                            <p className="text-[10px] text-slate-400">
+                              By {r.manualUpdatedByName}
+                              {r.manualUpdatedAt
+                                ? ` • ${new Date(r.manualUpdatedAt).toLocaleDateString([], { day: 'numeric', month: 'short' })}`
+                                : ''}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
                     </td>
                     <td className="py-3 px-3">
                       <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-medium">
@@ -517,16 +556,25 @@ export default function InstituteAttendanceTab({ ctx }: { ctx: InstitutePortalCo
                           Match ({r.faceConfidenceScore || 97}%)
                         </span>
                       ) : (
-                        <span className="text-slate-400">Pending</span>
+                        <span className="text-slate-400">{isManual ? 'Manual' : 'Pending'}</span>
                       )}
                     </td>
                     <td className="py-3 px-3 text-right">
-                      <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                        {String(r.status || 'present').toUpperCase()}
+                      <span
+                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                          statusUpper === 'present'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                            : statusUpper === 'flagged'
+                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                            : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                        }`}
+                      >
+                        {statusUpper.toUpperCase()}
                       </span>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           )}

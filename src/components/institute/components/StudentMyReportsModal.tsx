@@ -13,8 +13,10 @@ import {
   AlertCircle,
   Lock,
   Loader2,
-  TrendingUp
+  TrendingUp,
+  FileBarChart2
 } from 'lucide-react';
+import StudentMonthlyReportPanel from '../reports/StudentMonthlyReportPanel';
 
 export interface StudentMyReportItem {
   attemptId: string;
@@ -66,6 +68,8 @@ interface StudentMyReportsModalProps {
   apiFetch: (url: string, options?: RequestInit) => Promise<any>;
   onClose: () => void;
   onOpenDetailedReport: (examId: string) => void;
+  initialTab?: 'tests' | 'monthly';
+  themePrimary?: string;
 }
 
 function formatDurationSeconds(sec: number): string {
@@ -88,8 +92,11 @@ export default function StudentMyReportsModal({
   instituteId,
   apiFetch,
   onClose,
-  onOpenDetailedReport
+  onOpenDetailedReport,
+  initialTab = 'tests',
+  themePrimary = '#7C4DEF'
 }: StudentMyReportsModalProps) {
+  const [activeTab, setActiveTab] = useState<'tests' | 'monthly'>(initialTab);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [summary, setSummary] = useState<StudentMyReportsSummary | null>(null);
@@ -97,6 +104,12 @@ export default function StudentMyReportsModal({
   const [selectedSubject, setSelectedSubject] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'newest' | 'highest' | 'lowest'>('newest');
+
+  useEffect(() => {
+    if (open) {
+      setActiveTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   const fetchMyReports = useCallback(async () => {
     if (!instituteId) return;
@@ -187,8 +200,49 @@ export default function StudentMyReportsModal({
           </div>
         </div>
 
+        {/* Tab Bar */}
+        <div className="px-4 sm:px-6 py-2.5 border-b border-[#E5DACE] dark:border-[#2E2E2E] bg-white dark:bg-[#1A1A1A] flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('tests')}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+              activeTab === 'tests'
+                ? 'text-white border-transparent shadow-xs'
+                : 'bg-[#FCF8F5] dark:bg-[#252525] border-[#E5DACE] dark:border-[#383838] text-[#625F58] dark:text-[#A19D95] hover:border-[#7C4DEF]'
+            }`}
+            style={activeTab === 'tests' ? { backgroundColor: themePrimary } : undefined}
+          >
+            <ClipboardList className="h-3.5 w-3.5" />
+            <span>Test Reports Archive</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('monthly')}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+              activeTab === 'monthly'
+                ? 'text-white border-transparent shadow-xs'
+                : 'bg-[#FCF8F5] dark:bg-[#252525] border-[#E5DACE] dark:border-[#383838] text-[#625F58] dark:text-[#A19D95] hover:border-[#7C4DEF]'
+            }`}
+            style={activeTab === 'monthly' ? { backgroundColor: themePrimary } : undefined}
+          >
+            <FileBarChart2 className="h-3.5 w-3.5" />
+            <span>Monthly Report PDF</span>
+          </button>
+        </div>
+
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+          {activeTab === 'monthly' ? (
+            <StudentMonthlyReportPanel
+              instituteId={instituteId}
+              canEditRemark={false}
+              themePrimary={themePrimary}
+              apiFetch={apiFetch}
+              onOpenFullReport={(examId) => onOpenDetailedReport(examId)}
+            />
+          ) : (
+            <>
           {errorMsg && (
             <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" />
@@ -453,6 +507,8 @@ export default function StudentMyReportsModal({
                 );
               })}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

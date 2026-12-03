@@ -7,6 +7,14 @@
       "includeFiles": "api/_bundle.cjs"
     }
   },
+  "schedules": {
+    "parent-notifications-hourly": {
+      "schedule": "0 * * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/parent-notifications",
+      "requestMethod": "POST"
+    }
+  },
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }

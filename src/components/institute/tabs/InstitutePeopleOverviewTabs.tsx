@@ -109,6 +109,8 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
     handleDeleteTeacher,
     handleCreateBatch,
     handleToggleBatchStatus,
+    handleDeleteBatch,
+    deletingBatchId,
     handleLoadExamReport,
     handleOpenStudentExamReport
   } = ctx;
@@ -1594,6 +1596,15 @@ export default function InstitutePeopleOverviewTabs({ ctx }: { ctx: InstitutePor
                             className="px-3 py-1.5 rounded-lg bg-[#F0EFEC] dark:bg-[#2A2A2A] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-[11px] font-semibold text-[#171613] dark:text-white cursor-pointer"
                           >
                             {b.status === 'archived' ? 'Restore' : 'Archive'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBatch(b)}
+                            disabled={deletingBatchId === b.id}
+                            className="p-1.5 rounded-lg bg-[#FBE8E6] hover:bg-rose-200 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900/60 text-[#B42318] dark:text-rose-300 cursor-pointer disabled:opacity-50"
+                            title="Permanently Delete Batch"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       )}
