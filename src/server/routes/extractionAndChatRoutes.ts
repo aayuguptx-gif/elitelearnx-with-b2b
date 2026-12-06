@@ -1,8 +1,11 @@
 import type { Express } from "express";
+import crypto from "crypto";
 import fs from "fs";
 import zlib from "zlib";
 import { Worker } from "worker_threads";
 import { parseOffice } from "officeparser";
+import { getSupabaseAdmin, USE_SUPABASE } from "../../lib/supabase";
+import { distributedStore } from "../../utils/redisStore";
 
 async function getPDFParse() {
   const mod = await import("pdf-parse");
@@ -180,11 +183,166 @@ export interface ExtractionAndChatRouteDependencies {
   }) => Promise<any>;
   getUserCredits?: (userId: string, req: any) => Promise<number>;
   handleCreditDeductionOnSuccess?: (userId: string, generationId: string, type: string, description: string, req: any, requiredCredits?: number) => Promise<number>;
+  getStorageAdminClient?: () => any;
 }
 
-// In-memory sliding window rate limiter for chat & heavy AI extractions
+export const TEMP_UPLOAD_BUCKET = "elx-temp-uploads";
+let tempUploadBucketVerified = false;
+
+function sanitizeStorageUserSegment(userId: string): string {
+  const seg = String(userId || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
+  return seg || "user";
+}
+
+export function buildScopedTempUploadPath(userId: string, safeFilename: string): string {
+  const userSeg = sanitizeStorageUserSegment(userId);
+  const cleanFile = String(safeFilename || "upload.bin").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100);
+  return `u/${userSeg}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${cleanFile}`;
+}
+
+export function isOwnedTempUploadPath(storagePath: string, userId: string): boolean {
+  if (!storagePath || typeof storagePath !== "string") return false;
+  if (storagePath.includes("..") || storagePath.includes("\\") || storagePath.startsWith("/")) {
+    return false;
+  }
+  const userSeg = sanitizeStorageUserSegment(userId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^u/${userSeg}/[A-Za-z0-9._-]+$`);
+  return pattern.test(storagePath);
+}
+
+async function ensureTempUploadBucket(adminClient: any): Promise<boolean> {
+  if (!adminClient?.storage) return false;
+  if (tempUploadBucketVerified) return true;
+  try {
+    const { data } = await adminClient.storage.getBucket(TEMP_UPLOAD_BUCKET);
+    if (!data) {
+      const { error: createErr } = await adminClient.storage.createBucket(TEMP_UPLOAD_BUCKET, {
+        public: false,
+        fileSizeLimit: MAX_UPLOAD_FILE_BYTES
+      });
+      if (createErr && !String(createErr.message || "").toLowerCase().includes("already exists")) {
+        return false;
+      }
+    }
+    tempUploadBucketVerified = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function downloadAndValidateTempUpload(adminClient: any, storagePath: string): Promise<Buffer> {
+  const { data, error } = await adminClient.storage.from(TEMP_UPLOAD_BUCKET).download(storagePath);
+  if (error || !data) {
+    const msg = error?.message || "Failed to retrieve staged file from cloud storage.";
+    const err = new Error(msg);
+    const lower = msg.toLowerCase();
+    if (lower.includes("not found") || lower.includes("no such") || (error as any)?.statusCode === 404 || (error as any)?.status === 404) {
+      (err as any).statusCode = 404;
+    }
+    throw err;
+  }
+  let buf: Buffer;
+  if (Buffer.isBuffer(data)) {
+    buf = data;
+  } else if (typeof (data as any).arrayBuffer === "function") {
+    buf = Buffer.from(await (data as any).arrayBuffer());
+  } else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+    buf = Buffer.from(data as any);
+  } else {
+    buf = Buffer.from(String(data));
+  }
+  if (buf.length > MAX_UPLOAD_FILE_BYTES) {
+    const sizeErr = new Error(`Uploaded file exceeds maximum allowed size (${Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))}MB).`);
+    (sizeErr as any).statusCode = 400;
+    throw sizeErr;
+  }
+  return buf;
+}
+
+async function cleanupTempUpload(adminClient: any, storagePath?: string | null): Promise<void> {
+  if (!adminClient?.storage || !storagePath) return;
+  try {
+    await adminClient.storage.from(TEMP_UPLOAD_BUCKET).remove([storagePath]);
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function purgeAbandonedTempUploads(
+  maxAgeMs = 60 * 60 * 1000,
+  adminClientOverride?: any
+): Promise<{ scanned: number; deleted: number }> {
+  const adminClient = adminClientOverride || (USE_SUPABASE ? getSupabaseAdmin() : null);
+  if (!adminClient?.storage) return { scanned: 0, deleted: 0 };
+
+  let scanned = 0;
+  let deleted = 0;
+  const cutoffMs = Date.now() - Math.max(60_000, maxAgeMs);
+
+  try {
+    const { data: userFolders, error: listErr } = await adminClient.storage
+      .from(TEMP_UPLOAD_BUCKET)
+      .list("u", { limit: 200 });
+    if (listErr || !Array.isArray(userFolders)) {
+      return { scanned, deleted };
+    }
+
+    const toDelete: string[] = [];
+    for (const folder of userFolders) {
+      if (!folder?.name) continue;
+      const prefix = `u/${folder.name}`;
+      const { data: objects, error: objErr } = await adminClient.storage
+        .from(TEMP_UPLOAD_BUCKET)
+        .list(prefix, { limit: 200 });
+      if (objErr || !Array.isArray(objects)) continue;
+
+      for (const obj of objects) {
+        if (!obj?.name) continue;
+        scanned++;
+        let objTimeMs = 0;
+        const tsStr = obj.created_at || obj.updated_at;
+        if (tsStr) {
+          const parsed = new Date(tsStr).getTime();
+          if (Number.isFinite(parsed)) objTimeMs = parsed;
+        }
+        if (!objTimeMs) {
+          const prefixTs = Number(String(obj.name).split("-")[0]);
+          if (Number.isFinite(prefixTs) && prefixTs > 1_600_000_000_000) {
+            objTimeMs = prefixTs;
+          }
+        }
+        if (objTimeMs > 0 && objTimeMs < cutoffMs) {
+          toDelete.push(`${prefix}/${obj.name}`);
+        }
+      }
+    }
+
+    for (let i = 0; i < toDelete.length; i += 100) {
+      const chunk = toDelete.slice(i, i + 100);
+      const { error: remErr } = await adminClient.storage.from(TEMP_UPLOAD_BUCKET).remove(chunk);
+      if (!remErr) {
+        deleted += chunk.length;
+      }
+    }
+  } catch {
+    // Non-fatal cron sweep
+  }
+
+  return { scanned, deleted };
+}
+
+// Distributed Redis-backed sliding/fixed window rate limiter with in-memory fallback
 const extractionRateLimiterMap = new Map<string, number[]>();
-function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+export async function checkRateLimitAsync(key: string, maxRequests: number, windowMs: number): Promise<boolean> {
+  if (distributedStore.isRedisActive()) {
+    try {
+      const { count } = await distributedStore.incrWithTtl(`elx:rl:${key}`, windowMs);
+      return count <= maxRequests;
+    } catch {
+      // Fallback to in-memory limiter if Redis errors
+    }
+  }
   const now = Date.now();
   const timestamps = extractionRateLimiterMap.get(key) || [];
   const valid = timestamps.filter(t => now - t < windowMs);
@@ -204,14 +362,82 @@ export function registerExtractionAndChatRoutes(app: Express, deps: ExtractionAn
     invokeExternalProviderCompletion,
     generateWithProviderFallback,
     getUserCredits,
-    handleCreditDeductionOnSuccess
+    handleCreditDeductionOnSuccess,
+    getStorageAdminClient
   } = deps;
+
+  const resolveStorageAdmin = () => {
+    if (getStorageAdminClient) return getStorageAdminClient();
+    return USE_SUPABASE ? getSupabaseAdmin() : null;
+  };
+
+  app.post("/api/notes/upload-url", async (req, res) => {
+    try {
+      let userId = await getAuthUserId(req);
+      if (!userId) {
+        const token = req.headers.authorization?.split(" ")[1] || "";
+        userId = await resolveUserIdFromToken(token);
+      }
+      if (!userId) {
+        return res.status(401).json({ success: false, error: "Authentication required." });
+      }
+
+      const { filename, mimeType, fileSizeBytes } = req.body || {};
+      const parsedSize = typeof fileSizeBytes === "number" ? fileSizeBytes : Number(fileSizeBytes || 0);
+      const metaCheck = validateUploadMetadata(
+        typeof filename === "string" ? filename : "",
+        typeof mimeType === "string" ? mimeType : "",
+        Number.isFinite(parsedSize) ? parsedSize : 0
+      );
+      if (!metaCheck.ok) {
+        return res.status(400).json({ success: false, error: metaCheck.error });
+      }
+
+      const adminClient = resolveStorageAdmin();
+      if (!adminClient || !(await ensureTempUploadBucket(adminClient))) {
+        return res.json({
+          success: false,
+          fallbackToDirect: true,
+          error: "Cloud staging unavailable"
+        });
+      }
+
+      const storagePath = buildScopedTempUploadPath(userId, metaCheck.safeName);
+      const { data, error } = await adminClient.storage
+        .from(TEMP_UPLOAD_BUCKET)
+        .createSignedUploadUrl(storagePath);
+
+      if (error || !data?.signedUrl) {
+        return res.json({
+          success: false,
+          fallbackToDirect: true,
+          error: error?.message || "Could not issue signed upload URL."
+        });
+      }
+
+      return res.json({
+        success: true,
+        uploadUrl: data.signedUrl,
+        token: data.token,
+        storagePath,
+        bucket: TEMP_UPLOAD_BUCKET
+      });
+    } catch (err: any) {
+      return res.json({
+        success: false,
+        fallbackToDirect: true,
+        error: err?.message || "Failed to initialize cloud upload."
+      });
+    }
+  });
 
 // ==========================================
 // AI Teacher Chat with Provider Fallback
 // ==========================================
 
 app.post("/api/ai-teacher/upload-pdf", async (req, res) => {
+  let cleanupPath: string | null = null;
+  const storageAdmin = resolveStorageAdmin();
   try {
     console.log("PDF_UPLOAD_STARTED");
     const userId = await getAuthUserId(req);
@@ -219,17 +445,31 @@ app.post("/api/ai-teacher/upload-pdf", async (req, res) => {
       return res.status(401).json({ success: false, error: "Unauthorized" });
     }
 
-    const { base64, filename } = req.body;
-    if (!base64 || typeof base64 !== "string") {
-      return res.status(400).json({ success: false, error: "No PDF file provided" });
-    }
-
-    if (base64.length > Math.ceil(MAX_UPLOAD_FILE_BYTES * 1.4)) {
-      return res.status(400).json({ success: false, error: "Uploaded PDF file exceeds maximum allowed size (15MB)." });
-    }
-
+    const { base64, storagePath, filename } = req.body || {};
     const targetFilename = typeof filename === "string" && filename.trim() ? filename.trim() : "document.pdf";
-    const buffer = Buffer.from(base64, "base64");
+
+    let buffer: Buffer;
+    if (typeof storagePath === "string" && storagePath.trim().length > 0) {
+      const cleanPath = storagePath.trim();
+      if (!isOwnedTempUploadPath(cleanPath, userId)) {
+        return res.status(403).json({ success: false, error: "Forbidden storage path." });
+      }
+      if (!storageAdmin) {
+        return res.status(503).json({ success: false, error: "Cloud storage unavailable for staged upload." });
+      }
+      cleanupPath = cleanPath;
+      buffer = await downloadAndValidateTempUpload(storageAdmin, cleanPath);
+    } else {
+      if (!base64 || typeof base64 !== "string") {
+        return res.status(400).json({ success: false, error: "No PDF file provided" });
+      }
+
+      if (base64.length > Math.ceil(MAX_UPLOAD_FILE_BYTES * 1.4)) {
+        return res.status(400).json({ success: false, error: "Uploaded PDF file exceeds maximum allowed size (15MB)." });
+      }
+      buffer = Buffer.from(base64, "base64");
+    }
+
     const metaCheck = validateUploadMetadata(targetFilename, "application/pdf", buffer.length);
     if (!metaCheck.ok || metaCheck.ext !== "pdf") {
       return res.status(400).json({
@@ -276,16 +516,23 @@ app.post("/api/ai-teacher/upload-pdf", async (req, res) => {
       });
     }
   } catch (error: any) {
+    const statusCode = Number((error as any)?.statusCode) === 404 ? 404 : Number((error as any)?.statusCode) === 400 ? 400 : 500;
     console.error("PDF upload global error:", error);
-    return res.status(500).json({
+    return res.status(statusCode).json({
       success: false,
-      error: "An unexpected error occurred during PDF upload."
+      error: statusCode === 500 ? "An unexpected error occurred during PDF upload." : (error?.message || "Invalid staged upload.")
     });
+  } finally {
+    if (cleanupPath && storageAdmin) {
+      await cleanupTempUpload(storageAdmin, cleanupPath);
+    }
   }
 });
 
 
 app.post("/api/notes/extract-file", async (req, res) => {
+  let cleanupPath: string | null = null;
+  const storageAdmin = resolveStorageAdmin();
   try {
     const token = req.headers.authorization?.split(" ")[1] || "";
     const userId = await resolveUserIdFromToken(token);
@@ -293,19 +540,33 @@ app.post("/api/notes/extract-file", async (req, res) => {
       return res.status(401).json({ success: false, error: "Authentication required to upload and extract files." });
     }
 
-    const { base64, filename, mimeType } = req.body;
-    if (!base64 || typeof base64 !== "string") {
-      return res.status(400).json({ success: false, error: "No file data provided" });
+    const { base64, storagePath, filename, mimeType } = req.body || {};
+    let buffer: Buffer;
+    if (typeof storagePath === "string" && storagePath.trim().length > 0) {
+      const cleanPath = storagePath.trim();
+      if (!isOwnedTempUploadPath(cleanPath, userId)) {
+        return res.status(403).json({ success: false, error: "Forbidden storage path." });
+      }
+      if (!storageAdmin) {
+        return res.status(503).json({ success: false, error: "Cloud storage unavailable for staged upload." });
+      }
+      cleanupPath = cleanPath;
+      buffer = await downloadAndValidateTempUpload(storageAdmin, cleanPath);
+    } else {
+      if (!base64 || typeof base64 !== "string") {
+        return res.status(400).json({ success: false, error: "No file data provided" });
+      }
+
+      if (base64.length > Math.ceil(MAX_UPLOAD_FILE_BYTES * 1.4)) {
+        return res.status(400).json({
+          success: false,
+          error: "Uploaded file exceeds maximum allowed size (15MB)."
+        });
+      }
+
+      buffer = Buffer.from(base64, "base64");
     }
 
-    if (base64.length > Math.ceil(MAX_UPLOAD_FILE_BYTES * 1.4)) {
-      return res.status(400).json({
-        success: false,
-        error: "Uploaded file exceeds maximum allowed size (15MB)."
-      });
-    }
-
-    const buffer = Buffer.from(base64, "base64");
     const metaCheck = validateUploadMetadata(
       typeof filename === "string" ? filename : "",
       typeof mimeType === "string" ? mimeType : "",
@@ -330,7 +591,7 @@ app.post("/api/notes/extract-file", async (req, res) => {
 
     // Guard against unmetered AI Audio Transcription & Image OCR abuse
     if (isAudio || isImage) {
-      if (!checkRateLimit(`extract_ai_${userId}`, 6, 5 * 60 * 1000)) {
+      if (!(await checkRateLimitAsync(`extract_ai_${userId}`, 6, 5 * 60 * 1000))) {
         return res.status(429).json({
           success: false,
           error: "Rate limit reached for AI media extraction. Please wait a few minutes before uploading more audio or image files."
@@ -557,11 +818,19 @@ app.post("/api/notes/extract-file", async (req, res) => {
         console.error("Failed to write to error.log", logErr);
       }
     }
+    const statusCode = Number((error as any)?.statusCode) === 404 ? 404 : Number((error as any)?.statusCode) === 400 ? 400 : 500;
     const errMsg = error?.message || "Failed to extract text from file.";
-    return res.status(500).json({
+    return res.status(statusCode).json({
       success: false,
-      error: `Transcription Failed: ${errMsg}. Please ensure the file is valid and try again, or paste the text manually.`
+      error:
+        statusCode === 500
+          ? `Transcription Failed: ${errMsg}. Please ensure the file is valid and try again, or paste the text manually.`
+          : errMsg
     });
+  } finally {
+    if (cleanupPath && storageAdmin) {
+      await cleanupTempUpload(storageAdmin, cleanupPath);
+    }
   }
 });
 
@@ -1026,7 +1295,7 @@ app.post("/api/context-chat", async (req, res) => {
     }
 
     // Rate limiting & credit metering for Context Chat
-    if (!checkRateLimit(`ctx_chat_${userId}`, 20, 60 * 1000)) {
+    if (!(await checkRateLimitAsync(`ctx_chat_${userId}`, 20, 60 * 1000))) {
       return res.status(429).json({ success: false, error: "Rate limit reached. Please wait a moment before sending more messages." });
     }
 
@@ -1216,7 +1485,7 @@ app.post("/api/ai-teacher/chat", async (req, res) => {
     }
 
     // Rate limiting & credit metering for AI Teacher
-    if (!checkRateLimit(`ai_teacher_${userId}`, 20, 60 * 1000)) {
+    if (!(await checkRateLimitAsync(`ai_teacher_${userId}`, 20, 60 * 1000))) {
       return res.status(429).json({ success: false, error: "Rate limit reached. Please wait a moment before sending more queries to AI Teacher." });
     }
 

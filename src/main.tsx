@@ -5,6 +5,9 @@ import ErrorBoundary from './components/ErrorBoundary.tsx';
 import './index.css';
 import 'katex/dist/katex.min.css';
 import './utils/api';
+import { initClientSentry, captureClientException } from './utils/sentryClient';
+
+initClientSentry();
 
 // =========================================================================
 // Universal Image Anti-Theft & Right-Click Lock
@@ -321,6 +324,12 @@ function showFetchHtmlErrorBanner() {
 
 // Global fail-safe: prevent any uncaught top-level error from causing a blank white screen
 window.addEventListener('error', (event) => {
+  captureClientException(event.error || new Error(event.message || 'Unhandled window error'), {
+    source: 'window.error',
+    filename: event.filename,
+    lineno: event.lineno,
+    colno: event.colno,
+  });
   const root = document.getElementById('root');
   if (root && (!root.children || root.children.length === 0)) {
     root.innerHTML = `
@@ -335,6 +344,12 @@ window.addEventListener('error', (event) => {
       </div>
     `;
   }
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+  captureClientException(event.reason || new Error('Unhandled Promise rejection'), {
+    source: 'window.unhandledrejection',
+  });
 });
 
 import { ThemeProvider } from './context/ThemeContext.tsx';

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { parseBulkStudentCsvLine, isCsvHeaderRow } from '../../utils/bulkStudentCsv';
 import {
   ArrowLeft,
@@ -87,31 +87,31 @@ import LanguageSelector from '../LanguageSelector';
 import { SubjectIllustrationBadge, EliteEmptyNotesIllustration } from '../illustrations/EliteIllustrations';
 import { getDisplayTitle } from '../../utils/titleFormatter';
 import ThemeToggle from '../ThemeToggle';
-import InstituteExamPageView from './InstituteExamPageView';
-import InstituteOnboardingFlow from './InstituteOnboardingFlow';
 import { isBrowserFullscreen, exitBrowserFullscreen, requestBrowserFullscreen } from '../../utils/fullscreenManager';
 import { hexToRgba, getContrastTextColor, getDynamicBrandTheme, ensureAccessibleAccentColor } from '../../utils/brandTheme';
 import { getErrorMessage } from '../../utils/errorMapper';
 import { clearAllUserStorage } from '../../utils/clientStorage';
 import { printStudentScorecard, downloadStudentScorecardPdf, printExamOverviewReport } from './scorecardPrintHelpers';
-import DetailedReportModal from './DetailedReportModal';
-import InstituteAuthAndGateView from './views/InstituteAuthAndGateView';
-import InstituteStudentPortalView from './views/InstituteStudentPortalView';
-import InstitutePeopleOverviewTabs from './tabs/InstitutePeopleOverviewTabs';
-import InstituteLibraryTab from './tabs/InstituteLibraryTab';
-import InstituteOperationsTabs from './tabs/InstituteOperationsTabs';
-import InstituteTestMakerTab from './tabs/InstituteTestMakerTab';
-import InstituteBillingSettingsTabs from './tabs/InstituteBillingSettingsTabs';
-import InstituteAttendanceTab from './tabs/InstituteAttendanceTab';
-import InstituteClassroomTab from './tabs/InstituteClassroomTab';
-import InstituteParentNotificationsPanel from './components/InstituteParentNotificationsPanel';
-import InstituteRootModals from './InstituteRootModals';
 import { BreadcrumbBar, type BreadcrumbItem } from './BreadcrumbBar';
 import {
   type InstituteTabId,
   SETTINGS_GOAL_OPTIONS,
   SETTINGS_AI_TOOL_OPTIONS
 } from './portalTypes';
+
+const InstituteExamPageView = lazy(() => import('./InstituteExamPageView'));
+const DetailedReportModal = lazy(() => import('./DetailedReportModal'));
+const InstituteAuthAndGateView = lazy(() => import('./views/InstituteAuthAndGateView'));
+const InstituteStudentPortalView = lazy(() => import('./views/InstituteStudentPortalView'));
+const InstitutePeopleOverviewTabs = lazy(() => import('./tabs/InstitutePeopleOverviewTabs'));
+const InstituteLibraryTab = lazy(() => import('./tabs/InstituteLibraryTab'));
+const InstituteOperationsTabs = lazy(() => import('./tabs/InstituteOperationsTabs'));
+const InstituteTestMakerTab = lazy(() => import('./tabs/InstituteTestMakerTab'));
+const InstituteBillingSettingsTabs = lazy(() => import('./tabs/InstituteBillingSettingsTabs'));
+const InstituteAttendanceTab = lazy(() => import('./tabs/InstituteAttendanceTab'));
+const InstituteClassroomTab = lazy(() => import('./tabs/InstituteClassroomTab'));
+const InstituteParentNotificationsPanel = lazy(() => import('./components/InstituteParentNotificationsPanel'));
+const InstituteRootModals = lazy(() => import('./InstituteRootModals'));
 
 export type { InstituteTabId } from './portalTypes';
 export { SETTINGS_GOAL_OPTIONS, SETTINGS_AI_TOOL_OPTIONS } from './portalTypes';
@@ -2679,22 +2679,27 @@ export default function InstitutePortalView({
   const handlePrintStudentScorecard = (reportData: any) => printStudentScorecard(reportData);
   const handleDownloadStudentScorecardPdf = (reportData: any) => downloadStudentScorecardPdf(reportData, setIsGeneratingPdf);
   const handlePrintExamOverviewReport = (reportData: any) => printExamOverviewReport(reportData);
-  const renderDetailedReportModal = () => (<DetailedReportModal
-        studentViewingReportExamId={studentViewingReportExamId}
-        setStudentViewingReportExamId={setStudentViewingReportExamId}
-        studentDetailedReportData={studentDetailedReportData}
-        setStudentDetailedReportData={setStudentDetailedReportData}
-        loadingStudentReport={loadingStudentReport}
-        isGeneratingPdf={isGeneratingPdf}
-        isDeletingAttemptId={isDeletingAttemptId}
-        studentReportActiveTab={studentReportActiveTab}
-        setStudentReportActiveTab={setStudentReportActiveTab}
-        effectiveRole={effectiveRole}
-        handleDownloadStudentScorecardPdf={handleDownloadStudentScorecardPdf}
-        handlePrintStudentScorecard={handlePrintStudentScorecard}
-        handleOpenStudentExamReport={handleOpenStudentExamReport}
-        handleDeleteAttempt={handleDeleteAttempt}
-      />);
+  const renderDetailedReportModal = () =>
+    studentViewingReportExamId ? (
+      <Suspense fallback={null}>
+        <DetailedReportModal
+          studentViewingReportExamId={studentViewingReportExamId}
+          setStudentViewingReportExamId={setStudentViewingReportExamId}
+          studentDetailedReportData={studentDetailedReportData}
+          setStudentDetailedReportData={setStudentDetailedReportData}
+          loadingStudentReport={loadingStudentReport}
+          isGeneratingPdf={isGeneratingPdf}
+          isDeletingAttemptId={isDeletingAttemptId}
+          studentReportActiveTab={studentReportActiveTab}
+          setStudentReportActiveTab={setStudentReportActiveTab}
+          effectiveRole={effectiveRole}
+          handleDownloadStudentScorecardPdf={handleDownloadStudentScorecardPdf}
+          handlePrintStudentScorecard={handlePrintStudentScorecard}
+          handleOpenStudentExamReport={handleOpenStudentExamReport}
+          handleDeleteAttempt={handleDeleteAttempt}
+        />
+      </Suspense>
+    ) : null;
 
 
   const handleLoadPeriodSummary = async (period: 'weekly' | 'monthly' | 'all') => {
@@ -3922,6 +3927,12 @@ export default function InstitutePortalView({
     );
   }
 
+  const tabLoadingFallback = (
+    <div className="py-16 flex items-center justify-center">
+      <Loader2 className="h-5 w-5 animate-spin opacity-60" />
+    </div>
+  );
+
   // First-Login Password Onboarding Reset Screen for Students/Teachers
   if (
     mustResetPassword ||
@@ -3931,53 +3942,59 @@ export default function InstitutePortalView({
     !selectedInstituteId ||
     !dashboardData
   ) {
-    return <InstituteAuthAndGateView ctx={portalCtx} />;
+    return (
+      <Suspense fallback={tabLoadingFallback}>
+        <InstituteAuthAndGateView ctx={portalCtx} />
+      </Suspense>
+    );
   }
   // ==========================================================================
   // DEDICATED FULL-SCREEN EXAM PAGE (NO DASHBOARD SECTIONS)
   // ==========================================================================
   if (activeExamSession) {
     return (
-      <InstituteExamPageView
-        examSession={activeExamSession}
-        onSelectOption={handleSelectExamOption}
-        onToggleMarkForReview={handleToggleMarkForReview}
-        activeQuestionIndex={activeQuestionIndex}
-        setActiveQuestionIndex={setActiveQuestionIndex}
-        showSubmitModal={showSubmitConfirmModal}
-        setShowSubmitModal={setShowSubmitConfirmModal}
-        onSubmit={handleStudentSubmitExam}
-        onClose={() => {
-          if (document.fullscreenElement) {
-            document.exitFullscreen().catch(() => {});
-          }
-          setActiveExamSession(null);
-          if (window.location.pathname.startsWith('/institute/exam/')) {
-            window.history.pushState(null, '', '/institute');
-          }
-        }}
-        onViewSolutions={(examId) => {
-          if (document.fullscreenElement) {
-            document.exitFullscreen().catch(() => {});
-          }
-          setActiveExamSession(null);
-          if (window.location.pathname.startsWith('/institute/exam/')) {
-            window.history.pushState(null, '', '/institute');
-          }
-          handleOpenStudentExamReport(examId);
-        }}
-        isFullscreen={isExamFullscreen}
-        onToggleFullscreen={toggleExamFullscreen}
-        studentName={studentPortalData?.member?.name || user?.name}
-        studentLoginId={studentPortalData?.member?.loginId}
-        instituteName={dashboardData?.institute?.name}
-        brandTheme={{
-          primaryColor: themePrimary,
-          secondaryColor: themeSecondary,
-          logoUrl: activeInstitute?.branding?.logoUrl || '',
-          instituteName: activeInstitute?.branding?.instituteName || activeInstitute?.name
-        }}
-      />
+      <Suspense fallback={tabLoadingFallback}>
+        <InstituteExamPageView
+          examSession={activeExamSession}
+          onSelectOption={handleSelectExamOption}
+          onToggleMarkForReview={handleToggleMarkForReview}
+          activeQuestionIndex={activeQuestionIndex}
+          setActiveQuestionIndex={setActiveQuestionIndex}
+          showSubmitModal={showSubmitConfirmModal}
+          setShowSubmitModal={setShowSubmitConfirmModal}
+          onSubmit={handleStudentSubmitExam}
+          onClose={() => {
+            if (document.fullscreenElement) {
+              document.exitFullscreen().catch(() => {});
+            }
+            setActiveExamSession(null);
+            if (window.location.pathname.startsWith('/institute/exam/')) {
+              window.history.pushState(null, '', '/institute');
+            }
+          }}
+          onViewSolutions={(examId) => {
+            if (document.fullscreenElement) {
+              document.exitFullscreen().catch(() => {});
+            }
+            setActiveExamSession(null);
+            if (window.location.pathname.startsWith('/institute/exam/')) {
+              window.history.pushState(null, '', '/institute');
+            }
+            handleOpenStudentExamReport(examId);
+          }}
+          isFullscreen={isExamFullscreen}
+          onToggleFullscreen={toggleExamFullscreen}
+          studentName={studentPortalData?.member?.name || user?.name}
+          studentLoginId={studentPortalData?.member?.loginId}
+          instituteName={dashboardData?.institute?.name}
+          brandTheme={{
+            primaryColor: themePrimary,
+            secondaryColor: themeSecondary,
+            logoUrl: activeInstitute?.branding?.logoUrl || '',
+            instituteName: activeInstitute?.branding?.instituteName || activeInstitute?.name
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -3985,7 +4002,11 @@ export default function InstitutePortalView({
   // DEDICATED INSTITUTE STUDENT PORTAL VIEW (PART J)
   // ==========================================================================
   if (effectiveRole === 'institute_student' && studentPortalData) {
-    return <InstituteStudentPortalView ctx={portalCtx} />;
+    return (
+      <Suspense fallback={tabLoadingFallback}>
+        <InstituteStudentPortalView ctx={portalCtx} />
+      </Suspense>
+    );
   }
   // ==========================================================================
   // INSTITUTE ADMIN / TEACHER / PLATFORM ADMIN DASHBOARD (PARTS D–I, K–O)
@@ -4295,28 +4316,42 @@ export default function InstitutePortalView({
           </div>
         )}
 
-        <InstitutePeopleOverviewTabs ctx={portalCtx} />
-        {isAttendanceEnabled && <InstituteAttendanceTab ctx={portalCtx} />}
-        {isClassroomEnabled && <InstituteClassroomTab ctx={portalCtx} />}
-        <InstituteLibraryTab ctx={portalCtx} />
-        <InstituteTestMakerTab ctx={portalCtx} />
-        <InstituteOperationsTabs ctx={portalCtx} />
-        <InstituteBillingSettingsTabs ctx={portalCtx} />
-        {activeTab === 'parent_alerts' && effectiveRole !== 'teacher' && selectedInstituteId && (
-          <div className="max-w-5xl">
-            <InstituteParentNotificationsPanel
-              instituteId={selectedInstituteId}
-              themePrimary={themePrimary}
-              apiFetch={apiFetch}
-            />
-          </div>
-        )}
+        <Suspense fallback={tabLoadingFallback}>
+          {['overview', 'students', 'teachers', 'batches'].includes(activeTab) && (
+            <InstitutePeopleOverviewTabs ctx={portalCtx} />
+          )}
+          {isAttendanceEnabled && activeTab === 'attendance' && (
+            <InstituteAttendanceTab ctx={portalCtx} />
+          )}
+          {isClassroomEnabled && activeTab === 'classroom' && (
+            <InstituteClassroomTab ctx={portalCtx} />
+          )}
+          {activeTab === 'library' && <InstituteLibraryTab ctx={portalCtx} />}
+          {activeTab === 'test_maker' && <InstituteTestMakerTab ctx={portalCtx} />}
+          {['assignments', 'reports', 'notices_timetable'].includes(activeTab) && (
+            <InstituteOperationsTabs ctx={portalCtx} />
+          )}
+          {['wallet', 'branding', 'settings'].includes(activeTab) && (
+            <InstituteBillingSettingsTabs ctx={portalCtx} />
+          )}
+          {activeTab === 'parent_alerts' && effectiveRole !== 'teacher' && selectedInstituteId && (
+            <div className="max-w-5xl">
+              <InstituteParentNotificationsPanel
+                instituteId={selectedInstituteId}
+                themePrimary={themePrimary}
+                apiFetch={apiFetch}
+              />
+            </div>
+          )}
+        </Suspense>
       </main>
 
       {/* Detailed Solutions & Leaderboard Modal */}
       {renderDetailedReportModal()}
 
-      <InstituteRootModals ctx={portalCtx} />
+      <Suspense fallback={null}>
+        <InstituteRootModals ctx={portalCtx} />
+      </Suspense>
     </div>
   );
 }

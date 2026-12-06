@@ -87,7 +87,7 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
   const isReadOnly = user?.accessLevel === 'read_only';
 
   // Navigation tabs
-  const [adminTab, setAdminTab] = useState<'overview' | 'institutes' | 'users' | 'content' | 'ledger' | 'coupons' | 'plans' | 'config' | 'cms'>('overview');
+  const [adminTab, setAdminTab] = useState<'overview' | 'institutes' | 'users' | 'content' | 'ledger' | 'audit' | 'coupons' | 'plans' | 'config' | 'cms'>('overview');
 
   // B2B Institutes Platform Management State
   const [b2bMetrics, setB2bMetrics] = useState({
@@ -319,6 +319,17 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
   const [editingBatchThresholdVal, setEditingBatchThresholdVal] = useState<number>(20);
   const [selectedInstIdForBatches, setSelectedInstIdForBatches] = useState<string | null>(null);
 
+  // Admin Audit Logs state
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [auditTotal, setAuditTotal] = useState<number>(0);
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
+  const [auditSource, setAuditSource] = useState<'supabase' | 'memory_fallback'>('supabase');
+  const [auditMigrationPending, setAuditMigrationPending] = useState<boolean>(false);
+  const [auditSearch, setAuditSearch] = useState<string>('');
+  const [auditMethodFilter, setAuditMethodFilter] = useState<string>('all');
+  const [auditOffset, setAuditOffset] = useState<number>(0);
+  const [expandedAuditId, setExpandedAuditId] = useState<string | null>(null);
+
   useEffect(() => {
     fetchAdminMetrics();
     fetchUserProfiles();
@@ -337,6 +348,8 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       fetchContentLists();
     } else if (adminTab === 'ledger') {
       fetchLedgerList();
+    } else if (adminTab === 'audit') {
+      fetchAuditLogs(0);
     } else if (adminTab === 'config') {
       fetchBatchSettingsAndInstitutes();
     }
@@ -844,6 +857,35 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
       console.error(e);
     } finally {
       setLoadingLedger(false);
+    }
+  };
+
+  const fetchAuditLogs = async (offsetOverride?: number) => {
+    const nextOffset = typeof offsetOverride === 'number' ? Math.max(0, offsetOverride) : auditOffset;
+    setAuditLoading(true);
+    try {
+      const params = new URLSearchParams({
+        limit: '50',
+        offset: String(nextOffset),
+      });
+      if (auditSearch.trim()) params.set('search', auditSearch.trim());
+      if (auditMethodFilter !== 'all') params.set('method', auditMethodFilter);
+
+      const response = await fetch(`/api/admin/audit-logs?${params.toString()}`, {
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+      });
+      if (response.ok) {
+        const data = await response.json();
+        setAuditLogs(Array.isArray(data.logs) ? data.logs : []);
+        setAuditTotal(typeof data.total === 'number' ? data.total : 0);
+        setAuditOffset(typeof data.offset === 'number' ? data.offset : nextOffset);
+        setAuditSource(data.source === 'memory_fallback' ? 'memory_fallback' : 'supabase');
+        setAuditMigrationPending(Boolean(data.migrationPending));
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setAuditLoading(false);
     }
   };
 
@@ -1397,6 +1439,7 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
                 if (adminTab === 'users') fetchUsersList();
                 if (adminTab === 'content') fetchContentLists();
                 if (adminTab === 'ledger') fetchLedgerList();
+                if (adminTab === 'audit') fetchAuditLogs();
               }}
               className="flex items-center gap-1.5 rounded-lg border border-[#E5DACE] dark:border-[#2A2926] bg-[#FFFFFF] dark:bg-[#1E1D1A] px-3.5 py-2 text-xs font-semibold text-[#171613] dark:text-[#F3F1EC] hover:bg-[#F0EFEC] dark:hover:bg-[#2A2926] cursor-pointer transition-all shadow-xs"
             >
@@ -1524,6 +1567,18 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
                 >
                   <CreditCard className="h-4 w-4" />
                   Credit Ledger Activity
+                </button>
+
+                <button
+                  onClick={() => setAdminTab('audit')}
+                  className={`w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold tracking-wide transition-all duration-200 cursor-pointer ${
+                    adminTab === 'audit'
+                      ? 'bg-gradient-to-r from-[#7C4DEF] to-[#6939e3] text-white shadow-[0_4px_14px_rgba(124,77,239,0.3)] translate-x-0.5'
+                      : 'text-[#625F58] dark:text-[#A19D95] hover:bg-white dark:hover:bg-[#1E1D1A] hover:text-[#171613] dark:hover:text-white hover:shadow-xs border border-transparent hover:border-[#E5DACE]/80 dark:hover:border-[#2A2926]'
+                  }`}
+                >
+                  <ShieldAlert className="h-4 w-4" />
+                  Audit Logs
                 </button>
               </div>
             </div>
@@ -3881,6 +3936,207 @@ export default function AdminPanelView({ user, onNavigate }: AdminPanelViewProps
                           })}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ADMIN AUDIT LOGS TAB */}
+            {adminTab === 'audit' && (
+              <div className="space-y-6 animate-fade-in text-xs text-left" id="admin-audit-view">
+                <div className="rounded-2xl border border-[#E5DACE] dark:border-[#333] bg-white dark:bg-[#1E1E1E] p-6 space-y-4 shadow-xs">
+                  <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                    <div>
+                      <h3 className="text-base font-bold text-[#171613] dark:text-white flex items-center gap-2">
+                        <ShieldAlert className="h-4 w-4 text-[#7C4DEF]" />
+                        Admin & Sensitive Action Audit Trail
+                      </h3>
+                      <p className="text-[#625F58] dark:text-[#A19D95] text-xs mt-0.5">
+                        Tamper-evident record of Super Admin, Platform B2B, and Institute Admin mutations (secrets automatically redacted).
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                      <div className="relative flex-1 md:w-64">
+                        <Search className="h-4 w-4 text-[#766C78] dark:text-[#A19D95] absolute left-3 top-2.5" />
+                        <input
+                          type="text"
+                          value={auditSearch}
+                          onChange={(e) => setAuditSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') fetchAuditLogs(0);
+                          }}
+                          placeholder="Search actor, path, target, reqId..."
+                          className="w-full bg-[#fcf8f5] dark:bg-[#252525] rounded-xl border border-[#E5DACE] dark:border-[#333] py-2 pl-9 pr-3 text-xs text-[#171613] dark:text-white placeholder-[#766C78] dark:placeholder-[#666] outline-none focus:border-[#7C4DEF]"
+                        />
+                      </div>
+
+                      <select
+                        value={auditMethodFilter}
+                        onChange={(e) => setAuditMethodFilter(e.target.value)}
+                        className="bg-[#fcf8f5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333] rounded-xl px-3 py-2 text-xs text-[#171613] dark:text-white outline-none cursor-pointer focus:border-[#7C4DEF]"
+                      >
+                        <option value="all">All Methods</option>
+                        <option value="POST">POST</option>
+                        <option value="PUT">PUT</option>
+                        <option value="PATCH">PATCH</option>
+                        <option value="DELETE">DELETE</option>
+                      </select>
+
+                      <button
+                        type="button"
+                        onClick={() => fetchAuditLogs(0)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#7C4DEF] hover:bg-[#6838df] text-white font-semibold px-3.5 py-2 text-xs cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
+                        Filter
+                      </button>
+                    </div>
+                  </div>
+
+                  {auditMigrationPending && (
+                    <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-[11px] text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
+                      <span>
+                        <strong>Note:</strong> Showing in-memory fallback logs (`{auditSource}`). Run migration <code className="font-mono px-1 py-0.5 rounded bg-amber-200/50 dark:bg-amber-900/50">20261207_admin_audit_logs.sql</code> in Supabase for permanent persistence across deployments.
+                      </span>
+                    </div>
+                  )}
+
+                  {auditLoading && auditLogs.length === 0 ? (
+                    <div className="py-12 text-center text-[#625F58] dark:text-[#A19D95] flex items-center justify-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin text-[#7C4DEF]" />
+                      <span>Loading audit trail...</span>
+                    </div>
+                  ) : auditLogs.length === 0 ? (
+                    <div className="py-12 text-center text-[#625F58] dark:text-[#A19D95]">
+                      No audit events recorded for the selected filters yet.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-[#E5DACE] dark:border-[#333]">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-[#F0EFEC] dark:bg-[#252525] text-[10px] font-mono uppercase tracking-wider text-[#625F58] dark:text-[#A19D95] border-b border-[#E5DACE] dark:border-[#333]">
+                            <th className="py-2.5 px-3">Timestamp</th>
+                            <th className="py-2.5 px-3">Actor</th>
+                            <th className="py-2.5 px-3">Method & Action</th>
+                            <th className="py-2.5 px-3">Target</th>
+                            <th className="py-2.5 px-3">Status</th>
+                            <th className="py-2.5 px-3">Request ID</th>
+                            <th className="py-2.5 px-3 text-right">Details</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E5DACE] dark:divide-[#2E2D2A] text-[11px]">
+                          {auditLogs.map((log: any) => {
+                            const isExpanded = expandedAuditId === log.id;
+                            const statusOk = Number(log.status_code) < 400;
+                            return (
+                              <React.Fragment key={log.id}>
+                                <tr className="hover:bg-[#FCF8F5] dark:hover:bg-[#252525]/60 transition-colors">
+                                  <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                                    {log.created_at ? new Date(log.created_at).toLocaleString() : '-'}
+                                  </td>
+                                  <td className="py-2.5 px-3">
+                                    <div className="font-semibold text-[#171613] dark:text-white truncate max-w-[180px]">
+                                      {log.actor_email || log.actor_id}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-[#766C78] dark:text-[#A19D95]">
+                                      {log.actor_role}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold ${
+                                        log.method === 'DELETE'
+                                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                                          : 'bg-[#E9DFFF] text-[#5B21B6] dark:bg-[#2A1E4A] dark:text-[#C4B5FD]'
+                                      }`}>
+                                        {log.method}
+                                      </span>
+                                      <span className="font-medium text-[#171613] dark:text-white truncate max-w-[220px]" title={log.path}>
+                                        {log.action}
+                                      </span>
+                                    </div>
+                                    <div className="text-[10px] font-mono text-[#766C78] dark:text-[#A19D95] truncate max-w-[260px]">
+                                      {log.path}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                                    <div>{log.target_type || '-'}</div>
+                                    {log.target_id && (
+                                      <div className="truncate max-w-[130px] text-[#171613] dark:text-zinc-300" title={log.target_id}>
+                                        {log.target_id}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-3">
+                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold font-mono ${
+                                      statusOk
+                                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                        : 'bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                                    }`}>
+                                      {log.status_code}
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono text-[10px] text-[#625F58] dark:text-[#A19D95]">
+                                    {log.request_id || '-'}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedAuditId(isExpanded ? null : log.id)}
+                                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#7C4DEF] hover:underline cursor-pointer"
+                                    >
+                                      {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                                      {isExpanded ? 'Hide' : 'Metadata'}
+                                    </button>
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr className="bg-[#FCF8F5] dark:bg-[#161614]">
+                                    <td colSpan={7} className="p-3">
+                                      <div className="flex flex-wrap gap-4 text-[10px] font-mono text-[#625F58] dark:text-[#A19D95] mb-2">
+                                        <span>IP: {log.ip_address || '-'}</span>
+                                        {log.institute_id && <span>Institute ID: {log.institute_id}</span>}
+                                        <span>Actor ID: {log.actor_id}</span>
+                                      </div>
+                                      <pre className="rounded-lg bg-white dark:bg-[#1E1D1A] border border-[#E5DACE] dark:border-[#333] p-3 text-[10px] font-mono text-[#171613] dark:text-zinc-200 overflow-x-auto max-h-56">
+                                        {JSON.stringify(log.metadata || {}, null, 2)}
+                                      </pre>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {auditTotal > 0 && (
+                    <div className="flex items-center justify-between pt-2 text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                      <span>
+                        Showing {Math.min(auditOffset + 1, auditTotal)}–{Math.min(auditOffset + auditLogs.length, auditTotal)} of {auditTotal}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={auditOffset <= 0 || auditLoading}
+                          onClick={() => fetchAuditLogs(Math.max(0, auditOffset - 50))}
+                          className="px-3 py-1.5 rounded-lg border border-[#E5DACE] dark:border-[#333] bg-white dark:bg-[#252525] font-semibold disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Prev
+                        </button>
+                        <button
+                          type="button"
+                          disabled={auditOffset + auditLogs.length >= auditTotal || auditLoading}
+                          onClick={() => fetchAuditLogs(auditOffset + 50)}
+                          className="px-3 py-1.5 rounded-lg border border-[#E5DACE] dark:border-[#333] bg-white dark:bg-[#252525] font-semibold disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Next
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

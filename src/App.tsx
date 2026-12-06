@@ -16,6 +16,33 @@ const AdminPanelView = lazy(() => import('./components/AdminPanelView'));
 const FolderOrganizerView = lazy(() => import('./components/FolderOrganizerView'));
 const MasterQuizView = lazy(() => import('./components/masterquiz/MasterQuizView'));
 const InstitutePortalView = lazy(() => import('./components/institute/InstitutePortalView'));
+const StaticPages = lazy(() => import('./components/StaticPages'));
+
+type StaticPageKey = 'about' | 'contact' | 'terms' | 'privacy' | 'refund';
+
+function resolveStaticPageFromPath(pathname: string): StaticPageKey | null {
+  const normalized = pathname.replace(/\/+$/, '').toLowerCase();
+  switch (normalized) {
+    case '/privacy':
+    case '/privacy-policy':
+      return 'privacy';
+    case '/terms':
+    case '/terms-of-service':
+    case '/terms-and-conditions':
+      return 'terms';
+    case '/refund':
+    case '/refund-policy':
+      return 'refund';
+    case '/about':
+    case '/about-us':
+      return 'about';
+    case '/contact':
+    case '/contact-us':
+      return 'contact';
+    default:
+      return null;
+  }
+}
 
 const RouteSuspenseFallback = () => (
   <div className="min-h-screen bg-[#FCF8F5] flex items-center justify-center p-6">
@@ -37,6 +64,7 @@ import { classifyError } from './utils/errorMapper';
 import { exitBrowserFullscreen, isBrowserFullscreen } from './utils/fullscreenManager';
 import { isB2bInstituteNote } from './utils/b2bUtils';
 import { validateStrongPassword, STRONG_PASSWORD_HINT } from './utils/validation';
+import { setClientSentryUser } from './utils/sentryClient';
 
 function extractMasterQuizRoomCode(): string | null {
   try {
@@ -68,7 +96,8 @@ function extractMasterQuizRoomCode(): string | null {
 export default function App() {
   const { cms } = useSiteConfig();
   const brandName = cms.siteName || 'EliteLearnX';
-  const [activePage, setActivePage] = useState<'home' | 'generating' | 'workspace' | 'auth' | 'history' | 'shared-note' | 'admin' | 'onboarding' | 'folders' | 'master-quiz' | 'institute' | '404'>('home');
+  const [activePage, setActivePage] = useState<'home' | 'generating' | 'workspace' | 'auth' | 'history' | 'shared-note' | 'admin' | 'onboarding' | 'folders' | 'master-quiz' | 'institute' | 'static' | '404'>('home');
+  const [staticPageKey, setStaticPageKey] = useState<StaticPageKey>('privacy');
   const [initialRoomCode, setInitialRoomCode] = useState<string | undefined>(undefined);
   const [instituteMember, setInstituteMember] = useState<any | null>(null);
   const [instituteBranding, setInstituteBranding] = useState<any>(() => {
@@ -84,6 +113,9 @@ export default function App() {
   const userRef = useRef<User | null>(user);
   useEffect(() => {
     userRef.current = user;
+    setClientSentryUser(
+      user ? { id: user.id, role: user.roleType || user.role } : null
+    );
   }, [user]);
   const [loading, setLoading] = useState(false);
   const [activeNote, setActiveNote] = useState<Note | null>(null);
@@ -281,6 +313,50 @@ export default function App() {
   useEffect(() => {
     const path = window.location.pathname;
 
+    // Listen to browser Back/Forward history navigation
+    const handlePopState = () => {
+      const p = window.location.pathname;
+      const staticTarget = resolveStaticPageFromPath(p);
+      if (staticTarget) {
+        setStaticPageKey(staticTarget);
+        setActivePage('static');
+        return;
+      }
+      if (p === '/institute' || p.startsWith('/institute/')) {
+        setActivePage('institute');
+      } else if (p === '/admin') {
+        setActivePage(userRef.current?.role === 'admin' ? 'admin' : (userRef.current ? 'home' : 'auth'));
+      } else if (p.startsWith('/shared-note/')) {
+        const match = p.match(/^\/shared-note\/([^\/]+)/);
+        if (match) {
+          setShareSlug(match[1]);
+          setActivePage('shared-note');
+        }
+      } else if (p === '/master-quiz' || p.startsWith('/master-quiz/')) {
+        setActivePage('master-quiz');
+      } else if (p === '/history') {
+        setActivePage(userRef.current ? 'history' : 'auth');
+      } else if (p === '/folders') {
+        setActivePage(userRef.current ? 'folders' : 'auth');
+      } else if (p === '/workspace') {
+        setActivePage(userRef.current ? 'home' : 'auth');
+      } else {
+        const isB2b = Boolean(
+          instituteMember ||
+          (userRef.current?.roleType && ['institute_admin', 'teacher', 'institute_student'].includes(userRef.current.roleType)) ||
+          (userRef.current?.instituteRole && ['institute_admin', 'teacher', 'institute_student'].includes(userRef.current.instituteRole)) ||
+          userRef.current?.isInstituteMember ||
+          (userRef.current?.affiliation && userRef.current.affiliation !== 'B2C') ||
+          (localStorage.getItem('elite_portal_mode') === 'b2b' && userRef.current?.affiliation !== 'B2C')
+        );
+        if (isB2b) {
+          setActivePage('institute');
+        } else {
+          setActivePage(userRef.current ? 'home' : 'auth');
+        }
+      }
+    };
+
     // Check super admin tower route: /admin or /admin-panel
     if (path === '/admin' || path === '/admin-panel' || path === '/admin/dashboard') {
       console.log(`[ADMIN PANEL NAVIGATION]\ntarget=admin`);
@@ -324,6 +400,17 @@ export default function App() {
       return;
     }
 
+    const initialStaticPage = resolveStaticPageFromPath(path);
+    if (initialStaticPage) {
+      setStaticPageKey(initialStaticPage);
+      setActivePage('static');
+      setLoading(false);
+      window.addEventListener('popstate', handlePopState);
+      return () => {
+        window.removeEventListener('popstate', handlePopState);
+      };
+    }
+
     if (path === '/404') {
       setActivePage('404');
       setLoading(false);
@@ -331,7 +418,7 @@ export default function App() {
     }
 
     // Check for unknown route -> Render 404 Page
-    const knownExactPaths = ['/', '', '/admin', '/admin-panel', '/admin/dashboard', '/institute', '/reset-password', '/login', '/register', '/master-quiz', '/history', '/folders', '/404'];
+    const knownExactPaths = ['/', '', '/admin', '/admin-panel', '/admin/dashboard', '/institute', '/reset-password', '/login', '/register', '/master-quiz', '/history', '/folders', '/privacy', '/terms', '/refund', '/about', '/contact', '/404'];
     const isKnownPath = knownExactPaths.includes(path) || 
       path.startsWith('/institute') || 
       path.startsWith('/shared-note/') || 
@@ -354,43 +441,6 @@ export default function App() {
 
     initSession();
 
-    // Listen to browser Back/Forward history navigation
-    const handlePopState = () => {
-      const p = window.location.pathname;
-      if (p === '/institute' || p.startsWith('/institute/')) {
-        setActivePage('institute');
-      } else if (p === '/admin') {
-        setActivePage(userRef.current?.role === 'admin' ? 'admin' : (userRef.current ? 'home' : 'auth'));
-      } else if (p.startsWith('/shared-note/')) {
-        const match = p.match(/^\/shared-note\/([^\/]+)/);
-        if (match) {
-          setShareSlug(match[1]);
-          setActivePage('shared-note');
-        }
-      } else if (p === '/master-quiz' || p.startsWith('/master-quiz/')) {
-        setActivePage('master-quiz');
-      } else if (p === '/history') {
-        setActivePage(userRef.current ? 'history' : 'auth');
-      } else if (p === '/folders') {
-        setActivePage(userRef.current ? 'folders' : 'auth');
-      } else if (p === '/workspace') {
-        setActivePage(userRef.current ? 'home' : 'auth');
-      } else {
-        const isB2b = Boolean(
-          instituteMember ||
-          (userRef.current?.roleType && ['institute_admin', 'teacher', 'institute_student'].includes(userRef.current.roleType)) ||
-          (userRef.current?.instituteRole && ['institute_admin', 'teacher', 'institute_student'].includes(userRef.current.instituteRole)) ||
-          userRef.current?.isInstituteMember ||
-          (userRef.current?.affiliation && userRef.current.affiliation !== 'B2C') ||
-          (localStorage.getItem('elite_portal_mode') === 'b2b' && userRef.current?.affiliation !== 'B2C')
-        );
-        if (isB2b) {
-          setActivePage('institute');
-        } else {
-          setActivePage(userRef.current ? 'home' : 'auth');
-        }
-      }
-    };
     window.addEventListener('popstate', handlePopState);
 
     const handleStorageSync = (e: StorageEvent) => {
@@ -845,6 +895,19 @@ export default function App() {
     }
   };
 
+  const handleNavigateStatic = (target: string) => {
+    const normalized = target.replace(/^\/+/, '').toLowerCase();
+    const resolved = resolveStaticPageFromPath(`/${normalized}`);
+    if (resolved) {
+      window.history.pushState({}, '', `/${resolved}`);
+      setStaticPageKey(resolved);
+      setActivePage('static');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    handleNavigateHome();
+  };
+
   const handleLogout = async (notice?: string) => {
     if (isBrowserFullscreen()) {
       exitBrowserFullscreen().catch(() => {});
@@ -1134,6 +1197,64 @@ export default function App() {
             />
           </>
         )}
+      </div>
+    );
+  }
+
+  // Public legal & static info pages (accessible logged-out & logged-in for PhonePe, Meta & Google reviewers)
+  if (activePage === 'static') {
+    const navItems: Array<{ key: StaticPageKey; label: string }> = [
+      { key: 'privacy', label: 'Privacy Policy' },
+      { key: 'terms', label: 'Terms' },
+      { key: 'refund', label: 'Refund Policy' },
+      { key: 'about', label: 'About' },
+      { key: 'contact', label: 'Contact' },
+    ];
+    return (
+      <div className="min-h-screen bg-[#0D0D12] text-zinc-200 font-sans antialiased selection:bg-purple-500/30">
+        <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#0D0D12]/90 backdrop-blur-md">
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+            <button
+              type="button"
+              onClick={() => {
+                if (!user && localStorage.getItem('token')) {
+                  window.history.pushState({}, '', '/');
+                  initSession();
+                  return;
+                }
+                handleNavigateHome();
+              }}
+              className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-300 hover:text-white transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="h-4 w-4 text-purple-400" />
+              <span>Back to {brandName}</span>
+            </button>
+            <nav className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+              {navItems.map((item) => (
+                <a
+                  key={item.key}
+                  href={`/${item.key}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    handleNavigateStatic(item.key);
+                  }}
+                  className={
+                    staticPageKey === item.key
+                      ? 'font-bold text-purple-400'
+                      : 'text-zinc-400 hover:text-white transition-colors'
+                  }
+                >
+                  {item.label}
+                </a>
+              ))}
+            </nav>
+          </div>
+        </header>
+        <main>
+          <Suspense fallback={<RouteSuspenseFallback />}>
+            <StaticPages page={staticPageKey} cms={cms} onNavigate={handleNavigateStatic} />
+          </Suspense>
+        </main>
       </div>
     );
   }
@@ -1463,6 +1584,30 @@ export default function App() {
             </div>
 
           </div>
+
+          <footer className="mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] text-[#625F58]">
+            {(
+              [
+                { key: 'privacy', label: 'Privacy Policy' },
+                { key: 'terms', label: 'Terms' },
+                { key: 'refund', label: 'Refund Policy' },
+                { key: 'about', label: 'About' },
+                { key: 'contact', label: 'Contact' },
+              ] as const
+            ).map((item) => (
+              <a
+                key={item.key}
+                href={`/${item.key}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleNavigateStatic(item.key);
+                }}
+                className="hover:text-[#171613] hover:underline transition-colors"
+              >
+                {item.label}
+              </a>
+            ))}
+          </footer>
         </div>
       </div>
     );

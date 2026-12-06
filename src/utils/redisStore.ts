@@ -16,6 +16,13 @@
 import net from 'net';
 import tls from 'tls';
 
+const ATOMIC_INCR_WITH_TTL_LUA =
+  "local c = redis.call('INCR', KEYS[1]); " +
+  "if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]); end; " +
+  "local ttl = redis.call('PTTL', KEYS[1]); " +
+  "if ttl < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[1]); ttl = tonumber(ARGV[1]); end; " +
+  "return {c, ttl};";
+
 export type RedisConnectionState = 'connected' | 'disconnected' | 'fallback_memory';
 
 interface MemoryEntry {
@@ -61,7 +68,12 @@ class RespConnection {
       };
 
       const sock = isTls
-        ? tls.connect({ host, port, servername: host, rejectUnauthorized: false })
+        ? tls.connect({
+            host,
+            port,
+            servername: host,
+            rejectUnauthorized: process.env.REDIS_TLS_INSECURE !== 'true'
+          })
         : net.createConnection({ host, port });
 
       this.socket = sock;
@@ -215,18 +227,27 @@ export class DistributedStore {
   private hashes = new Map<string, Map<string, string>>();
   private respClient: RespConnection | null = null;
   private redisUrl: string | undefined;
+  private upstashRestUrl: string | undefined;
+  private upstashRestToken: string | undefined;
   private simulatedDisconnect = false;
   private fallbackCount = 0;
   private lastPingMs = 0;
 
   constructor(redisUrl?: string) {
     this.redisUrl = redisUrl || process.env.REDIS_URL;
+    this.upstashRestUrl = process.env.UPSTASH_REDIS_REST_URL?.trim() || undefined;
+    this.upstashRestToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim() || undefined;
     if (this.redisUrl) {
       this.respClient = new RespConnection(this.redisUrl);
       this.respClient.connect().catch((err) => {
         console.warn(`[DistributedStore] Initial Redis connection failed, using resilient fallback: ${err.message}`);
       });
     }
+  }
+
+  public configureUpstashRest(url?: string, token?: string): void {
+    this.upstashRestUrl = url?.trim() || undefined;
+    this.upstashRestToken = token?.trim() || undefined;
   }
 
   public async configureRedisUrl(url?: string): Promise<boolean> {
@@ -253,6 +274,7 @@ export class DistributedStore {
 
   public getConnectionState(): RedisConnectionState {
     if (this.simulatedDisconnect) return 'disconnected';
+    if (this.upstashRestUrl && this.upstashRestToken) return 'connected';
     if (this.respClient && this.respClient.isConnected()) return 'connected';
     if (this.redisUrl) return 'disconnected';
     return 'fallback_memory';
@@ -274,10 +296,43 @@ export class DistributedStore {
   }
 
   private async execRedis(args: Array<string | number>): Promise<{ ok: boolean; value?: any }> {
-    if (this.simulatedDisconnect || !this.respClient) {
-      if (this.simulatedDisconnect && this.redisUrl) {
+    if (this.simulatedDisconnect) {
+      if (this.redisUrl || (this.upstashRestUrl && this.upstashRestToken)) {
         this.fallbackCount++;
       }
+      return { ok: false };
+    }
+
+    if (this.upstashRestUrl && this.upstashRestToken) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
+      try {
+        const start = Date.now();
+        const resp = await fetch(this.upstashRestUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.upstashRestToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(args),
+          signal: controller.signal
+        });
+        if (!resp.ok) {
+          this.fallbackCount++;
+          return { ok: false };
+        }
+        const json: any = await resp.json();
+        this.lastPingMs = Date.now() - start;
+        return { ok: true, value: json?.result };
+      } catch {
+        this.fallbackCount++;
+        return { ok: false };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    if (!this.respClient) {
       return { ok: false };
     }
     if (!this.respClient.isConnected()) {
@@ -341,6 +396,18 @@ export class DistributedStore {
     await this.execRedis(['DEL', key]);
   }
 
+  public async pttl(key: string): Promise<number> {
+    const r = await this.execRedis(['PTTL', key]);
+    if (r.ok && typeof r.value === 'number') {
+      return r.value;
+    }
+    this.pruneExpiredMemoryKey(key);
+    const entry = this.memory.get(key);
+    if (!entry) return -2;
+    if (entry.expiresAt === null) return -1;
+    return Math.max(0, entry.expiresAt - Date.now());
+  }
+
   public async incrWithTtl(key: string, windowMs: number): Promise<{ count: number; ttlRemainingMs: number }> {
     const now = Date.now();
     this.pruneExpiredMemoryKey(key);
@@ -354,12 +421,14 @@ export class DistributedStore {
     const localCount = parseInt(mem.value, 10);
     const localTtl = Math.max(1000, (mem.expiresAt || now + windowMs) - now);
 
-    const rIncr = await this.execRedis(['INCR', key]);
-    if (rIncr.ok && typeof rIncr.value === 'number') {
-      if (rIncr.value === 1) {
-        await this.execRedis(['PEXPIRE', key, Math.ceil(windowMs)]);
+    const rEval = await this.execRedis(['EVAL', ATOMIC_INCR_WITH_TTL_LUA, 1, key, Math.ceil(windowMs)]);
+    if (rEval.ok && Array.isArray(rEval.value) && rEval.value.length >= 2) {
+      const count = Number(rEval.value[0]);
+      const pttl = Number(rEval.value[1]);
+      if (Number.isFinite(count) && count > 0) {
+        const ttlRemainingMs = Math.max(1000, Number.isFinite(pttl) && pttl > 0 ? pttl : localTtl);
+        return { count, ttlRemainingMs };
       }
-      return { count: rIncr.value, ttlRemainingMs: localTtl };
     }
     return { count: localCount, ttlRemainingMs: localTtl };
   }
@@ -432,6 +501,7 @@ export class DistributedStore {
     return {
       state: this.getConnectionState(),
       redisConfigured: !!this.redisUrl,
+      upstashRestConfigured: Boolean(this.upstashRestUrl && this.upstashRestToken),
       simulatedDisconnect: this.simulatedDisconnect,
       fallbackCount: this.fallbackCount,
       lastPingMs: this.lastPingMs,

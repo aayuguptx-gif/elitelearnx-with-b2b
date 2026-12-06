@@ -838,8 +838,8 @@ class ServerStore {
 
         // Fallback if relational notes/users/learning_paths exist in Supabase directly
         const [relUsersRes, relNotesRes, relPathsRes, relProgRes] = await Promise.all([
-          client.from('users').select('*'),
-          client.from('notes').select('*'),
+          client.from('users').select('*').order('created_at', { ascending: false }).limit(1000),
+          client.from('notes').select('*').order('created_at', { ascending: false }).limit(1000),
           client.from('learning_paths').select('*').limit(200),
           client.from('learning_path_progress').select('*').limit(500)
         ]);

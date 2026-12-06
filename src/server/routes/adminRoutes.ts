@@ -3,6 +3,7 @@ import { serverDb } from "../../serverDb";
 import { supabase, supabaseAdmin } from "../../lib/supabase";
 import { instituteStore } from "../../institute/instituteStore";
 import { sanitizeUsersForClient } from "../../utils/userSerializer";
+import { queryAdminAuditLogs } from "../../utils/adminAudit";
 import type { Coupon, GeminiKeyConfig, Plan } from "../../types";
 
 export interface IsUserSuperAdminDeps {
@@ -1495,6 +1496,30 @@ app.get("/api/admin/settings", (req, res) => {
       ...k,
       key: maskApiKey(k.key)
     }))
+  });
+});
+
+// Super Admin Audit Log Query (available to full_access and read_only audit admins)
+app.get("/api/admin/audit-logs", verifyAdmin, async (req, res) => {
+  const limit = req.query.limit ? Number(req.query.limit) : 50;
+  const offset = req.query.offset ? Number(req.query.offset) : 0;
+  const search = typeof req.query.search === "string" ? req.query.search : undefined;
+  const targetType = typeof req.query.targetType === "string" ? req.query.targetType : undefined;
+  const method = typeof req.query.method === "string" ? req.query.method : undefined;
+  const instituteId = typeof req.query.instituteId === "string" ? req.query.instituteId : undefined;
+
+  const result = await queryAdminAuditLogs({
+    limit,
+    offset,
+    search,
+    targetType,
+    method,
+    instituteId,
+  });
+
+  return res.json({
+    success: true,
+    ...result,
   });
 });
 

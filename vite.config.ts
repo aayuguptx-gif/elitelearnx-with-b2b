@@ -19,6 +19,7 @@ export default defineConfig(() => {
             if (!id.includes('node_modules')) return;
             if (id.includes('react-dom') || id.includes('/react/')) return 'vendor-react';
             if (id.includes('@supabase')) return 'vendor-supabase';
+            if (id.includes('@sentry')) return 'vendor-sentry';
             if (id.includes('katex')) return 'vendor-katex';
             if (id.includes('lucide-react')) return 'vendor-lucide';
             if (id.includes('html2canvas')) return 'vendor-html2canvas';

@@ -11,6 +11,35 @@ process.env.SKIP_SERVER_AUTO_START = 'true';
 let activeHydration: Promise<any> | null = null;
 let lastHydratedAt = 0;
 
+const NON_INSTITUTE_ROUTE_PREFIXES = new Set([
+  'auth',
+  'register',
+  'login',
+  'my-context',
+  'student-onboarding-password',
+  'public',
+  'lookup',
+  'resolve',
+  'health',
+  'my-institutes',
+  'create',
+  'join',
+  'join-by-code',
+  'admin',
+  'platform'
+]);
+
+export function extractScopedInstituteId(url?: string): string | null {
+  if (!url) return null;
+  const match = url.match(/^\/api\/institute\/([^/?#]+)/);
+  if (!match) return null;
+  const candidate = decodeURIComponent(match[1]).trim();
+  if (!candidate || NON_INSTITUTE_ROUTE_PREFIXES.has(candidate.toLowerCase())) {
+    return null;
+  }
+  return candidate;
+}
+
 async function ensureHydrated() {
   const runHydrationAttempt = async () => {
     await Promise.allSettled([
@@ -21,7 +50,7 @@ async function ensureHydrated() {
 
   const now = Date.now();
   const needsInitial = !serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase;
-  const isStale = now - lastHydratedAt > 30_000;
+  const isStale = now - lastHydratedAt > 300_000;
 
   if (needsInitial || isStale) {
     if (!activeHydration) {
@@ -51,5 +80,9 @@ async function ensureHydrated() {
  */
 export default async function handler(req: Request, res: Response) {
   await ensureHydrated();
+  const scopedInstId = extractScopedInstituteId(req.url);
+  if (scopedInstId) {
+    await instituteStore.refreshInstituteScopeFromSupabase(scopedInstId).catch(() => false);
+  }
   return app(req, res);
 }

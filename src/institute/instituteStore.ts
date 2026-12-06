@@ -3,6 +3,13 @@ import path from 'path';
 import crypto from 'crypto';
 import { supabase, supabaseAdmin, USE_SUPABASE } from '../lib/supabase';
 import { sanitizeDeep } from '../utils/textSanitizer';
+import {
+  encryptSecret,
+  decryptSecret,
+  tryDecryptSecret,
+  encryptInstituteFeatureFlagsForStorage,
+  decryptInstituteFeatureFlagsFromStorage
+} from '../utils/secretCrypto';
 import type {
   Institute,
   InstituteAssignment,
@@ -296,6 +303,11 @@ export class InstituteDataStore {
   private pendingDeletedExamIds: Set<string> = new Set();
   private pendingDeletedClassroomPostIds: Set<string> = new Set();
   private pendingDeletedClassroomCommentIds: Set<string> = new Set();
+  private instituteScopeRefreshedAt: Map<string, number> = new Map();
+  private preservedEncryptedSecretsByInstituteId: Map<
+    string,
+    { whatsappToken?: string; defaultStudentPassword?: string; defaultTeacherPassword?: string }
+  > = new Map();
   public hydratedFromSupabase = false;
 
   constructor() {
@@ -377,8 +389,59 @@ export class InstituteDataStore {
             } else {
               delete cleanedPricing.minStudentsToActivateBatch;
             }
+            const instId = String(i.id);
+            const preserved = this.preservedEncryptedSecretsByInstituteId.get(instId);
+
+            // Protect stored ciphertexts against accidental blank overwrites if a previous decryption key was missing
+            let featureFlagsForStorage = encryptInstituteFeatureFlagsForStorage(i.featureFlags || {});
+            const memWhatsappToken = i.featureFlags?.parentNotifications?.whatsappByok?.accessToken;
+            if (typeof memWhatsappToken === 'string' && memWhatsappToken.trim().length > 0) {
+              if (preserved) delete preserved.whatsappToken;
+            } else if (preserved?.whatsappToken) {
+              const baseFlags =
+                featureFlagsForStorage && typeof featureFlagsForStorage === 'object'
+                  ? featureFlagsForStorage
+                  : {};
+              const baseParent =
+                baseFlags.parentNotifications && typeof baseFlags.parentNotifications === 'object'
+                  ? baseFlags.parentNotifications
+                  : {};
+              const baseByok =
+                baseParent.whatsappByok && typeof baseParent.whatsappByok === 'object'
+                  ? baseParent.whatsappByok
+                  : {};
+              featureFlagsForStorage = {
+                ...baseFlags,
+                parentNotifications: {
+                  ...baseParent,
+                  whatsappByok: {
+                    ...baseByok,
+                    accessToken: preserved.whatsappToken
+                  }
+                }
+              };
+            }
+
+            let studentPassForStorage = encryptSecret(i.defaultStudentPassword || '');
+            if (i.defaultStudentPassword && i.defaultStudentPassword.trim().length > 0) {
+              if (preserved) delete preserved.defaultStudentPassword;
+            } else if (preserved?.defaultStudentPassword) {
+              studentPassForStorage = preserved.defaultStudentPassword;
+            }
+
+            let teacherPassForStorage = encryptSecret(i.defaultTeacherPassword || '');
+            if (i.defaultTeacherPassword && i.defaultTeacherPassword.trim().length > 0) {
+              if (preserved) delete preserved.defaultTeacherPassword;
+            } else if (preserved?.defaultTeacherPassword) {
+              teacherPassForStorage = preserved.defaultTeacherPassword;
+            }
+
+            if (preserved && !preserved.whatsappToken && !preserved.defaultStudentPassword && !preserved.defaultTeacherPassword) {
+              this.preservedEncryptedSecretsByInstituteId.delete(instId);
+            }
+
             return {
-              id: String(i.id),
+              id: instId,
               name: String(i.name || ''),
               code: String(i.code || '').toUpperCase(),
               type: i.type || 'coaching',
@@ -394,9 +457,9 @@ export class InstituteDataStore {
               pricing: cleanedPricing,
               onboarding: i.onboarding || {},
               onboarding_completed: Boolean(i.onboardingCompleted),
-              feature_flags: i.featureFlags || {},
-              default_student_password: i.defaultStudentPassword || '',
-              default_teacher_password: i.defaultTeacherPassword || '',
+              feature_flags: featureFlagsForStorage,
+              default_student_password: studentPassForStorage,
+              default_teacher_password: teacherPassForStorage,
               wallet_balance_inr: Number(i.walletBalanceInr || 0),
               seat_limit: Number(i.seatLimit || 500),
               allow_student_b2c_generation: Boolean(i.pricing?.allowStudentB2cGeneration),
@@ -697,6 +760,8 @@ export class InstituteDataStore {
       } catch (e) {
         console.warn('[InstituteStore Sync] Error syncing system_configs:', (e as any)?.message || e);
       }
+
+      this.invalidateInstituteScopeCache();
   }
 
   private ensureDir() {
@@ -1608,6 +1673,7 @@ export class InstituteDataStore {
       }
     }
 
+    this.invalidateInstituteScopeCache(instituteId);
     return removedLocal || deletedInCloud;
   }
 
@@ -1677,6 +1743,8 @@ export class InstituteDataStore {
         console.warn('[InstituteStore] flush studentProgress error:', e?.message || e);
       }
     }
+
+    this.invalidateInstituteScopeCache(instituteId);
   }
 
   public async refreshLearningMaterialsFromSupabase(instituteId: string): Promise<void> {
@@ -2140,6 +2208,56 @@ export class InstituteDataStore {
       ? Math.floor(rawThreshold)
       : undefined;
 
+    const instId = String(r.id || '');
+    const preserved: { whatsappToken?: string; defaultStudentPassword?: string; defaultTeacherPassword?: string } = {
+      ...(this.preservedEncryptedSecretsByInstituteId.get(instId) || {})
+    };
+
+    const rawFeatureFlags = r.feature_flags || {};
+    const rawWaToken = rawFeatureFlags?.parentNotifications?.whatsappByok?.accessToken;
+    const waOutcome = tryDecryptSecret(rawWaToken);
+    if (!waOutcome.ok && waOutcome.rawEncrypted) {
+      preserved.whatsappToken = waOutcome.rawEncrypted;
+    } else if (waOutcome.ok) {
+      delete preserved.whatsappToken;
+    }
+
+    const decryptedFeatureFlags =
+      rawWaToken && typeof rawWaToken === 'string'
+        ? {
+            ...rawFeatureFlags,
+            parentNotifications: {
+              ...rawFeatureFlags.parentNotifications,
+              whatsappByok: {
+                ...rawFeatureFlags.parentNotifications.whatsappByok,
+                accessToken: waOutcome.value
+              }
+            }
+          }
+        : decryptInstituteFeatureFlagsFromStorage(rawFeatureFlags);
+
+    const stuPassOutcome = tryDecryptSecret(r.default_student_password || '');
+    if (!stuPassOutcome.ok && stuPassOutcome.rawEncrypted) {
+      preserved.defaultStudentPassword = stuPassOutcome.rawEncrypted;
+    } else if (stuPassOutcome.ok) {
+      delete preserved.defaultStudentPassword;
+    }
+
+    const teaPassOutcome = tryDecryptSecret(r.default_teacher_password || '');
+    if (!teaPassOutcome.ok && teaPassOutcome.rawEncrypted) {
+      preserved.defaultTeacherPassword = teaPassOutcome.rawEncrypted;
+    } else if (teaPassOutcome.ok) {
+      delete preserved.defaultTeacherPassword;
+    }
+
+    if (instId) {
+      if (preserved.whatsappToken || preserved.defaultStudentPassword || preserved.defaultTeacherPassword) {
+        this.preservedEncryptedSecretsByInstituteId.set(instId, preserved);
+      } else {
+        this.preservedEncryptedSecretsByInstituteId.delete(instId);
+      }
+    }
+
     return {
       id: r.id,
       name: r.name,
@@ -2158,9 +2276,9 @@ export class InstituteDataStore {
       minStudentsToActivateBatch,
       onboarding: r.onboarding || {},
       onboardingCompleted: Boolean(r.onboarding_completed),
-      featureFlags: r.feature_flags || {},
-      defaultStudentPassword: r.default_student_password || '',
-      defaultTeacherPassword: r.default_teacher_password || '',
+      featureFlags: decryptedFeatureFlags,
+      defaultStudentPassword: stuPassOutcome.value,
+      defaultTeacherPassword: teaPassOutcome.value,
       walletBalanceInr: Number(r.wallet_balance_inr || 0),
       seatLimit: Number(r.seat_limit || 500),
       rejectionReason: r.rejection_reason || undefined,
@@ -2675,6 +2793,524 @@ export class InstituteDataStore {
     return { fullRows, baseRows };
   }
 
+  private mapSupabaseMemberRow(m: any): InstituteMember {
+    return {
+      id: m.id,
+      instituteId: m.institute_id,
+      userId: m.user_id,
+      role: m.role || 'institute_student',
+      status: m.status || 'active',
+      loginId: m.login_id || '',
+      rollNumber: m.roll_number || '',
+      name: m.full_name || m.name || 'Member',
+      email: m.email || '',
+      phone: m.phone || '',
+      parentName: m.parent_name || undefined,
+      parentEmail: m.parent_email || undefined,
+      parentPhone: m.parent_phone || '',
+      crmNotes: m.crm_notes || undefined,
+      specialization: m.specialization || undefined,
+      lastLoginAt: m.last_login_at || undefined,
+      lastPortalHeartbeatAt: m.last_portal_heartbeat_at || undefined,
+      totalPortalMinutes:
+        m.total_portal_minutes !== undefined ? Number(m.total_portal_minutes || 0) : undefined,
+      activePortalDays: Array.isArray(m.active_portal_days) ? m.active_portal_days : undefined,
+      batchIds: Array.isArray(m.batch_ids) ? m.batch_ids : [],
+      folderIds: Array.isArray(m.folder_ids) ? m.folder_ids : [],
+      planDurationMonths: m.plan_duration_months || 3,
+      mustResetPassword: Boolean(m.must_reset_password),
+      createdAt: m.created_at,
+      updatedAt: m.updated_at
+    };
+  }
+
+  private mapSupabaseNoticeRow(n: any): InstituteNotice {
+    const bIds = Array.isArray(n.batch_ids)
+      ? n.batch_ids
+      : Array.isArray(n.target_batch_ids)
+        ? n.target_batch_ids
+        : [];
+    const textVal = n.content || n.description || n.body || '';
+    return {
+      id: n.id,
+      instituteId: n.institute_id,
+      title: n.title,
+      description: textVal,
+      content: textVal,
+      body: textVal,
+      category: n.category || 'general',
+      attachmentLink: n.attachment_link || '',
+      targetRole: n.target_role || 'all',
+      targetScope: n.target_scope || (bIds.length > 0 ? 'batch' : 'institute'),
+      batchIds: bIds,
+      targetBatchIds: bIds,
+      readByUserIds: Array.isArray(n.read_by_user_ids) ? n.read_by_user_ids : [],
+      isPinned: Boolean(n.is_pinned),
+      priority: n.priority || 'normal',
+      createdByUserId: n.created_by_user_id || '',
+      createdByName: n.created_by_name || '',
+      createdByRole: n.created_by_role || 'teacher',
+      createdAt: n.created_at
+    } as any;
+  }
+
+  private mapSupabaseTimetableRow(t: any): InstituteTimetableEntry {
+    return {
+      id: t.id,
+      instituteId: t.institute_id,
+      batchId: t.batch_id,
+      batchName: t.batch_name || '',
+      dayOfWeek: t.day_of_week,
+      startTime: t.start_time,
+      endTime: t.end_time,
+      subject: t.subject,
+      topicTitle: t.topic_title || t.subject || '',
+      teacherUserId: t.teacher_user_id || '',
+      teacherName: t.teacher_name || '',
+      roomOrLink: t.room || t.room_or_link || '',
+      room: t.room || t.room_or_link || '',
+      createdAt: t.created_at
+    } as any;
+  }
+
+  private mapSupabaseExamRow(e: any): any {
+    return {
+      id: e.id,
+      instituteId: e.institute_id,
+      title: e.title,
+      instructions: e.instructions || '',
+      subject: e.subject || '',
+      topic: e.topic || '',
+      roomType: e.room_type || 'scheduled',
+      roomCode: e.room_code || '',
+      batchIds: Array.isArray(e.batch_ids) ? e.batch_ids : [],
+      studentUserIds: Array.isArray(e.student_user_ids) ? e.student_user_ids : (Array.isArray(e.student_ids) ? e.student_ids : []),
+      questions: Array.isArray(e.questions) ? e.questions : [],
+      requestedQuestionCount: Array.isArray(e.questions) ? e.questions.length : Number(e.total_marks || 25),
+      actualQuestionCount: Array.isArray(e.questions) ? e.questions.length : 0,
+      version: Number(e.version || 1),
+      totalMarks: Number(e.total_marks || 100),
+      durationMinutes: Number(e.duration_minutes || 60),
+      entryWindowMinutes: Number(e.entry_window_minutes || 10),
+      marksPerQuestion: Number(e.marks_per_question || 1),
+      negativeMarksPerQuestion: Number(e.negative_marks_per_question || 0),
+      allowLateEntryPolicy: Boolean(e.allow_late_entry_policy),
+      lateEntryExceptionStudentIds: Array.isArray(e.late_entry_exception_student_ids) ? e.late_entry_exception_student_ids : [],
+      resultReleaseMode: e.result_release_mode || 'immediate',
+      resultsReleased: e.results_released !== undefined ? Boolean(e.results_released) : true,
+      allowRetake: Boolean(e.allow_retake),
+      deadlineAt: e.deadline_at || undefined,
+      scheduledStartAt: e.scheduled_start_at || e.deadline_at || e.created_at || new Date().toISOString(),
+      startedAt: e.started_at || undefined,
+      completedAt: e.completed_at || undefined,
+      status: e.status || 'scheduled',
+      createdByUserId: e.created_by || e.created_by_user_id || '',
+      createdByName: e.created_by_name || '',
+      createdAt: e.created_at,
+      updatedAt: e.updated_at || e.created_at
+    } as any;
+  }
+
+  private mapSupabaseWalletTxRow(tx: any): any {
+    return {
+      id: tx.id,
+      instituteId: tx.institute_id,
+      type: tx.type,
+      amountInr: Number(tx.amount_inr || 0),
+      balanceBeforeInr: Number(tx.balance_after_inr || 0) - Number(tx.amount_inr || 0),
+      balanceAfterInr: Number(tx.balance_after_inr || 0),
+      description: tx.description || '',
+      createdAt: tx.created_at
+    } as any;
+  }
+
+  public invalidateInstituteScopeCache(instituteId?: string): void {
+    if (instituteId) {
+      this.instituteScopeRefreshedAt.delete(instituteId);
+    } else {
+      this.instituteScopeRefreshedAt.clear();
+    }
+  }
+
+  /**
+   * Direct database-backed paginated query for wallet transactions so institutes with >500
+   * historical records can retrieve every page accurately without silent startup truncation.
+   */
+  public async queryHistoricalWalletTransactions(
+    instituteId: string,
+    options?: { page?: number; limit?: number }
+  ): Promise<{
+    items: InstituteWalletTransaction[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  }> {
+    const rawPage = Number(options?.page);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const rawLimit = Number(options?.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(200, Math.floor(rawLimit)) : 50;
+    const offset = (page - 1) * limit;
+
+    const client = this.getSupabaseClient();
+    if (USE_SUPABASE && client && instituteId) {
+      try {
+        const { data, count, error } = await client
+          .from('institute_wallet_transactions')
+          .select('*', { count: 'exact' })
+          .eq('institute_id', instituteId)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(offset, offset + limit - 1);
+
+        if (!error && Array.isArray(data)) {
+          const items = data.map((tx: any) => this.mapSupabaseWalletTxRow(tx));
+          const total = typeof count === 'number' ? count : items.length + offset;
+          return {
+            items,
+            total,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(total / limit))
+          };
+        }
+
+        if (
+          error?.code === 'PGRST103' ||
+          String(error?.message || '').toLowerCase().includes('range not satisfiable')
+        ) {
+          const countRes = await client
+            .from('institute_wallet_transactions')
+            .select('id', { count: 'exact', head: true })
+            .eq('institute_id', instituteId);
+          const trueCount = typeof countRes?.count === 'number' ? countRes.count : 0;
+          return {
+            items: [],
+            total: trueCount,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(trueCount / limit))
+          };
+        }
+      } catch (err: any) {
+        console.warn('[InstituteStore] queryHistoricalWalletTransactions fallback:', err?.message || err);
+      }
+    }
+
+    const all = this.getWalletTransactions()
+      .filter(t => t.instituteId === instituteId)
+      .sort((a, b) => {
+        const diff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        return diff !== 0 ? diff : String(b.id || '').localeCompare(String(a.id || ''));
+      });
+    const total = all.length;
+    return {
+      items: all.slice(offset, offset + limit),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit))
+    };
+  }
+
+  /**
+   * Direct database-backed paginated query for exam attempts so historical assessments beyond
+   * cold-start caps remain queryable by examId or studentUserId.
+   */
+  public async queryHistoricalExamAttempts(
+    instituteId: string,
+    options?: { examId?: string; studentUserId?: string; page?: number; limit?: number }
+  ): Promise<{
+    items: InstituteExamAttempt[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  }> {
+    const rawPage = Number(options?.page);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const rawLimit = Number(options?.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(200, Math.floor(rawLimit)) : 50;
+    const offset = (page - 1) * limit;
+
+    const client = this.getSupabaseClient();
+    if (USE_SUPABASE && client && instituteId) {
+      try {
+        let query = client
+          .from('institute_exam_attempts')
+          .select('*', { count: 'exact' })
+          .eq('institute_id', instituteId);
+
+        if (options?.examId) {
+          query = query.eq('exam_id', options.examId);
+        }
+        if (options?.studentUserId) {
+          query = query.eq('student_user_id', options.studentUserId);
+        }
+
+        const { data, count, error } = await query
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(offset, offset + limit - 1);
+
+        if (!error && Array.isArray(data)) {
+          const items = data.map((att: any) => deserializeAttemptFromSupabaseRow(att));
+          const total = typeof count === 'number' ? count : items.length + offset;
+          return {
+            items,
+            total,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(total / limit))
+          };
+        }
+
+        if (
+          error?.code === 'PGRST103' ||
+          String(error?.message || '').toLowerCase().includes('range not satisfiable')
+        ) {
+          let countQuery = client
+            .from('institute_exam_attempts')
+            .select('id', { count: 'exact', head: true })
+            .eq('institute_id', instituteId);
+          if (options?.examId) {
+            countQuery = countQuery.eq('exam_id', options.examId);
+          }
+          if (options?.studentUserId) {
+            countQuery = countQuery.eq('student_user_id', options.studentUserId);
+          }
+          const countRes = await countQuery;
+          const trueCount = typeof countRes?.count === 'number' ? countRes.count : 0;
+          return {
+            items: [],
+            total: trueCount,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(trueCount / limit))
+          };
+        }
+      } catch (err: any) {
+        console.warn('[InstituteStore] queryHistoricalExamAttempts fallback:', err?.message || err);
+      }
+    }
+
+    const all = this.getExamAttempts()
+      .filter(a => {
+        if (a.instituteId !== instituteId) return false;
+        if (options?.examId && a.examId !== options.examId) return false;
+        if (options?.studentUserId && a.studentUserId !== options.studentUserId) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const diff =
+          new Date(b.submittedAt || b.admittedAt || 0).getTime() -
+          new Date(a.submittedAt || a.admittedAt || 0).getTime();
+        return diff !== 0 ? diff : String(b.id || '').localeCompare(String(a.id || ''));
+      });
+    const total = all.length;
+    return {
+      items: all.slice(offset, offset + limit),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit))
+    };
+  }
+
+  /**
+   * High-scale tenant-scoped cloud refresh: fetches indexed rows strictly for one `instituteId`
+   * using a short TTL (default 5s) instead of pulling all tenants globally on every request.
+   */
+  public async refreshInstituteScopeFromSupabase(
+    instituteId: string,
+    options?: { force?: boolean; ttlMs?: number }
+  ): Promise<boolean> {
+    if (!USE_SUPABASE || !instituteId || this.pendingDeletedInstituteIds.has(instituteId)) {
+      return false;
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return false;
+
+    const ttlMs = options?.ttlMs ?? 5_000;
+    const lastTs = this.instituteScopeRefreshedAt.get(instituteId) || 0;
+    if (!options?.force && Date.now() - lastTs < ttlMs) {
+      return false;
+    }
+
+    try {
+      const [
+        instRes,
+        batchesRes,
+        membersRes,
+        foldersRes,
+        mcRes,
+        assignRes,
+        progRes,
+        noticesRes,
+        ttRes,
+        examsRes,
+        attemptsRes,
+        txRes
+      ] = await Promise.all([
+        client.from('institutes').select('*').eq('id', instituteId),
+        client.from('institute_batches').select('*').eq('institute_id', instituteId),
+        client.from('institute_members').select('*').eq('institute_id', instituteId),
+        client.from('institute_folders').select('*').eq('institute_id', instituteId),
+        client.from('institute_master_contents').select('*').eq('institute_id', instituteId),
+        client.from('institute_assignments').select('*').eq('institute_id', instituteId),
+        client
+          .from('institute_student_progress')
+          .select('*')
+          .eq('institute_id', instituteId)
+          .order('last_accessed_at', { ascending: false })
+          .limit(2000),
+        client
+          .from('institute_notices')
+          .select('*')
+          .eq('institute_id', instituteId)
+          .order('created_at', { ascending: false })
+          .limit(500),
+        client.from('institute_timetable').select('*').eq('institute_id', instituteId),
+        client.from('institute_scheduled_exams').select('*').eq('institute_id', instituteId),
+        client
+          .from('institute_exam_attempts')
+          .select('*')
+          .eq('institute_id', instituteId)
+          .order('created_at', { ascending: false })
+          .limit(2000),
+        client
+          .from('institute_wallet_transactions')
+          .select('*')
+          .eq('institute_id', instituteId)
+          .order('created_at', { ascending: false })
+          .limit(500)
+      ]);
+
+      let changed = false;
+
+      if (!instRes.error && Array.isArray(instRes.data) && instRes.data.length > 0) {
+        const mappedInst = this.mapSupabaseInstituteRow(instRes.data[0]);
+        const others = (this.data.institutes || []).filter(i => i.id !== instituteId);
+        this.data.institutes = [mappedInst, ...others];
+        changed = true;
+      }
+
+      if (!batchesRes.error && Array.isArray(batchesRes.data)) {
+        const cloudBatches = batchesRes.data
+          .filter((b: any) => !this.pendingDeletedBatchIds.has(b.id))
+          .map((b: any) => this.mapSupabaseBatchRow(b));
+        const otherBatches = (this.data.batches || []).filter(b => b.instituteId !== instituteId);
+        this.data.batches = [...cloudBatches, ...otherBatches];
+        changed = true;
+      }
+
+      if (!membersRes.error && Array.isArray(membersRes.data)) {
+        const existingById = new Map(
+          (this.data.members || [])
+            .filter(m => m.instituteId === instituteId)
+            .map(m => [m.id, m])
+        );
+        const cloudMembers = membersRes.data.map((row: any) => {
+          const mapped = this.mapSupabaseMemberRow(row);
+          const prev = existingById.get(mapped.id);
+          if (prev) {
+            return {
+              ...mapped,
+              registeredFacePhoto: prev.registeredFacePhoto,
+              faceEnrolledAt: prev.faceEnrolledAt,
+              faceEnrolled: prev.faceEnrolled
+            };
+          }
+          return mapped;
+        });
+        const otherMembers = (this.data.members || []).filter(m => m.instituteId !== instituteId);
+        this.data.members = [...cloudMembers, ...otherMembers];
+        changed = true;
+      }
+
+      if (!foldersRes.error && Array.isArray(foldersRes.data)) {
+        const cloudFolders = foldersRes.data.map((f: any) => this.mapSupabaseFolderRow(f));
+        const otherFolders = (this.data.folders || []).filter(f => f.instituteId !== instituteId);
+        this.data.folders = [...cloudFolders, ...otherFolders];
+        changed = true;
+      }
+
+      const instMasterMap = new Map<string, any>();
+      if (!mcRes.error && Array.isArray(mcRes.data)) {
+        const cloudContents = mcRes.data.map((mc: any) => {
+          const mapped = this.mapSupabaseMasterContentRow(mc);
+          instMasterMap.set(mapped.id, mapped);
+          return mapped;
+        });
+        const otherContents = (this.data.masterContents || []).filter(mc => mc.instituteId !== instituteId);
+        this.data.masterContents = [...cloudContents, ...otherContents];
+        changed = true;
+      } else {
+        for (const mc of this.data.masterContents || []) {
+          if (mc.instituteId === instituteId) instMasterMap.set(mc.id, mc);
+        }
+      }
+
+      if (!assignRes.error && Array.isArray(assignRes.data)) {
+        const cloudAssigns = assignRes.data.map((a: any) =>
+          this.mapSupabaseAssignmentRow(a, instMasterMap)
+        );
+        const otherAssigns = (this.data.assignments || []).filter(a => a.instituteId !== instituteId);
+        this.data.assignments = [...cloudAssigns, ...otherAssigns];
+        changed = true;
+      }
+
+      if (!progRes.error && Array.isArray(progRes.data)) {
+        const cloudProgress = progRes.data.map((p: any) => this.mapSupabaseStudentProgressRow(p));
+        const otherProgress = (this.data.studentProgress || []).filter(p => p.instituteId !== instituteId);
+        this.data.studentProgress = [...cloudProgress, ...otherProgress];
+        changed = true;
+      }
+
+      if (!noticesRes.error && Array.isArray(noticesRes.data)) {
+        const cloudNotices = noticesRes.data.map((n: any) => this.mapSupabaseNoticeRow(n));
+        const otherNotices = (this.data.notices || []).filter(n => n.instituteId !== instituteId);
+        this.data.notices = [...cloudNotices, ...otherNotices];
+        changed = true;
+      }
+
+      if (!ttRes.error && Array.isArray(ttRes.data)) {
+        const cloudTt = ttRes.data.map((t: any) => this.mapSupabaseTimetableRow(t));
+        const otherTt = (this.data.timetable || []).filter(t => t.instituteId !== instituteId);
+        this.data.timetable = [...cloudTt, ...otherTt];
+        changed = true;
+      }
+
+      const scopedExams = !examsRes.error && Array.isArray(examsRes.data)
+        ? examsRes.data.map((e: any) => this.mapSupabaseExamRow(e))
+        : [];
+      const scopedAttempts = !attemptsRes.error && Array.isArray(attemptsRes.data)
+        ? attemptsRes.data.map((att: any) => deserializeAttemptFromSupabaseRow(att))
+        : [];
+      if (scopedExams.length > 0 || scopedAttempts.length > 0) {
+        this.mergeExamReportsArchive({ exams: scopedExams, attempts: scopedAttempts });
+        changed = true;
+      }
+
+      if (!txRes.error && Array.isArray(txRes.data)) {
+        const cloudTx = txRes.data.map((tx: any) => this.mapSupabaseWalletTxRow(tx));
+        const otherTx = (this.data.walletTransactions || []).filter(w => w.instituteId !== instituteId);
+        this.data.walletTransactions = [...cloudTx, ...otherTx];
+        changed = true;
+      }
+
+      if (changed) {
+        this.reconcileBatchesAfterHydrate();
+        this.writeLocalDiskCache();
+      }
+      this.instituteScopeRefreshedAt.set(instituteId, Date.now());
+      return changed;
+    } catch (e: any) {
+      console.warn('[InstituteStore] refreshInstituteScopeFromSupabase warning:', e?.message || e);
+      return false;
+    }
+  }
+
   private applyHydratedSystemConfigs(configRows: any[] | null | undefined, validInstituteIds?: Set<string>): void {
     if (!Array.isArray(configRows) || configRows.length === 0) return;
 
@@ -2805,12 +3441,12 @@ export class InstituteDataStore {
         client.from('institute_folders').select('*'),
         client.from('institute_master_contents').select('*'),
         client.from('institute_assignments').select('*'),
-        client.from('institute_student_progress').select('*'),
+        client.from('institute_student_progress').select('*').order('last_accessed_at', { ascending: false }).limit(2000),
         client.from('institute_scheduled_exams').select('*'),
-        client.from('institute_exam_attempts').select('*'),
-        client.from('institute_notices').select('*'),
-        client.from('institute_timetable').select('*'),
-        client.from('institute_wallet_transactions').select('*'),
+        client.from('institute_exam_attempts').select('*').order('created_at', { ascending: false }).limit(2000),
+        client.from('institute_notices').select('*').order('created_at', { ascending: false }).limit(2000),
+        client.from('institute_timetable').select('*').order('created_at', { ascending: false }).limit(2000),
+        client.from('institute_wallet_transactions').select('*').order('created_at', { ascending: false }).limit(2000),
         client.from('system_configs').select('*').in('key', [
           'institute_system_settings',
           'institute_face_profiles',
@@ -2926,41 +3562,7 @@ export class InstituteDataStore {
       }
 
       if (Array.isArray(examsRes.data)) {
-        this.data.exams = examsRes.data.map((e: any) => ({
-          id: e.id,
-          instituteId: e.institute_id,
-          title: e.title,
-          instructions: e.instructions || '',
-          subject: e.subject || '',
-          topic: e.topic || '',
-          roomType: e.room_type || 'scheduled',
-          roomCode: e.room_code || '',
-          batchIds: Array.isArray(e.batch_ids) ? e.batch_ids : [],
-          studentUserIds: Array.isArray(e.student_user_ids) ? e.student_user_ids : (Array.isArray(e.student_ids) ? e.student_ids : []),
-          questions: Array.isArray(e.questions) ? e.questions : [],
-          requestedQuestionCount: Array.isArray(e.questions) ? e.questions.length : Number(e.total_marks || 25),
-          actualQuestionCount: Array.isArray(e.questions) ? e.questions.length : 0,
-          version: Number(e.version || 1),
-          totalMarks: Number(e.total_marks || 100),
-          durationMinutes: Number(e.duration_minutes || 60),
-          entryWindowMinutes: Number(e.entry_window_minutes || 10),
-          marksPerQuestion: Number(e.marks_per_question || 1),
-          negativeMarksPerQuestion: Number(e.negative_marks_per_question || 0),
-          allowLateEntryPolicy: Boolean(e.allow_late_entry_policy),
-          lateEntryExceptionStudentIds: Array.isArray(e.late_entry_exception_student_ids) ? e.late_entry_exception_student_ids : [],
-          resultReleaseMode: e.result_release_mode || 'immediate',
-          resultsReleased: e.results_released !== undefined ? Boolean(e.results_released) : true,
-          allowRetake: Boolean(e.allow_retake),
-          deadlineAt: e.deadline_at || undefined,
-          scheduledStartAt: e.scheduled_start_at || e.deadline_at || e.created_at || new Date().toISOString(),
-          startedAt: e.started_at || undefined,
-          completedAt: e.completed_at || undefined,
-          status: e.status || 'scheduled',
-          createdByUserId: e.created_by || e.created_by_user_id || '',
-          createdByName: e.created_by_name || '',
-          createdAt: e.created_at,
-          updatedAt: e.updated_at || e.created_at
-        } as any));
+        this.data.exams = examsRes.data.map((e: any) => this.mapSupabaseExamRow(e));
       }
 
       if (Array.isArray(attemptsRes.data)) {
@@ -3032,16 +3634,7 @@ export class InstituteDataStore {
       }
 
       if (Array.isArray(txRes.data)) {
-        this.data.walletTransactions = txRes.data.map((tx: any) => ({
-          id: tx.id,
-          instituteId: tx.institute_id,
-          type: tx.type,
-          amountInr: Number(tx.amount_inr || 0),
-          balanceBeforeInr: Number(tx.balance_after_inr || 0) - Number(tx.amount_inr || 0),
-          balanceAfterInr: Number(tx.balance_after_inr || 0),
-          description: tx.description || '',
-          createdAt: tx.created_at
-        } as any));
+        this.data.walletTransactions = txRes.data.map((tx: any) => this.mapSupabaseWalletTxRow(tx));
       }
 
       // Cache locally without triggering redundant upsert back to Supabase
@@ -3564,6 +4157,7 @@ export class InstituteDataStore {
 
           this.pendingResetFaceMemberIds.clear();
           this.writeLocalDiskCache();
+          this.invalidateInstituteScopeCache();
           return true;
         } catch (err: any) {
           if (attempt >= maxRetries) {
@@ -3949,6 +4543,7 @@ export class InstituteDataStore {
           } catch (_) {}
 
           this.writeLocalDiskCache();
+          this.invalidateInstituteScopeCache();
           return true;
         } catch (err: any) {
           if (attempt >= maxRetries) {
@@ -4265,6 +4860,7 @@ export class InstituteDataStore {
           this.pendingDeletedExamIds.clear();
           this.pendingDeletedAttemptIds.clear();
           this.writeLocalDiskCache();
+          this.invalidateInstituteScopeCache();
           return true;
         } catch (err: any) {
           if (attemptIdx >= maxRetries) {
@@ -4607,6 +5203,7 @@ export class InstituteDataStore {
           this.pendingDeletedClassroomPostIds.clear();
           this.pendingDeletedClassroomCommentIds.clear();
           this.writeLocalDiskCache();
+          this.invalidateInstituteScopeCache();
           return true;
         } catch (err: any) {
           if (attempt >= maxRetries) {
@@ -4809,6 +5406,7 @@ export class InstituteDataStore {
           }
 
           this.writeLocalDiskCache();
+          this.invalidateInstituteScopeCache();
           return true;
         } catch (err: any) {
           if (attempt >= maxRetries) {

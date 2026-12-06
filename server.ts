@@ -5,19 +5,29 @@ if (process.env.VERCEL && !process.env.DISABLE_LOCAL_DISK_DB) {
   process.env.DISABLE_LOCAL_DISK_DB = "true";
 }
 
+import { initServerSentry, captureServerException, flushServerSentry, isSentryEnabled } from "./src/utils/sentryServer";
+import { createAdminAuditMiddleware } from "./src/utils/adminAudit";
+
+initServerSentry();
+
 // Process-level crash prevention and EPIPE exception handling
-process.on("uncaughtException", (error) => {
-  if ((error as NodeJS.ErrnoException)?.code === "EPIPE") {
-    console.error("[EPIPE_IGNORED]", error.message);
-    return;
-  }
+if (!(global as any).__elxProcessHandlersRegistered) {
+  (global as any).__elxProcessHandlersRegistered = true;
+  process.on("uncaughtException", (error) => {
+    if ((error as NodeJS.ErrnoException)?.code === "EPIPE") {
+      console.error("[EPIPE_IGNORED]", error.message);
+      return;
+    }
 
-  console.error("[UNCAUGHT_EXCEPTION]", error);
-});
+    console.error("[UNCAUGHT_EXCEPTION]", error);
+    captureServerException(error, { extra: { source: "uncaughtException" } });
+  });
 
-process.on("unhandledRejection", (reason) => {
-  console.error("[UNHANDLED_REJECTION]", reason);
-});
+  process.on("unhandledRejection", (reason) => {
+    console.error("[UNHANDLED_REJECTION]", reason);
+    captureServerException(reason, { extra: { source: "unhandledRejection" } });
+  });
+}
 
 process.stdout?.on("error", (error: NodeJS.ErrnoException) => {
   if (error.code !== "EPIPE") {
@@ -60,6 +70,8 @@ import { distributedStore } from "./src/utils/redisStore";
 import { supabase, supabaseAdmin, DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_ANON_KEY, isServiceRoleKeyValid } from "./src/lib/supabase";
 import { hashPassword, verifyPassword } from "./src/utils/password";
 import { sanitizeUserForClient, sanitizeUsersForClient } from "./src/utils/userSerializer";
+import { validateLoginBody, validateInstituteLoginBody, validateRegisterBody } from "./src/utils/requestValidation";
+import { hasDedicatedEncryptionKey } from "./src/utils/secretCrypto";
 const USE_SUPABASE = process.env.USE_SUPABASE !== "false";
 import crypto from "crypto";
 import { toUuid } from "./src/utils/uuid";
@@ -139,9 +151,31 @@ import katex from "katex";
 
 // Setup server
 const app = express();
+app.disable("x-powered-by");
 // Enable trusted proxy so Express computes req.ip correctly from the 1st fronting hop (Cloud Run / Nginx / Reverse Proxy)
 // and rejects spoofed outer client-supplied X-Forwarded-For headers
 app.set("trust proxy", 1);
+
+// End-to-end request correlation ID for support debugging & distributed log tracing
+app.use((req, res, next) => {
+  const incoming = String(req.headers["x-request-id"] || "").trim();
+  const requestId = /^[A-Za-z0-9_-]{4,64}$/.test(incoming)
+    ? incoming
+    : crypto.randomUUID().slice(0, 12);
+  (req as any).requestId = requestId;
+  res.setHeader("X-Request-Id", requestId);
+  const startMs = Date.now();
+  res.on("finish", () => {
+    const durationMs = Date.now() - startMs;
+    if (req.path.startsWith("/api/") && (res.statusCode >= 400 || durationMs >= 2000)) {
+      console.warn(
+        `[API_TRACE] reqId=${requestId} ${req.method} ${req.originalUrl || req.url} status=${res.statusCode} durationMs=${durationMs}`
+      );
+    }
+  });
+  next();
+});
+
 const PORT = Number(process.env.PORT) || 3000;
 
 // Explicit Production & Development CORS Configuration
@@ -215,6 +249,11 @@ app.use((req, res, next) => {
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("X-XSS-Protection", "1; mode=block");
+  res.setHeader("X-DNS-Prefetch-Control", "off");
+  res.setHeader(
+    "Permissions-Policy",
+    "camera=(self), microphone=(self), geolocation=(self), payment=(self), usb=(), interest-cohort=()"
+  );
 
   // HSTS only on HTTPS traffic
   if (req.secure || req.headers["x-forwarded-proto"] === "https") {
@@ -237,6 +276,7 @@ app.use((req, res, next) => {
     "https://*.phonepe.com",
     "https://mercury.phonepe.com",
     "https://mercury-t2.phonepe.com",
+    "https://*.sentry.io",
     isDev ? "ws: wss:" : ""
   ].filter(Boolean).join(" ");
 
@@ -244,7 +284,9 @@ app.use((req, res, next) => {
     "Content-Security-Policy",
     [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+      isDev
+        ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+        : "script-src 'self' 'unsafe-inline'",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net",
       "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net",
       "img-src 'self' data: blob: https: http:",
@@ -259,8 +301,40 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "25mb" }));
-app.use(express.urlencoded({ limit: "25mb", extended: true }));
+const jsonStandard = express.json({ limit: "2mb" });
+const jsonLarge = express.json({ limit: "25mb" });
+const urlencodedStandard = express.urlencoded({ limit: "2mb", extended: true });
+const urlencodedLarge = express.urlencoded({ limit: "25mb", extended: true });
+
+function isLargePayloadRoute(path: string): boolean {
+  if (
+    path.startsWith("/api/notes/extract-file") ||
+    path.startsWith("/api/ai-teacher/upload-pdf") ||
+    path.startsWith("/api/notes/create") ||
+    path.startsWith("/api/notes/generate") ||
+    path.startsWith("/api/notes/generate-handwritten") ||
+    path.startsWith("/api/handwritten/") ||
+    path.startsWith("/api/summary-auditor") ||
+    path.startsWith("/api/summary-audits/") ||
+    path.startsWith("/api/generate") ||
+    path.startsWith("/api/admin/")
+  ) {
+    return true;
+  }
+  return /^\/api\/institute\/[^/]+\/(content|classroom|attendance|face|branding|settings|students|teachers|onboarding|exams)/i.test(
+    path
+  );
+}
+
+app.use((req, res, next) => {
+  const parser = isLargePayloadRoute(req.path) ? jsonLarge : jsonStandard;
+  parser(req, res, next);
+});
+
+app.use((req, res, next) => {
+  const parser = isLargePayloadRoute(req.path) ? urlencodedLarge : urlencodedStandard;
+  parser(req, res, next);
+});
 
 // Global Recursive Unicode & Null-Byte Input Sanitizer (Issue #5)
 // Prevents PostgreSQL 22P05 crashes from \0, \u0000 escapes, illegal C0/C1 control chars,
@@ -298,13 +372,49 @@ registerLifecycleTimer("rate-limit-gc", 60_000, () => {
   }
 });
 
-function createRateLimiter(bucketPrefix: string, maxRequests: number, windowMs: number) {
-  return (req: Request, res: Response, next: express.NextFunction) => {
+let resolveRateLimitUserId: ((req: Request) => Promise<string | null>) | null = null;
+
+function createRateLimiter(
+  bucketPrefix: string,
+  maxRequests: number,
+  windowMs: number,
+  options?: { preferVerifiedUser?: boolean }
+) {
+  return async (req: Request, res: Response, next: express.NextFunction) => {
     // Rely on verified Express req.ip (configured with trust proxy 1) rather than unverified raw headers
     const clientIp = req.ip || req.socket?.remoteAddress || "unknown";
-    const authHeader = String(req.headers.authorization || "");
-    const identityKey = authHeader ? authHeader.slice(-24) : clientIp;
+    let identityKey = `ip:${clientIp}`;
+    if (options?.preferVerifiedUser && resolveRateLimitUserId && req.headers.authorization) {
+      try {
+        const verifiedUid = await resolveRateLimitUserId(req);
+        if (verifiedUid) {
+          identityKey = `u:${verifiedUid}`;
+        }
+      } catch {
+        // Ignore invalid/unverified tokens and fall back to verified IP
+      }
+    }
     const key = `${bucketPrefix}:${identityKey}`;
+
+    if (distributedStore.isRedisActive()) {
+      try {
+        const { count, ttlRemainingMs } = await distributedStore.incrWithTtl(`elx:rl:${key}`, windowMs);
+        if (count > maxRequests) {
+          const retryAfterSec = Math.max(1, Math.ceil((ttlRemainingMs || windowMs) / 1000));
+          res.setHeader("Retry-After", String(retryAfterSec));
+          return res.status(429).json({
+            success: false,
+            errorCode: "AI_QUOTA",
+            retryAfterSeconds: retryAfterSec,
+            error: "Too many requests. Please wait a moment before trying again."
+          });
+        }
+        return next();
+      } catch {
+        // Graceful fallback to in-memory limiter if Redis errors
+      }
+    }
+
     const now = Date.now();
     const stamps = (rateLimitBuckets.get(key) || []).filter(t => t > now - windowMs);
     if (stamps.length >= maxRequests) {
@@ -320,9 +430,6 @@ function createRateLimiter(bucketPrefix: string, maxRequests: number, windowMs: 
     }
     stamps.push(now);
     rateLimitBuckets.set(key, stamps);
-    if (distributedStore.isRedisActive()) {
-      distributedStore.incrWithTtl(`elx:rl:${key}`, windowMs).catch(() => {});
-    }
     next();
   };
 }
@@ -338,49 +445,99 @@ registerLifecycleTimer("failed-login-gc", 60_000, () => {
   }
 });
 
-function accountBruteForceLimiter(req: Request, res: Response, next: express.NextFunction) {
-  const emailOrId = String(req.body?.email || "").toLowerCase().trim();
+async function accountBruteForceLimiter(req: Request, res: Response, next: express.NextFunction) {
+  const emailOrId = String(req.body?.email || req.body?.loginIdOrEmail || req.body?.loginId || "")
+    .toLowerCase()
+    .trim();
   if (!emailOrId) return next();
 
   const key = `acct:${emailOrId}`;
+  const usingRedis = distributedStore.isRedisActive();
+
+  if (usingRedis) {
+    try {
+      const rawCount = await distributedStore.get(`elx:bf:${key}`);
+      if (Number(rawCount || 0) >= 10) {
+        const pttlMs = await distributedStore.pttl(`elx:bf:${key}`).catch(() => -1);
+        const retryAfterSec = Math.max(1, Math.ceil((pttlMs > 0 ? pttlMs : 300_000) / 1000));
+        res.setHeader("Retry-After", String(retryAfterSec));
+        return res.status(429).json({
+          success: false,
+          errorCode: "ACCOUNT_LOCKED",
+          retryAfterSeconds: retryAfterSec,
+          error: "Too many failed login attempts for this account. Please wait 5 minutes before trying again."
+        });
+      }
+    } catch {
+      // Fallback to memory counter below
+    }
+  }
+
   const now = Date.now();
   const stamps = (failedLoginBuckets.get(key) || []).filter(t => t > now - 300_000);
   if (stamps.length >= 10) {
-    res.setHeader("Retry-After", "300");
+    const oldestStamp = stamps[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldestStamp + 300_000 - now) / 1000));
+    res.setHeader("Retry-After", String(retryAfterSec));
     return res.status(429).json({
       success: false,
       errorCode: "ACCOUNT_LOCKED",
-      retryAfterSeconds: 300,
+      retryAfterSeconds: retryAfterSec,
       error: "Too many failed login attempts for this account. Please wait 5 minutes before trying again."
     });
   }
 
   const originalJson = res.json.bind(res);
-  res.json = (body: any) => {
+  let sent = false;
+  res.json = (async (body: any) => {
+    if (sent || res.headersSent) return res;
+    sent = true;
     if (res.statusCode === 401 || res.statusCode === 400) {
       const current = (failedLoginBuckets.get(key) || []).filter(t => t > Date.now() - 300_000);
       current.push(Date.now());
       failedLoginBuckets.set(key, current);
+      if (distributedStore.isRedisActive()) {
+        await distributedStore.incrWithTtl(`elx:bf:${key}`, 300_000).catch(() => {});
+      }
     } else if (res.statusCode >= 200 && res.statusCode < 300) {
       failedLoginBuckets.delete(key);
+      if (distributedStore.isRedisActive()) {
+        await distributedStore.del(`elx:bf:${key}`).catch(() => {});
+      }
     }
     return originalJson(body);
-  };
+  }) as any;
 
   next();
 }
 
-const authRateLimiter = createRateLimiter("auth", 10, 60_000);
-const aiRateLimiter = createRateLimiter("ai", 6, 60_000);
-const aiChatRateLimiter = createRateLimiter("ai-chat", 12, 60_000);
+const authLoginRateLimiter = createRateLimiter("auth-login", 60, 60_000, { preferVerifiedUser: false });
+const authResetRateLimiter = createRateLimiter("auth-reset", 15, 60_000, { preferVerifiedUser: false });
+const aiRateLimiter = createRateLimiter("ai", 6, 60_000, { preferVerifiedUser: true });
+const aiChatRateLimiter = createRateLimiter("ai-chat", 12, 60_000, { preferVerifiedUser: true });
+const notificationRateLimiter = createRateLimiter("b2b-notify", 15, 60_000, { preferVerifiedUser: true });
+const uploadUrlRateLimiter = createRateLimiter("upload-url", 20, 60_000, { preferVerifiedUser: true });
 
-app.use("/api/auth/login", accountBruteForceLimiter);
+app.use("/api/notes/upload-url", uploadUrlRateLimiter);
+app.use(["/api/auth/login", "/api/institute/login"], accountBruteForceLimiter);
+app.use([
+  "/api/institute/:instituteId/notifications/test-preview",
+  "/api/institute/:instituteId/notifications/send-daily-now",
+  "/api/institute/:instituteId/notifications/send-monthly-pdf",
+  "/api/institute/:instituteId/notifications/send-test-report"
+], notificationRateLimiter);
 app.use([
   "/api/auth/login",
   "/api/auth/register",
+  "/api/institute/login"
+], authLoginRateLimiter);
+app.use([
   "/api/auth/forgot-password",
   "/api/auth/reset-password"
-], authRateLimiter);
+], authResetRateLimiter);
+app.post("/api/auth/login", validateLoginBody);
+app.post("/api/institute/login", validateInstituteLoginBody);
+app.post("/api/auth/register", validateRegisterBody);
 app.use([
   "/api/generate",
   "/api/notes/create",
@@ -463,6 +620,7 @@ const {
 } = createAuthService({
   useSupabase: USE_SUPABASE
 });
+resolveRateLimitUserId = getAuthUserId;
 
 const {
   addJobToDb,
@@ -556,6 +714,22 @@ registerPaymentRoutes(app, {
   isAdmin,
   getSupabaseCredits
 });
+
+app.use(
+  createAdminAuditMiddleware({
+    getAuthUserId,
+    resolveActorInfo: async (userId: string) => {
+      const localUser = serverDb.getUsers().find((u) => u.id === userId);
+      if (localUser) {
+        return {
+          email: localUser.email || null,
+          role: localUser.roleType || localUser.role || null,
+        };
+      }
+      return null;
+    },
+  })
+);
 
 registerAdminRoutes(app, {
   useSupabase: USE_SUPABASE,
@@ -726,10 +900,17 @@ registerInstituteRoutes(app, {
 // ==========================================
 // Phase 5: Health, Readiness, Queue Status & Emergency Controls
 // ==========================================
-app.get("/api/health", (_req, res) => {
+function buildHealthPayload() {
   const mem = process.memoryUsage();
-  res.status(200).json({
-    status: "ok",
+  const redisState = distributedStore.getConnectionState();
+  const supabaseReady =
+    !USE_SUPABASE || (serverDb.hydratedFromSupabase && instituteStore.hydratedFromSupabase);
+  const redisReady = redisState !== "disconnected";
+  const ready = supabaseReady && redisReady;
+
+  return {
+    status: ready ? "ok" : "degraded",
+    ready,
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
     memoryMb: {
@@ -737,8 +918,25 @@ app.get("/api/health", (_req, res) => {
       heapUsed: Math.round(mem.heapUsed / (1024 * 1024)),
       heapTotal: Math.round(mem.heapTotal / (1024 * 1024))
     },
-    pid: process.pid
-  });
+    pid: process.pid,
+    services: {
+      redis: redisState,
+      supabaseEnabled: USE_SUPABASE,
+      serverDbHydrated: serverDb.hydratedFromSupabase,
+      instituteStoreHydrated: instituteStore.hydratedFromSupabase,
+      dedicatedEncryptionKeyConfigured: hasDedicatedEncryptionKey(),
+      sentryConfigured: isSentryEnabled()
+    }
+  };
+}
+
+app.get("/api/health", (_req, res) => {
+  res.status(200).json(buildHealthPayload());
+});
+
+app.get("/api/ready", (_req, res) => {
+  const payload = buildHealthPayload();
+  res.status(payload.ready ? 200 : 503).json(payload);
 });
 
 // Dynamic Browser Favicon Endpoint (Serves custom branding or vector SVG directly to browser)
@@ -876,8 +1074,32 @@ app.all("/api/*", (req, res) => {
 // ==========================================
 // Backend JSON Error Middleware for /api routes
 // ==========================================
-app.use((error: any, req: Request, res: Response, next: any) => {
-  console.error("[API_ERROR] Handled by global middleware:", error);
+app.use(async (error: any, req: Request, res: Response, next: any) => {
+  const reqId = (req as any)?.requestId || "-";
+  if (error?.type === "entity.too.large" || error?.status === 413) {
+    console.warn(`[API_413] reqId=${reqId} ${req.method} ${req.originalUrl || req.url}`);
+    return res.status(413).json({
+      success: false,
+      requestId: reqId,
+      error: "Request payload too large for this endpoint."
+    });
+  }
+  console.error(`[API_ERROR] reqId=${reqId} Handled by global middleware:`, error);
+
+  const computedStatus = Number(error?.status || 500);
+  if (computedStatus >= 500) {
+    captureServerException(error, {
+      requestId: reqId,
+      method: req.method,
+      path: req.originalUrl || req.url,
+      statusCode: computedStatus,
+    });
+    if (process.env.VERCEL) {
+      try {
+        await flushServerSentry(1000);
+      } catch (_) {}
+    }
+  }
 
   if (req.path.startsWith("/api/")) {
     const isEmergencyPaused = error.code === "AI_EMERGENCY_PAUSED";
