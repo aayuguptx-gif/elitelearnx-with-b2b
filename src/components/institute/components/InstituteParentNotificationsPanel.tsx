@@ -129,6 +129,7 @@ export default function InstituteParentNotificationsPanel({
   const [refreshingLogs, setRefreshingLogs] = useState(false);
 
   const [showByok, setShowByok] = useState(false);
+  const [waFieldsEditable, setWaFieldsEditable] = useState(false);
   const [previewEvent, setPreviewEvent] = useState<EventType>('daily_digest');
   const [previewChannel, setPreviewChannel] = useState<'email' | 'whatsapp' | 'both'>('email');
   const [previewEmail, setPreviewEmail] = useState('');
@@ -190,6 +191,32 @@ export default function InstituteParentNotificationsPanel({
       setFeedback({ kind: 'success', text: res?.message || 'Parent notification preferences saved.' });
     } catch (err: any) {
       setFeedback({ kind: 'error', text: err?.message || 'Could not save notification settings.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const nextSettings = { ...settings, enabled: nextEnabled };
+    setSettings(nextSettings);
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch(`/api/institute/${instituteId}/notifications/settings`, {
+        method: 'PUT',
+        body: JSON.stringify(nextSettings),
+      });
+      if (res?.settings) setSettings(res.settings);
+      if (res?.providers) setProviders(res.providers);
+      setFeedback({
+        kind: 'success',
+        text: nextEnabled
+          ? 'Parent notifications turned ON — automatic & event-based alerts are active.'
+          : 'Parent notifications turned OFF — all automatic & scheduled alerts are paused.',
+      });
+    } catch (err: any) {
+      setSettings(settings);
+      setFeedback({ kind: 'error', text: err?.message || 'Could not update parent notifications status.' });
     } finally {
       setSaving(false);
     }
@@ -323,16 +350,32 @@ export default function InstituteParentNotificationsPanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto">
-          <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-[#E5DACE] dark:border-[#363636] bg-[#FAF7F2] dark:bg-[#242424] cursor-pointer text-xs font-bold text-[#171613] dark:text-white">
-            <input
-              type="checkbox"
-              checked={settings.enabled}
-              onChange={e => setSettings(prev => ({ ...prev, enabled: e.target.checked }))}
-              className="w-4 h-4 accent-emerald-600 cursor-pointer"
-            />
-            <span>{settings.enabled ? 'Automation ON' : 'Automation OFF'}</span>
-          </label>
+        <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.enabled}
+            disabled={saving}
+            onClick={() => handleToggleEnabled(!settings.enabled)}
+            className={`inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition-all disabled:opacity-60 ${
+              settings.enabled
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                : 'bg-[#FAF7F2] dark:bg-[#242424] border-[#E5DACE] dark:border-[#363636] text-[#625F58] dark:text-[#A19D95]'
+            }`}
+          >
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                settings.enabled ? 'bg-emerald-600' : 'bg-[#CFC8BC] dark:bg-[#4A4A4A]'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                  settings.enabled ? 'translate-x-4.5' : 'translate-x-1'
+                }`}
+              />
+            </span>
+            <span>{settings.enabled ? 'Send Notifications: ON' : 'Send Notifications: OFF'}</span>
+          </button>
 
           <button
             type="button"
@@ -443,8 +486,25 @@ export default function InstituteParentNotificationsPanel({
         />
       </label>
 
+      {!settings.enabled && (
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 text-xs font-semibold flex items-center justify-between gap-2 flex-wrap">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>Parent notifications are currently OFF — automatic Daily, Absent, Test, and Monthly PDF alerts are paused.</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => handleToggleEnabled(true)}
+            disabled={saving}
+            className="px-3 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold cursor-pointer"
+          >
+            Turn ON Now
+          </button>
+        </div>
+      )}
+
       {/* 4 Notification Rule Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+      <div className={`grid grid-cols-1 lg:grid-cols-2 gap-3.5 transition-opacity ${settings.enabled ? '' : 'opacity-65'}`}>
         {/* Rule 1: Daily Digest */}
         <div className="p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#222222] border border-[#E5DACE] dark:border-[#323232] space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
@@ -717,6 +777,10 @@ export default function InstituteParentNotificationsPanel({
               <label className="block text-[10px] font-bold uppercase text-[#625F58] mb-1">Email Sender Name</label>
               <input
                 type="text"
+                name="email_sender_display_name"
+                autoComplete="off"
+                data-lpignore="true"
+                data-form-type="other"
                 value={settings.emailSenderName || ''}
                 onChange={e => setSettings(prev => ({ ...prev, emailSenderName: e.target.value }))}
                 placeholder="e.g., Allen Career Desk"
@@ -727,6 +791,10 @@ export default function InstituteParentNotificationsPanel({
               <label className="block text-[10px] font-bold uppercase text-[#625F58] mb-1">Reply-To Email</label>
               <input
                 type="email"
+                name="email_reply_to_custom"
+                autoComplete="off"
+                data-lpignore="true"
+                data-form-type="other"
                 value={settings.replyToEmail || ''}
                 onChange={e => setSettings(prev => ({ ...prev, replyToEmail: e.target.value }))}
                 placeholder="support@institute.com"
@@ -737,6 +805,13 @@ export default function InstituteParentNotificationsPanel({
               <label className="block text-[10px] font-bold uppercase text-[#625F58] mb-1">Meta Phone Number ID</label>
               <input
                 type="text"
+                name="wa_meta_phone_number_id"
+                autoComplete="off"
+                data-lpignore="true"
+                data-form-type="other"
+                readOnly={!waFieldsEditable}
+                onFocus={() => setWaFieldsEditable(true)}
+                onPointerDown={() => setWaFieldsEditable(true)}
                 value={settings.whatsappByok?.phoneNumberId || ''}
                 onChange={e =>
                   setSettings(prev => ({
@@ -752,6 +827,13 @@ export default function InstituteParentNotificationsPanel({
               <label className="block text-[10px] font-bold uppercase text-[#625F58] mb-1">Meta Permanent Access Token</label>
               <input
                 type="password"
+                name="wa_meta_access_token"
+                autoComplete="new-password"
+                data-lpignore="true"
+                data-form-type="other"
+                readOnly={!waFieldsEditable}
+                onFocus={() => setWaFieldsEditable(true)}
+                onPointerDown={() => setWaFieldsEditable(true)}
                 value={settings.whatsappByok?.accessToken || ''}
                 onChange={e =>
                   setSettings(prev => ({
@@ -767,6 +849,10 @@ export default function InstituteParentNotificationsPanel({
               <label className="block text-[10px] font-bold uppercase text-[#625F58] mb-1">Monthly PDF Template Name</label>
               <input
                 type="text"
+                name="wa_meta_monthly_template"
+                autoComplete="off"
+                data-lpignore="true"
+                data-form-type="other"
                 value={settings.whatsappByok?.monthlyPdfTemplateName || ''}
                 onChange={e =>
                   setSettings(prev => ({
@@ -782,6 +868,10 @@ export default function InstituteParentNotificationsPanel({
               <label className="block text-[10px] font-bold uppercase text-[#625F58] mb-1">Daily Digest Template Name</label>
               <input
                 type="text"
+                name="wa_meta_daily_template"
+                autoComplete="off"
+                data-lpignore="true"
+                data-form-type="other"
                 value={settings.whatsappByok?.dailyTemplateName || ''}
                 onChange={e =>
                   setSettings(prev => ({

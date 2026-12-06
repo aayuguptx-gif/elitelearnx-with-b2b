@@ -12,6 +12,7 @@ import {
   ClipboardList,
   BarChart3,
   Bell,
+  BellRing,
   Calendar,
   Wallet,
   Palette,
@@ -103,6 +104,7 @@ import InstituteTestMakerTab from './tabs/InstituteTestMakerTab';
 import InstituteBillingSettingsTabs from './tabs/InstituteBillingSettingsTabs';
 import InstituteAttendanceTab from './tabs/InstituteAttendanceTab';
 import InstituteClassroomTab from './tabs/InstituteClassroomTab';
+import InstituteParentNotificationsPanel from './components/InstituteParentNotificationsPanel';
 import InstituteRootModals from './InstituteRootModals';
 import { BreadcrumbBar, type BreadcrumbItem } from './BreadcrumbBar';
 import {
@@ -459,6 +461,9 @@ export default function InstitutePortalView({
   const [settingsDiscovery, setSettingsDiscovery] = useState('Google Search');
   const [settingsStudentPass, setSettingsStudentPass] = useState('');
   const [settingsTeacherPass, setSettingsTeacherPass] = useState('');
+  const [settingsEnableClassroom, setSettingsEnableClassroom] = useState(true);
+  const [settingsEnableAttendance, setSettingsEnableAttendance] = useState(true);
+  const [moduleToggleSaving, setModuleToggleSaving] = useState(false);
   const [settingsCurrentPass, setSettingsCurrentPass] = useState('');
   const [settingsNewPass, setSettingsNewPass] = useState('');
   const [settingsConfirmPass, setSettingsConfirmPass] = useState('');
@@ -721,6 +726,8 @@ export default function InstitutePortalView({
         }
         setSettingsStudentPass(dash.institute.defaultStudentPassword || 'Student@123');
         setSettingsTeacherPass(dash.institute.defaultTeacherPassword || 'Teacher@123');
+        setSettingsEnableClassroom(dash.institute.featureFlags?.enableClassroom !== false);
+        setSettingsEnableAttendance(dash.institute.featureFlags?.enableAttendance !== false);
 
         // Check if institute needs onboarding setup
         const isDirector = dash.effectiveRole === 'institute_admin' || !dash.effectiveRole;
@@ -931,6 +938,16 @@ export default function InstitutePortalView({
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    const attEnabled = activeInstitute?.featureFlags?.enableAttendance !== false;
+    const clsEnabled = activeInstitute?.featureFlags?.enableClassroom !== false;
+    if (activeTab === 'attendance' && !attEnabled) {
+      setActiveTabRaw('overview');
+    } else if (activeTab === 'classroom' && !clsEnabled) {
+      setActiveTabRaw('overview');
+    }
+  }, [activeTab, activeInstitute]);
 
   const contrastText = getContrastTextColor(themePrimary);
   const accessiblePrimaryLight = ensureAccessibleAccentColor(themePrimary, 'light');
@@ -2948,6 +2965,8 @@ export default function InstitutePortalView({
           discoverySource: settingsDiscovery,
           defaultStudentPassword: settingsStudentPass,
           defaultTeacherPassword: settingsTeacherPass,
+          enableClassroom: settingsEnableClassroom,
+          enableAttendance: settingsEnableAttendance,
           currentPassword: settingsCurrentPass,
           newPassword: settingsNewPass,
           confirmPassword: settingsConfirmPass
@@ -2962,6 +2981,59 @@ export default function InstitutePortalView({
       setErrorMsg(err.message || 'Failed to update institute settings.');
     } finally {
       setSettingsSaving(false);
+    }
+  };
+
+  const handleTogglePortalModule = async (
+    key: 'enableClassroom' | 'enableAttendance',
+    nextValue: boolean
+  ) => {
+    if (!selectedInstituteId || moduleToggleSaving) return;
+    if (key === 'enableClassroom') setSettingsEnableClassroom(nextValue);
+    else setSettingsEnableAttendance(nextValue);
+
+    setModuleToggleSaving(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch(`/api/institute/${selectedInstituteId}/settings`, {
+        method: 'POST',
+        body: JSON.stringify({ [key]: nextValue })
+      });
+      if (res?.institute) {
+        patchDashboardData(prev => ({
+          ...prev,
+          institute: res.institute
+        }));
+      } else {
+        patchDashboardData(prev => ({
+          ...prev,
+          institute: prev.institute
+            ? {
+                ...prev.institute,
+                featureFlags: {
+                  ...(prev.institute.featureFlags || {}),
+                  [key]: nextValue
+                }
+              }
+            : prev.institute
+        }));
+      }
+      const label = key === 'enableClassroom' ? 'Batch Classroom' : 'Attendance System';
+      notifySuccess(
+        nextValue
+          ? `${label} enabled across Admin, Teacher, and Student portals.`
+          : `${label} hidden from Admin, Teacher, and Student portals.`
+      );
+      if (!nextValue) {
+        if (key === 'enableClassroom' && activeTab === 'classroom') setActiveTabRaw('overview');
+        if (key === 'enableAttendance' && activeTab === 'attendance') setActiveTabRaw('overview');
+      }
+    } catch (err: any) {
+      if (key === 'enableClassroom') setSettingsEnableClassroom(!nextValue);
+      else setSettingsEnableAttendance(!nextValue);
+      setErrorMsg(err.message || 'Failed to update portal module setting.');
+    } finally {
+      setModuleToggleSaving(false);
     }
   };
 
@@ -3233,19 +3305,18 @@ export default function InstitutePortalView({
         method: 'POST',
         body: JSON.stringify({
           assignmentId: activeStudentMaterial.assignment.id,
-          personalNotes: studentPersonalNoteDraft,
-          completionStatus: 'completed'
+          personalNotes: studentPersonalNoteDraft
         })
       });
       notifySuccess('Your private study annotations were saved (isolated from teacher master content).');
+      const targetId = activeStudentMaterial.assignment.id;
       patchDashboardData((prev) => {
-        const targetId = activeStudentMaterial.assignment.id;
         const existing = prev.studentProgressSummary || [];
         const hasEntry = existing.some((p: any) => p.assignmentId === targetId);
         const nextSummary = hasEntry
           ? existing.map((p: any) =>
               p.assignmentId === targetId
-                ? { ...p, personalNotes: studentPersonalNoteDraft, completionStatus: 'completed' }
+                ? { ...p, personalNotes: studentPersonalNoteDraft }
                 : p
             )
           : [
@@ -3253,11 +3324,39 @@ export default function InstitutePortalView({
               {
                 assignmentId: targetId,
                 personalNotes: studentPersonalNoteDraft,
-                completionStatus: 'completed',
+                completionStatus: 'in_progress',
               },
             ];
         return { ...prev, studentProgressSummary: nextSummary };
       });
+      setStudentPortalData((prev: any) => {
+        if (!prev || !Array.isArray(prev.assignedMaterials)) return prev;
+        return {
+          ...prev,
+          assignedMaterials: prev.assignedMaterials.map((m: any) =>
+            m?.assignment?.id === targetId
+              ? {
+                  ...m,
+                  myProgress: {
+                    ...(m.myProgress || {}),
+                    personalNotes: studentPersonalNoteDraft
+                  }
+                }
+              : m
+          )
+        };
+      });
+      setActiveStudentMaterial((prev: any) =>
+        prev?.assignment?.id === targetId
+          ? {
+              ...prev,
+              myProgress: {
+                ...(prev.myProgress || {}),
+                personalNotes: studentPersonalNoteDraft
+              }
+            }
+          : prev
+      );
     } catch (err: any) {
       setErrorMsg(err.message);
     }
@@ -3650,6 +3749,10 @@ export default function InstitutePortalView({
     setSettingsStudentPass,
     settingsTeacherPass,
     setSettingsTeacherPass,
+    settingsEnableClassroom,
+    settingsEnableAttendance,
+    moduleToggleSaving,
+    handleTogglePortalModule,
     settingsCurrentPass,
     setSettingsCurrentPass,
     settingsNewPass,
@@ -3887,7 +3990,10 @@ export default function InstitutePortalView({
   // ==========================================================================
   // INSTITUTE ADMIN / TEACHER / PLATFORM ADMIN DASHBOARD (PARTS D–I, K–O)
   // ==========================================================================
-  const navItems: { id: InstituteTabId; label: string; icon: any; adminOnly?: boolean }[] = [
+  const isAttendanceEnabled = activeInstitute?.featureFlags?.enableAttendance !== false;
+  const isClassroomEnabled = activeInstitute?.featureFlags?.enableClassroom !== false;
+
+  const allNavItems: { id: InstituteTabId; label: string; icon: any; adminOnly?: boolean }[] = [
     { id: 'overview', label: 'Overview', icon: Building2 },
     { id: 'attendance', label: 'Attendance', icon: QrCode },
     { id: 'students', label: 'Students', icon: GraduationCap },
@@ -3899,10 +4005,17 @@ export default function InstitutePortalView({
     { id: 'test_maker', label: 'Test Maker', icon: ClipboardList },
     { id: 'reports', label: 'Test Results & Reports', icon: BarChart3 },
     { id: 'notices_timetable', label: 'Notices & Timetable', icon: Bell },
+    { id: 'parent_alerts', label: 'Parent Alerts', icon: BellRing, adminOnly: true },
     { id: 'wallet', label: 'Wallet & Billing', icon: Wallet, adminOnly: true },
     { id: 'branding', label: 'Institute Branding', icon: Palette, adminOnly: true },
     { id: 'settings', label: 'Settings', icon: Settings, adminOnly: true }
   ];
+
+  const navItems = allNavItems.filter(item => {
+    if (item.id === 'attendance' && !isAttendanceEnabled) return false;
+    if (item.id === 'classroom' && !isClassroomEnabled) return false;
+    return true;
+  });
 
   const currentNavItem = navItems.find(item => item.id === activeTab);
   const instituteDisplayName = activeInstitute?.branding?.instituteName || activeInstitute?.name || 'Institute';
@@ -4183,12 +4296,21 @@ export default function InstitutePortalView({
         )}
 
         <InstitutePeopleOverviewTabs ctx={portalCtx} />
-        <InstituteAttendanceTab ctx={portalCtx} />
-        <InstituteClassroomTab ctx={portalCtx} />
+        {isAttendanceEnabled && <InstituteAttendanceTab ctx={portalCtx} />}
+        {isClassroomEnabled && <InstituteClassroomTab ctx={portalCtx} />}
         <InstituteLibraryTab ctx={portalCtx} />
         <InstituteTestMakerTab ctx={portalCtx} />
         <InstituteOperationsTabs ctx={portalCtx} />
         <InstituteBillingSettingsTabs ctx={portalCtx} />
+        {activeTab === 'parent_alerts' && effectiveRole !== 'teacher' && selectedInstituteId && (
+          <div className="max-w-5xl">
+            <InstituteParentNotificationsPanel
+              instituteId={selectedInstituteId}
+              themePrimary={themePrimary}
+              apiFetch={apiFetch}
+            />
+          </div>
+        )}
       </main>
 
       {/* Detailed Solutions & Leaderboard Modal */}

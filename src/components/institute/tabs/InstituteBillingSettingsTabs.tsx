@@ -16,11 +16,12 @@ import {
   Loader2,
   Search,
   KeyRound,
-  CreditCard
+  CreditCard,
+  BookOpen,
+  QrCode
 } from 'lucide-react';
 import { hexToRgba } from '../../../utils/brandTheme';
 import { SETTINGS_GOAL_OPTIONS, SETTINGS_AI_TOOL_OPTIONS, type InstitutePortalContext } from '../portalTypes';
-import InstituteParentNotificationsPanel from '../components/InstituteParentNotificationsPanel';
 
 
 export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePortalContext }) {
@@ -76,6 +77,10 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
     setSettingsStudentPass,
     settingsTeacherPass,
     setSettingsTeacherPass,
+    settingsEnableClassroom,
+    settingsEnableAttendance,
+    moduleToggleSaving,
+    handleTogglePortalModule,
     settingsCurrentPass,
     setSettingsCurrentPass,
     settingsNewPass,
@@ -94,9 +99,10 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
     handleDeleteCurrentInstitute,
     handleWalletTopup,
     handleSaveBranding,
-    handleSaveSettings,
-    apiFetch
+    handleSaveSettings
   } = ctx;
+
+  const [pwdFieldsEditable, setPwdFieldsEditable] = React.useState(false);
 
   return (
     <>
@@ -482,9 +488,9 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
 
         {/* TAB 12: DEDICATED INSTITUTE SETTINGS & PROFILE */}
         {activeTab === 'settings' && (
-          <div className="space-y-6">
           <form
             onSubmit={handleSaveSettings}
+            autoComplete="off"
             className="p-6 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-6 text-xs max-w-3xl"
           >
             <div>
@@ -808,6 +814,89 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
               </div>
             </div>
 
+            {/* SECTION 3.5: PORTAL MODULES VISIBILITY (ADMIN, TEACHER & STUDENT PORTALS) */}
+            <div className="p-4 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#171613] dark:text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4" style={{ color: themePrimary }} />
+                  <span>Portal Modules Visibility</span>
+                </h3>
+                <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                  Decide which modules appear across Institute Admin, Teacher, and Student portals. Turning a module OFF hides it for everyone without deleting saved data.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3.5 rounded-xl bg-[#FFFFFF] dark:bg-[#1B1B1B] border border-[#E5DACE] dark:border-[#343434] flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div
+                      className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
+                      style={{ backgroundColor: hexToRgba(themePrimary, 0.12) }}
+                    >
+                      <QrCode className="w-4 h-4" style={{ color: themePrimary }} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#171613] dark:text-white">Attendance System</div>
+                      <p className="text-[10px] text-[#625F58] dark:text-[#A19D95] leading-snug mt-0.5">
+                        Live QR + Face + GPS marking, Attendance tab, and Student Attendance Calendar.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settingsEnableAttendance !== false}
+                    disabled={moduleToggleSaving}
+                    onClick={() => handleTogglePortalModule('enableAttendance', !(settingsEnableAttendance !== false))}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full cursor-pointer transition-colors disabled:opacity-50 ${
+                      settingsEnableAttendance !== false ? 'bg-emerald-600' : 'bg-[#CFC8BC] dark:bg-[#4A4A4A]'
+                    }`}
+                    title={settingsEnableAttendance !== false ? 'Click to hide Attendance System' : 'Click to enable Attendance System'}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                        settingsEnableAttendance !== false ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#FFFFFF] dark:bg-[#1B1B1B] border border-[#E5DACE] dark:border-[#343434] flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div
+                      className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
+                      style={{ backgroundColor: hexToRgba(themePrimary, 0.12) }}
+                    >
+                      <BookOpen className="w-4 h-4" style={{ color: themePrimary }} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#171613] dark:text-white">Batch Classroom</div>
+                      <p className="text-[10px] text-[#625F58] dark:text-[#A19D95] leading-snug mt-0.5">
+                        Subject-wise files, classroom assignments, doubt comments, and Student Classroom card.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settingsEnableClassroom !== false}
+                    disabled={moduleToggleSaving}
+                    onClick={() => handleTogglePortalModule('enableClassroom', !(settingsEnableClassroom !== false))}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full cursor-pointer transition-colors disabled:opacity-50 ${
+                      settingsEnableClassroom !== false ? 'bg-emerald-600' : 'bg-[#CFC8BC] dark:bg-[#4A4A4A]'
+                    }`}
+                    title={settingsEnableClassroom !== false ? 'Click to hide Batch Classroom' : 'Click to enable Batch Classroom'}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                        settingsEnableClassroom !== false ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {/* SECTION 4: CHANGE DIRECTOR / ADMIN PASSWORD */}
             <div className="p-4 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3">
               <div>
@@ -827,6 +916,13 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
                   </label>
                   <input
                     type="password"
+                    name="director_current_pwd_manual"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    readOnly={!pwdFieldsEditable}
+                    onFocus={() => setPwdFieldsEditable(true)}
+                    onPointerDown={() => setPwdFieldsEditable(true)}
                     value={settingsCurrentPass}
                     onChange={e => setSettingsCurrentPass(e.target.value)}
                     placeholder="Current password"
@@ -839,6 +935,13 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
                   </label>
                   <input
                     type="password"
+                    name="director_new_pwd_manual"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    readOnly={!pwdFieldsEditable}
+                    onFocus={() => setPwdFieldsEditable(true)}
+                    onPointerDown={() => setPwdFieldsEditable(true)}
                     value={settingsNewPass}
                     onChange={e => setSettingsNewPass(e.target.value)}
                     placeholder="At least 6 characters"
@@ -852,6 +955,13 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
                   </label>
                   <input
                     type="password"
+                    name="director_confirm_pwd_manual"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    readOnly={!pwdFieldsEditable}
+                    onFocus={() => setPwdFieldsEditable(true)}
+                    onPointerDown={() => setPwdFieldsEditable(true)}
                     value={settingsConfirmPass}
                     onChange={e => setSettingsConfirmPass(e.target.value)}
                     placeholder="Re-enter new password"
@@ -901,17 +1011,6 @@ export default function InstituteBillingSettingsTabs({ ctx }: { ctx: InstitutePo
               </div>
             )}
           </form>
-
-          {effectiveRole !== 'teacher' && selectedInstituteId && (
-            <div className="max-w-5xl">
-              <InstituteParentNotificationsPanel
-                instituteId={selectedInstituteId}
-                themePrimary={themePrimary}
-                apiFetch={apiFetch}
-              />
-            </div>
-          )}
-          </div>
         )}
     </>
   );

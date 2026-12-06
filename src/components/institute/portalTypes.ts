@@ -10,6 +10,7 @@ export type InstituteTabId =
   | 'test_maker'
   | 'reports'
   | 'notices_timetable'
+  | 'parent_alerts'
   | 'wallet'
   | 'branding'
   | 'settings';

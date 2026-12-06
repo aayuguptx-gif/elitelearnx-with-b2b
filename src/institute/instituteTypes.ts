@@ -112,6 +112,8 @@ export interface InstituteFeatureFlags {
   enableMasterQuiz?: boolean;
   enableMindMaps?: boolean;
   enableFlashcards?: boolean;
+  enableClassroom?: boolean;
+  enableAttendance?: boolean;
   removeWatermark?: boolean;
   parentNotifications?: ParentNotificationSettings;
 }

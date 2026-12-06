@@ -16,9 +16,9 @@ import {
   RotateCcw,
   ExternalLink,
   BookOpen,
-  ChevronUp,
-  ChevronDown,
   Check,
+  ChevronDown,
+  ChevronRight,
   Folder as FolderIcon,
   FolderOpen,
   Search,
@@ -31,17 +31,31 @@ import {
   Maximize,
   QrCode,
   Camera,
-  MapPin,
-  FileBarChart2
+  FileBarChart2,
+  LayoutDashboard,
+  Menu,
+  X,
+  ArrowRight,
+  FolderKanban
 } from 'lucide-react';
 import MindMapViewer from '../../MindMapViewer';
 import ThemeToggle from '../../ThemeToggle';
 import { isBrowserFullscreen, exitBrowserFullscreen, requestBrowserFullscreen } from '../../../utils/fullscreenManager';
+import { hexToRgba } from '../../../utils/brandTheme';
 import { type InstitutePortalContext } from '../portalTypes';
 import InstituteAttendanceStudentModal from '../InstituteAttendanceStudentModal';
 import StudentCalendarAttendancePanel from '../components/StudentCalendarAttendancePanel';
 import StudentMyReportsModal from '../components/StudentMyReportsModal';
 import StudentClassroomPanel from '../components/StudentClassroomPanel';
+
+type StudentNavTab =
+  | 'overview'
+  | 'attendance'
+  | 'classroom'
+  | 'materials'
+  | 'exams'
+  | 'reports'
+  | 'schedule';
 
 
 export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePortalContext }) {
@@ -115,11 +129,27 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
     handleSaveStudentPersonalNotes
   } = ctx;
 
+  const isAttendanceEnabled =
+    (studentPortalData?.institute?.featureFlags ?? activeInstitute?.featureFlags)?.enableAttendance !== false;
+  const isClassroomEnabled =
+    (studentPortalData?.institute?.featureFlags ?? activeInstitute?.featureFlags)?.enableClassroom !== false;
+
   const [showAttendanceModal, setShowAttendanceModal] = React.useState<boolean>(false);
-  const [showMyReportsModal, setShowMyReportsModal] = React.useState<boolean>(false);
-  const [myReportsInitialTab, setMyReportsInitialTab] = React.useState<'tests' | 'monthly'>('tests');
   const [todayAttendanceRecord, setTodayAttendanceRecord] = React.useState<any>(null);
   const [attendanceRefreshKey, setAttendanceRefreshKey] = React.useState<number>(0);
+  const [studentTab, setStudentTab] = React.useState<StudentNavTab>('overview');
+  const [mobileMenuOpen, setMobileMenuOpen] = React.useState<boolean>(false);
+  const [reportsSubTab, setReportsSubTab] = React.useState<'tests' | 'monthly'>('tests');
+  const [examFilter, setExamFilter] = React.useState<'all' | 'upcoming' | 'completed'>('all');
+  const [timetableDayFilter, setTimetableDayFilter] = React.useState<string>('all');
+
+  React.useEffect(() => {
+    if (studentTab === 'attendance' && !isAttendanceEnabled) {
+      setStudentTab('overview');
+    } else if (studentTab === 'classroom' && !isClassroomEnabled) {
+      setStudentTab('overview');
+    }
+  }, [studentTab, isAttendanceEnabled, isClassroomEnabled]);
 
   // Portal Usage Telemetry Heartbeat for Student CRM (last login & avg daily usage time)
   React.useEffect(() => {
@@ -287,317 +317,1315 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
       filteredFolderGroups.length > 0 &&
       filteredFolderGroups.every(g => isFolderOpen(g.folderId));
 
+    const member = studentPortalData.member || {};
+    const enrolledBatches = (studentPortalData.batches || []).filter(
+      (b: any) => Array.isArray(member.batchIds) && member.batchIds.includes(b.id)
+    );
+    const allExams = studentPortalData.exams || [];
+    const completedExamsCount = allExams.filter(
+      (e: any) => e.myAttempt?.status === 'submitted' || e.myAttempt?.status === 'auto_submitted'
+    ).length;
+    const completedMaterialsCount = materials.filter(
+      (m: any) => m.myProgress?.completionStatus === 'completed'
+    ).length;
+    const allNotices = studentPortalData.notices || [];
+    const pinnedNoticesCount = allNotices.filter((n: any) => Boolean(n.isPinned)).length;
+    const allTimetable = studentPortalData.timetable || [];
+    const todayWeekday = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+    const todayClasses = allTimetable.filter(
+      (t: any) => String(t.dayOfWeek || '').trim().toLowerCase() === todayWeekday.toLowerCase()
+    );
+    const currentHour = new Date().getHours();
+    const greeting =
+      currentHour < 12 ? 'Good morning' : currentHour < 17 ? 'Good afternoon' : 'Good evening';
+
+    const openTab = (tab: StudentNavTab) => {
+      setStudentTab(tab);
+      setMobileMenuOpen(false);
+    };
+
+    const openReportsTab = (subTab: 'tests' | 'monthly') => {
+      setReportsSubTab(subTab);
+      setStudentTab('reports');
+      setMobileMenuOpen(false);
+    };
+
+    const openMaterialItem = (item: any) => {
+      setActiveStudentMaterial(item);
+      setStudentViewerSubTab('notes');
+      setStudentPersonalNoteDraft(item.myProgress?.personalNotes || '');
+      setStudentPracticeAnswers({});
+      setStudentPracticeSubmitted(null);
+      setStudentTab('materials');
+      setMobileMenuOpen(false);
+    };
+
+    const studentNavItems: Array<{
+      id: StudentNavTab;
+      label: string;
+      subtitle: string;
+      icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
+      badge?: string | number;
+      badgeHighlight?: boolean;
+    }> = [
+      {
+        id: 'overview',
+        label: 'Overview',
+        subtitle: 'Your daily academic snapshot',
+        icon: LayoutDashboard
+      },
+      ...(isAttendanceEnabled
+        ? [
+            {
+              id: 'attendance' as StudentNavTab,
+              label: 'Attendance',
+              subtitle: 'Live QR + Face + GPS check-in & monthly log',
+              icon: QrCode
+            }
+          ]
+        : []),
+      ...(isClassroomEnabled
+        ? [
+            {
+              id: 'classroom' as StudentNavTab,
+              label: 'Classroom',
+              subtitle: 'Subject files, assignments & doubt discussions',
+              icon: BookOpen
+            }
+          ]
+        : []),
+      {
+        id: 'materials',
+        label: 'Study Material',
+        subtitle: 'Assigned notes, mind maps, quizzes & flashcards',
+        icon: FolderKanban,
+        badge: materials.length > 0 ? materials.length : undefined
+      },
+      {
+        id: 'exams',
+        label: 'Tests & Exams',
+        subtitle: 'Join live exams, view schedule & solutions',
+        icon: ClipboardList,
+        badge:
+          liveEntryExams.length > 0
+            ? `${liveEntryExams.length} LIVE`
+            : allExams.length > 0
+              ? allExams.length
+              : undefined,
+        badgeHighlight: liveEntryExams.length > 0
+      },
+      {
+        id: 'reports',
+        label: 'Reports & PDF',
+        subtitle: 'Saved scorecards & monthly performance PDF',
+        icon: FileBarChart2,
+        badge: Number(studentPortalData?.myReportsCount || 0) > 0 ? studentPortalData.myReportsCount : undefined
+      },
+      {
+        id: 'schedule',
+        label: 'Notices & Schedule',
+        subtitle: 'Institute announcements & weekly class schedule',
+        icon: Bell,
+        badge:
+          pinnedNoticesCount > 0
+            ? pinnedNoticesCount
+            : allNotices.length > 0
+              ? allNotices.length
+              : undefined
+      }
+    ];
+
+    const currentNavItem =
+      studentNavItems.find(item => item.id === studentTab) || studentNavItems[0];
+    const hasPersonalTools = Boolean(
+      onOpenGamification ||
+        onOpenWeakTopics ||
+        onOpenRevision ||
+        dashboardData.effectiveRole !== 'institute_student'
+    );
+
+    const studentInitials = String(member.name || 'Student')
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part: string) => part[0]?.toUpperCase() || '')
+      .join('') || 'S';
+
+    const todayCompactDate = new Date().toLocaleDateString('en-US', {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric'
+    });
+
+    const materialsPct =
+      materials.length > 0 ? Math.round((completedMaterialsCount / materials.length) * 100) : 0;
+    const examsPct =
+      allExams.length > 0 ? Math.round((completedExamsCount / allExams.length) * 100) : 0;
+
     return (
       <div
         style={instituteScopeStyles}
-        className="institute-mode-scope min-h-screen bg-[#FCF8F5] dark:bg-[#121212] text-[#171613] dark:text-[#F3F1EC] flex flex-col overflow-x-hidden w-full max-w-full"
+        className="institute-mode-scope min-h-screen bg-[#F8F6F2] dark:bg-[#111111] text-[#171613] dark:text-[#F3F1EC] flex flex-col md:flex-row w-full max-w-full overflow-x-clip"
       >
         <style dangerouslySetInnerHTML={{ __html: scopedThemeCss }} />
-        {/* Scoped Institute Branded Header */}
-        <header
-          className="sticky top-0 z-30 min-h-[56px] sm:h-16 bg-[#F7F2E9] dark:bg-[#1A1A1A] border-b border-[#E5DACE] dark:border-[#2E2E2E] px-3 sm:px-8 py-2 sm:py-0 flex items-center justify-between gap-2"
-          style={{ borderBottomColor: `${themePrimary}40` }}
+
+        {/* Mobile Drawer Backdrop */}
+        {mobileMenuOpen && (
+          <div
+            className="fixed inset-0 z-40 bg-black/45 backdrop-blur-xs md:hidden"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+        )}
+
+        {/* Left Navigation Sidebar / Mobile Slide-Over Drawer */}
+        <aside
+          className={`fixed inset-y-0 left-0 z-50 h-screen w-72 md:w-64 bg-white dark:bg-[#161616] border-r border-[#EAE4DA] dark:border-[#262626] flex flex-col transition-transform duration-200 ease-in-out ${
+            mobileMenuOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full md:translate-x-0'
+          }`}
         >
-          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
-            {activeInstitute?.branding?.logoUrl ? (
-              <img src={activeInstitute.branding.logoUrl}
-                alt={activeInstitute.name}
-                className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl object-contain border border-[#E5DACE] dark:border-[#3E3E3E] bg-white dark:bg-[#252525] shrink-0"
-              loading="lazy" decoding="async" />
-            ) : (
-              <div
-                className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl flex items-center justify-center text-white font-bold text-sm shrink-0"
-                style={{ backgroundColor: themePrimary }}
+          <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-4 space-y-5">
+            {/* Brand Header */}
+            <div className="flex items-center justify-between gap-2 px-1">
+              <button
+                type="button"
+                onClick={() => openTab('overview')}
+                className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group"
+                title="Go to Dashboard Overview"
               >
-                {activeInstitute?.name?.[0] || 'I'}
+                {activeInstitute?.branding?.logoUrl ? (
+                  <img
+                    src={activeInstitute.branding.logoUrl}
+                    alt={activeInstitute.name}
+                    className="h-9 w-9 rounded-xl object-contain border border-[#EAE4DA] dark:border-[#333333] bg-[#F8F6F2] dark:bg-[#222222] shrink-0"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                ) : (
+                  <div
+                    className="h-9 w-9 rounded-xl flex items-center justify-center text-white font-bold text-sm shrink-0 shadow-xs"
+                    style={{ backgroundColor: themePrimary }}
+                  >
+                    {activeInstitute?.name?.[0] || 'I'}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-[13px] font-bold text-[#171613] dark:text-white truncate">
+                    {activeInstitute?.branding?.instituteName || activeInstitute?.name}
+                  </p>
+                  <p
+                    className="text-[10px] font-semibold uppercase tracking-wider truncate"
+                    style={{ color: themePrimary }}
+                  >
+                    Student Portal
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation menu"
+                className="p-1.5 rounded-lg text-[#625F58] dark:text-[#A19D95] hover:bg-[#F3EFE8] dark:hover:bg-[#242424] md:hidden cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Compact Student Identity Card */}
+            <div className="p-3 rounded-xl bg-[#FAF8F4] dark:bg-[#1E1E1E] border border-[#EAE4DA] dark:border-[#2A2A2A] space-y-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className="h-9 w-9 rounded-full flex items-center justify-center text-xs font-extrabold shrink-0"
+                  style={{
+                    backgroundColor: hexToRgba(themePrimary, 0.12),
+                    color: themePrimary
+                  }}
+                >
+                  {studentInitials}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-bold text-[#171613] dark:text-white truncate capitalize">
+                    {member.name || 'Student'}
+                  </p>
+                  <p className="text-[10px] font-mono text-[#7C766C] dark:text-[#9A948A] truncate">
+                    {member.loginId || 'Student ID'}
+                  </p>
+                </div>
+              </div>
+
+              {enrolledBatches.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {enrolledBatches.slice(0, 2).map((b: any) => (
+                    <span
+                      key={b.id}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide truncate max-w-[118px] bg-white dark:bg-[#252525] border border-[#EAE4DA] dark:border-[#333333] text-[#4A4740] dark:text-[#D5D1C8]"
+                    >
+                      {b.name}
+                    </span>
+                  ))}
+                  {enrolledBatches.length > 2 && (
+                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-[#EFECE5] dark:bg-[#2A2A2A] text-[#625F58] dark:text-[#A19D95]">
+                      +{enrolledBatches.length - 2}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-[#EAE4DA] dark:border-[#2A2A2A] flex items-center justify-between text-[10px] text-[#7C766C] dark:text-[#9A948A]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  <span>Status</span>
+                </span>
+                <span className="font-semibold text-[#171613] dark:text-[#E8E4DD]">
+                  {member.planExpiryDate
+                    ? new Date(member.planExpiryDate).toLocaleDateString()
+                    : 'Active'}
+                </span>
+              </div>
+            </div>
+
+            {/* Primary Navigation */}
+            <div className="space-y-1.5">
+              <p className="px-2.5 text-[10px] font-bold uppercase tracking-wider text-[#9A9387] dark:text-[#78736B]">
+                Workspace
+              </p>
+              <nav className="space-y-0.5">
+                {studentNavItems.map(item => {
+                  const Icon = item.icon;
+                  const active = studentTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => openTab(item.id)}
+                      style={
+                        active
+                          ? {
+                              backgroundColor: hexToRgba(themePrimary, 0.09),
+                              color: themePrimary
+                            }
+                          : undefined
+                      }
+                      className={`relative w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs transition-colors cursor-pointer ${
+                        active
+                          ? 'font-bold'
+                          : 'font-medium text-[#5E5A52] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F5F2EC] dark:hover:bg-[#222222]'
+                      }`}
+                    >
+                      {active && (
+                        <span
+                          className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full"
+                          style={{ backgroundColor: themePrimary }}
+                        />
+                      )}
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon
+                          className="h-4 w-4 shrink-0"
+                          style={active ? { color: themePrimary } : undefined}
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {item.badge !== undefined && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold leading-none tabular-nums shrink-0 ${
+                            item.badgeHighlight
+                              ? 'bg-emerald-500 text-white animate-pulse'
+                              : active
+                                ? 'bg-white dark:bg-[#161616] text-[#171613] dark:text-white border border-[#EAE4DA] dark:border-[#333333]'
+                                : 'bg-[#F2EFE9] dark:bg-[#262626] text-[#625F58] dark:text-[#A19D95]'
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            {/* Study Tools */}
+            {hasPersonalTools && (
+              <div className="space-y-1.5 pt-3 border-t border-[#EAE4DA] dark:border-[#262626]">
+                <p className="px-2.5 text-[10px] font-bold uppercase tracking-wider text-[#9A9387] dark:text-[#78736B]">
+                  Personal Tools
+                </p>
+                <div className="space-y-0.5">
+                  {onOpenGamification && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        onOpenGamification();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#5E5A52] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F5F2EC] dark:hover:bg-[#222222] cursor-pointer transition-colors"
+                    >
+                      <Award className="h-4 w-4 shrink-0" style={{ color: themePrimary }} />
+                      <span>XP & Streak</span>
+                    </button>
+                  )}
+                  {onOpenWeakTopics && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        onOpenWeakTopics();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#5E5A52] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F5F2EC] dark:hover:bg-[#222222] cursor-pointer transition-colors"
+                    >
+                      <Target className="h-4 w-4 shrink-0" style={{ color: themePrimary }} />
+                      <span>Weak Points</span>
+                    </button>
+                  )}
+                  {onOpenRevision && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        onOpenRevision();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#5E5A52] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F5F2EC] dark:hover:bg-[#222222] cursor-pointer transition-colors"
+                    >
+                      <RotateCcw className="h-4 w-4 shrink-0" style={{ color: themePrimary }} />
+                      <span>Revision</span>
+                    </button>
+                  )}
+                  {dashboardData.effectiveRole !== 'institute_student' && onNavigateHome && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        onNavigateHome();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#5E5A52] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white hover:bg-[#F5F2EC] dark:hover:bg-[#222222] cursor-pointer transition-colors"
+                    >
+                      <ExternalLink className="h-4 w-4 shrink-0" />
+                      <span>Personal Workspace</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
-            <div className="min-w-0">
-              <h1 className="text-sm sm:text-base font-bold text-[#171613] dark:text-white leading-tight truncate">
-                {activeInstitute?.branding?.instituteName || activeInstitute?.name}
-              </h1>
-              <p className="text-[10px] text-[#625F58] dark:text-[#A19D95] font-mono truncate">
-                Student ID: {studentPortalData.member?.loginId} • Plan valid till{' '}
-                {studentPortalData.member?.planExpiryDate
-                  ? new Date(studentPortalData.member.planExpiryDate).toLocaleDateString()
-                  : 'Active'}
-              </p>
-            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                setMyReportsInitialTab('tests');
-                setShowMyReportsModal(true);
-              }}
-              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#F4EEFF] dark:bg-[#7C4DEF]/20 border border-[#D4C3FA] dark:border-[#7C4DEF]/40 text-xs font-bold text-[#6337D6] dark:text-[#C3B1FF] flex items-center gap-1.5 cursor-pointer hover:bg-[#E9DFFF] transition-colors"
-              title="View all your saved test reports & scorecards"
-            >
-              <ClipboardList className="h-3.5 w-3.5 text-[#7C4DEF] dark:text-[#C3B1FF]" />
-              <span>My Reports</span>
-              {Number(studentPortalData?.myReportsCount || 0) > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full bg-[#7C4DEF] text-white text-[10px] font-extrabold leading-tight">
-                  {studentPortalData.myReportsCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMyReportsInitialTab('monthly');
-                setShowMyReportsModal(true);
-              }}
-              className="px-2.5 sm:px-3 py-1.5 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs transition-opacity hover:opacity-90"
-              style={{ backgroundColor: themePrimary }}
-              title="View & Download Branded Monthly Report PDF"
-            >
-              <FileBarChart2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Monthly Report</span>
-              <span className="sm:hidden">Monthly</span>
-            </button>
-            {onOpenGamification && (
-              <button
-                type="button"
-                onClick={onOpenGamification}
-                className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
-                title="XP & Streak"
-              >
-                <Award className="h-3.5 w-3.5 text-[#7C4DEF]" />
-                <span className="hidden sm:inline">XP & Streak</span>
-                <span className="sm:hidden">XP</span>
-              </button>
-            )}
-            {onOpenWeakTopics && (
-              <button
-                type="button"
-                onClick={onOpenWeakTopics}
-                className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
-                title="Weak Points"
-              >
-                <Target className="h-3.5 w-3.5 text-[#7C4DEF]" />
-                <span className="hidden sm:inline">Weak Points</span>
-              </button>
-            )}
-            {onOpenRevision && (
-              <button
-                type="button"
-                onClick={onOpenRevision}
-                className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-[#FFFFFF] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs font-semibold text-[#171613] dark:text-white flex items-center gap-1.5 cursor-pointer hover:border-[#7C4DEF]"
-                title="Revision"
-              >
-                <RotateCcw className="h-3.5 w-3.5 text-[#7C4DEF]" />
-                <span className="hidden sm:inline">Revision</span>
-              </button>
-            )}
-            {dashboardData.effectiveRole !== 'institute_student' && (
-              <button
-                type="button"
-                onClick={onNavigateHome}
-                className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#F0EFEC] dark:bg-[#252525] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-[#171613] dark:text-white text-xs font-semibold cursor-pointer"
-                title="Return to Individual Student Workspace"
-              >
-                <span className="hidden sm:inline">Workspace Home</span>
-                <span className="sm:hidden">Home</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setShowAttendanceModal(true)}
-              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm hover:opacity-95 transition-opacity"
-              title="Mark Live Class Attendance"
-            >
-              <Camera className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Mark Attendance</span>
-              <span className="sm:hidden">Attend</span>
-            </button>
-            <ThemeToggle variant="icon-only" />
+          {/* Pinned Sidebar Footer */}
+          <div className="shrink-0 px-3.5 py-3 border-t border-[#EAE4DA] dark:border-[#262626] bg-white dark:bg-[#161616] space-y-1.5">
+            <ThemeToggle variant="menu-item" />
             <button
               type="button"
               onClick={handleInstituteLogout}
-              aria-label="Logout"
-              className="p-2 sm:px-3 sm:py-1.5 rounded-xl bg-[#FBE8E6] dark:bg-rose-950/40 text-[#B42318] dark:text-rose-300 hover:bg-[#F9D8D5] dark:hover:bg-rose-900/50 text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+              className="w-full py-2 px-3 rounded-xl bg-transparent hover:bg-[#FBE8E6] dark:hover:bg-rose-950/40 text-[#625F58] hover:text-[#B42318] dark:text-[#A19D95] dark:hover:text-rose-300 font-semibold text-xs cursor-pointer transition-colors flex items-center justify-center gap-1.5"
               title="Log out of Institute Portal"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Logout</span>
+              <span>Logout</span>
             </button>
           </div>
-        </header>
+        </aside>
 
-        <div className="max-w-6xl w-full mx-auto p-3 sm:p-8 space-y-4 sm:space-y-6">
-          {errorMsg && (
-            <div className="p-3.5 rounded-xl bg-[#FBE8E6] text-[#B42318] text-xs flex items-center justify-between">
-              <span className="flex items-center gap-2">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                {errorMsg}
-              </span>
-              <button onClick={() => setErrorMsg('')} className="underline text-[11px]">
-                Dismiss
-              </button>
-            </div>
-          )}
-
-          {successMsg && (
-            <div className="p-3.5 rounded-xl bg-[#DCEDE2] text-[#065F46] text-xs flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>{successMsg}</span>
-            </div>
-          )}
-
-          {/* LIVE CLASS ATTENDANCE CARD */}
-          <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-indigo-500/5 dark:from-indigo-950/40 dark:via-purple-950/30 dark:to-slate-900 border border-indigo-200 dark:border-indigo-800/60 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3.5 sm:gap-4 shadow-sm">
-            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-500/25">
-                <QrCode className="w-5 h-5" />
-              </div>
-              <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-tight">
-                    Live Anti-Proxy Attendance
-                  </h3>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap">
-                    Live QR + Face + GPS
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Scan the live dynamic QR code on the teacher screen to verify presence and earn +15 XP.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAttendanceModal(true)}
-              className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shrink-0 flex items-center gap-2 shadow-md shadow-indigo-600/20 transition-all cursor-pointer"
-            >
-              <Camera className="w-4 h-4" />
-              Mark Attendance Now
-            </button>
-          </div>
-
-          {/* STUDENT ATTENDANCE CALENDAR + SUBJECT/DATE ATTENDANCE REPORT */}
-          <StudentCalendarAttendancePanel
-            instituteId={selectedInstituteId}
-            refreshKey={attendanceRefreshKey}
-            themePrimary={themePrimary}
-            onOpenAttendanceModal={() => setShowAttendanceModal(true)}
-          />
-
-          {/* LIVE EXAM START POPUP BANNER (10-MINUTE ENTRY WINDOW) */}
-          {liveEntryExams.length > 0 && !activeExamSession && (
-            <div
-              className="rounded-2xl p-5 text-white shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
-              style={{ backgroundColor: themePrimary }}
-            >
-              <div className="space-y-1">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-white/20">
-                  <Clock className="h-3 w-3" /> Live Exam Entry Window Open (First 10 Mins Only)
-                </span>
-                <h2 className="text-lg font-bold">{liveEntryExams[0].title}</h2>
-                <p className="text-xs text-white/90">
-                  {liveEntryExams[0].questionCount} MCQs • Duration: {liveEntryExams[0].durationMinutes} mins • Entry closes at{' '}
-                  {new Date(liveEntryExams[0].entryWindowClosesAt).toLocaleTimeString()}
-                </p>
-              </div>
+        {/* Main Right Workspace Column */}
+        <div className="flex-1 min-w-0 md:pl-64 flex flex-col min-h-screen">
+          {/* Compact Contextual Sticky Top Header */}
+          <header className="sticky top-0 z-30 h-14 sm:h-16 bg-[#F8F6F2]/90 dark:bg-[#111111]/90 backdrop-blur-md border-b border-[#EAE4DA] dark:border-[#242424] px-4 sm:px-8 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
-                onClick={() => handleStudentStartExam(liveEntryExams[0])}
-                className="px-5 py-2.5 rounded-xl bg-white dark:bg-[#2A2A2A] text-[#171613] dark:text-white font-bold text-xs cursor-pointer hover:bg-[#F7F2E9] dark:hover:bg-[#333333] shrink-0"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open navigation menu"
+                className="p-2 -ml-1 rounded-xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#2A2A2A] text-[#171613] dark:text-white md:hidden cursor-pointer shrink-0"
               >
-                Enter Exam Hall Now →
+                <Menu className="h-4 w-4" />
               </button>
+              <div className="min-w-0">
+                <h1 className="text-sm sm:text-base font-bold text-[#171613] dark:text-white truncate tracking-tight">
+                  {currentNavItem.label}
+                </h1>
+                <p className="hidden sm:block text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                  {currentNavItem.subtitle}
+                </p>
+              </div>
             </div>
-          )}
 
-          {/* WAITING LOBBY (SCHEDULED TEST) */}
-          {activeLobbySession && !activeExamSession && (
-            <div className="bg-[#FFFFFF] dark:bg-[#1E1E1E] border-2 border-[#7C4DEF] rounded-3xl p-6 sm:p-8 shadow-sm space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5DACE] pb-4">
-                <div className="flex items-center gap-3">
-                  <div className="p-3 rounded-2xl bg-[#E9DFFF] text-[#7C4DEF]">
-                    <Clock className="h-6 w-6" />
-                  </div>
-                  <div>
-                    <span className="text-[10px] font-mono uppercase font-bold text-[#7C4DEF]">
-                      Scheduled Exam Waiting Lobby
-                    </span>
-                    <h2 className="text-xl font-bold text-[#171613] dark:text-white">{activeLobbySession.title}</h2>
-                    <p className="text-xs text-[#625F58]">
-                      {activeLobbySession.subject}{' '}
-                      {activeLobbySession.topic ? `• ${activeLobbySession.topic}` : ''}
-                    </p>
-                  </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="hidden lg:inline-flex items-center px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#2A2A2A] text-[11px] font-medium text-[#625F58] dark:text-[#A19D95]">
+                {todayCompactDate}
+              </span>
+              <button
+                type="button"
+                onClick={() => openReportsTab('monthly')}
+                className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#2E2E2E] hover:bg-[#FAF8F4] dark:hover:bg-[#242424] text-[#171613] dark:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                title="View & Download Monthly Report PDF"
+              >
+                <FileBarChart2 className="h-3.5 w-3.5" style={{ color: themePrimary }} />
+                <span className="hidden sm:inline">Monthly PDF</span>
+                <span className="sm:hidden">PDF</span>
+              </button>
+              {isAttendanceEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setShowAttendanceModal(true)}
+                  className="px-3.5 py-1.5 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs hover:opacity-92 transition-opacity"
+                  style={{ backgroundColor: themePrimary }}
+                  title="Mark Live Class Attendance"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Mark Attendance</span>
+                  <span className="sm:hidden">Attend</span>
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* Main Scrollable Content */}
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 md:pb-12 max-w-6xl w-full mx-auto space-y-5">
+            {errorMsg && (
+              <div className="p-3.5 rounded-xl bg-[#FBE8E6] dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[#B42318] dark:text-rose-300 text-xs flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  {errorMsg}
+                </span>
+                <button onClick={() => setErrorMsg('')} className="underline text-[11px] shrink-0 cursor-pointer">
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {successMsg && (
+              <div className="p-3.5 rounded-xl bg-[#DCEDE2] dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[#065F46] dark:text-emerald-300 text-xs flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{successMsg}</span>
+              </div>
+            )}
+
+            {/* LIVE EXAM START POPUP BANNER (10-MINUTE ENTRY WINDOW) - Pinned across tabs */}
+            {liveEntryExams.length > 0 && !activeExamSession && (
+              <div
+                className="rounded-2xl p-4 sm:p-5 text-white shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+                style={{ backgroundColor: themePrimary }}
+              >
+                <div className="space-y-1">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-white/20">
+                    <Clock className="h-3 w-3" /> Live Exam Entry Window Open (First 10 Mins Only)
+                  </span>
+                  <h2 className="text-base sm:text-lg font-bold">{liveEntryExams[0].title}</h2>
+                  <p className="text-xs text-white/90">
+                    {liveEntryExams[0].questionCount} MCQs • Duration: {liveEntryExams[0].durationMinutes} mins • Entry closes at{' '}
+                    {new Date(liveEntryExams[0].entryWindowClosesAt).toLocaleTimeString()}
+                  </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveLobbySession(null)}
-                  className="px-4 py-2 rounded-xl bg-[#F0EFEC] hover:bg-[#E5DACE] text-xs font-semibold cursor-pointer"
+                  onClick={() => handleStudentStartExam(liveEntryExams[0])}
+                  className="px-5 py-2.5 rounded-xl bg-white dark:bg-[#2A2A2A] text-[#171613] dark:text-white font-bold text-xs cursor-pointer hover:bg-[#F7F2E9] dark:hover:bg-[#333333] shrink-0"
                 >
-                  Leave Lobby
+                  Enter Exam Hall Now →
                 </button>
               </div>
+            )}
 
-              <div className="text-center py-6 space-y-4">
-                <span className="inline-block px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-[#E9DFFF] text-[#7C4DEF]">
-                  Test Starts In
-                </span>
-                <div className="text-5xl sm:text-6xl font-mono font-extrabold text-[#7C4DEF] tracking-tight">
-                  {Math.floor(activeLobbySession.remainingSecondsUntilStart / 60)}:
-                  {String(activeLobbySession.remainingSecondsUntilStart % 60).padStart(2, '0')}
+            {/* WAITING LOBBY (SCHEDULED TEST) - Pinned across tabs */}
+            {activeLobbySession && !activeExamSession && (
+              <div
+                className="bg-[#FFFFFF] dark:bg-[#1E1E1E] border-2 rounded-3xl p-6 sm:p-8 shadow-sm space-y-6"
+                style={{ borderColor: themePrimary }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5DACE] dark:border-[#2E2E2E] pb-4">
+                  <div className="flex items-center gap-3">
+                    <div
+                      className="p-3 rounded-2xl"
+                      style={{
+                        backgroundColor: hexToRgba(themePrimary, 0.14),
+                        color: themePrimary
+                      }}
+                    >
+                      <Clock className="h-6 w-6" />
+                    </div>
+                    <div>
+                      <span
+                        className="text-[10px] font-mono uppercase font-bold"
+                        style={{ color: themePrimary }}
+                      >
+                        Scheduled Exam Waiting Lobby
+                      </span>
+                      <h2 className="text-xl font-bold text-[#171613] dark:text-white">{activeLobbySession.title}</h2>
+                      <p className="text-xs text-[#625F58] dark:text-[#A19D95]">
+                        {activeLobbySession.subject}{' '}
+                        {activeLobbySession.topic ? `• ${activeLobbySession.topic}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveLobbySession(null)}
+                    className="px-4 py-2 rounded-xl bg-[#F0EFEC] dark:bg-[#2A2A2A] hover:bg-[#E5DACE] dark:hover:bg-[#333333] text-xs font-semibold cursor-pointer"
+                  >
+                    Leave Lobby
+                  </button>
                 </div>
-                <p className="text-xs text-[#625F58] max-w-md mx-auto">
-                  Please stay on this page. When the countdown reaches zero, you will automatically enter
-                  the test hall without any manual refresh.
-                </p>
+
+                <div className="text-center py-6 space-y-4">
+                  <span
+                    className="inline-block px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider"
+                    style={{
+                      backgroundColor: hexToRgba(themePrimary, 0.14),
+                      color: themePrimary
+                    }}
+                  >
+                    Test Starts In
+                  </span>
+                  <div
+                    className="text-5xl sm:text-6xl font-mono font-extrabold tracking-tight"
+                    style={{ color: themePrimary }}
+                  >
+                    {Math.floor(activeLobbySession.remainingSecondsUntilStart / 60)}:
+                    {String(activeLobbySession.remainingSecondsUntilStart % 60).padStart(2, '0')}
+                  </div>
+                  <p className="text-xs text-[#625F58] dark:text-[#A19D95] max-w-md mx-auto">
+                    Please stay on this page. When the countdown reaches zero, you will automatically enter
+                    the test hall without any manual refresh.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                  <div className="p-3 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-center">
+                    <span className="text-[10px] uppercase font-bold text-[#625F58] dark:text-[#A19D95]">Questions</span>
+                    <p className="text-base font-bold text-[#171613] dark:text-white">
+                      {activeLobbySession.questionCount} MCQs
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-center">
+                    <span className="text-[10px] uppercase font-bold text-[#625F58] dark:text-[#A19D95]">Duration</span>
+                    <p className="text-base font-bold text-[#171613] dark:text-white">
+                      {activeLobbySession.durationMinutes} Minutes
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-center">
+                    <span className="text-[10px] uppercase font-bold text-[#625F58] dark:text-[#A19D95]">Total Marks</span>
+                    <p className="text-base font-bold" style={{ color: themePrimary }}>
+                      {activeLobbySession.totalMarks} Marks
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-center">
+                    <span className="text-[10px] uppercase font-bold text-[#625F58] dark:text-[#A19D95]">Late Entry</span>
+                    <p className="text-base font-bold text-[#B42318] dark:text-rose-400">Max 10 Mins</p>
+                  </div>
+                </div>
+
+                {activeLobbySession.instructions && (
+                  <div className="p-4 rounded-2xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#333333] text-xs text-[#625F58] dark:text-[#A19D95] space-y-1">
+                    <p className="font-bold text-[#171613] dark:text-white">Instructions:</p>
+                    <p>{activeLobbySession.instructions}</p>
+                  </div>
+                )}
               </div>
+            )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
-                <div className="p-3 rounded-xl bg-[#FCF8F5] border border-[#E5DACE] text-center">
-                  <span className="text-[10px] uppercase font-bold text-[#625F58]">Questions</span>
-                  <p className="text-base font-bold text-[#171613]">
-                    {activeLobbySession.questionCount} MCQs
-                  </p>
+            {/* TAB 1: DASHBOARD OVERVIEW */}
+            {studentTab === 'overview' && (
+              <div className="space-y-6">
+                {/* Elevated Clean Welcome Hero Card */}
+                <div className="relative overflow-hidden rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] p-5 sm:p-6 shadow-[0_1px_2px_rgba(17,17,17,0.04)] flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                  <div
+                    className="absolute inset-x-0 top-0 h-[3px]"
+                    style={{ backgroundColor: themePrimary }}
+                  />
+                  <div
+                    className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full opacity-50 blur-2xl"
+                    style={{ backgroundColor: hexToRgba(themePrimary, 0.08) }}
+                  />
+                  <div className="relative space-y-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider"
+                        style={{
+                          backgroundColor: hexToRgba(themePrimary, 0.1),
+                          color: themePrimary
+                        }}
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        <span>{todayWeekday}</span>
+                      </span>
+                      {enrolledBatches.map((b: any) => (
+                        <span
+                          key={b.id}
+                          className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide bg-[#F5F2EC] dark:bg-[#252525] border border-[#EAE4DA] dark:border-[#333333] text-[#4A4740] dark:text-[#D5D1C8]"
+                        >
+                          {b.name}
+                        </span>
+                      ))}
+                    </div>
+                    <h2 className="text-xl sm:text-2xl font-bold text-[#171613] dark:text-white tracking-tight capitalize">
+                      {greeting}, {member.name || 'Student'}
+                    </h2>
+                    <p className="text-xs sm:text-sm text-[#625F58] dark:text-[#A19D95] max-w-2xl">
+                      {todayClasses.length} {todayClasses.length === 1 ? 'class' : 'classes'} today
+                      {' • '}
+                      {allExams.length} assigned {allExams.length === 1 ? 'test' : 'tests'}
+                      {' • '}
+                      {materials.length} study {materials.length === 1 ? 'note' : 'notes'}
+                    </p>
+                  </div>
+
+                  <div className="relative flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openTab('materials')}
+                      className="px-4 py-2 rounded-xl bg-[#FAF8F4] dark:bg-[#242424] border border-[#EAE4DA] dark:border-[#333333] hover:bg-[#F2EFE9] dark:hover:bg-[#2C2C2C] text-[#171613] dark:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <FolderKanban className="h-3.5 w-3.5" style={{ color: themePrimary }} />
+                      <span>Study Material</span>
+                    </button>
+                    {isClassroomEnabled ? (
+                      <button
+                        type="button"
+                        onClick={() => openTab('classroom')}
+                        className="px-4 py-2 rounded-xl bg-[#FAF8F4] dark:bg-[#242424] border border-[#EAE4DA] dark:border-[#333333] hover:bg-[#F2EFE9] dark:hover:bg-[#2C2C2C] text-[#171613] dark:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <BookOpen className="h-3.5 w-3.5" style={{ color: themePrimary }} />
+                        <span>Open Classroom</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => openTab('exams')}
+                        className="px-4 py-2 rounded-xl bg-[#FAF8F4] dark:bg-[#242424] border border-[#EAE4DA] dark:border-[#333333] hover:bg-[#F2EFE9] dark:hover:bg-[#2C2C2C] text-[#171613] dark:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <ClipboardList className="h-3.5 w-3.5" style={{ color: themePrimary }} />
+                        <span>View Tests</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="p-3 rounded-xl bg-[#FCF8F5] border border-[#E5DACE] text-center">
-                  <span className="text-[10px] uppercase font-bold text-[#625F58]">Duration</span>
-                  <p className="text-base font-bold text-[#171613]">
-                    {activeLobbySession.durationMinutes} Minutes
-                  </p>
+
+                {/* 4 Clickable KPI Summary Cards */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  <button
+                    type="button"
+                    onClick={() => openTab('materials')}
+                    className="text-left p-4 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] hover:-translate-y-0.5 hover:shadow-sm transition-all cursor-pointer group space-y-2.5 shadow-[0_1px_2px_rgba(17,17,17,0.03)]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#7C766C] dark:text-[#9A948A]">
+                        Study Material
+                      </span>
+                      <span
+                        className="w-8 h-8 rounded-xl flex items-center justify-center"
+                        style={{
+                          backgroundColor: hexToRgba(themePrimary, 0.1),
+                          color: themePrimary
+                        }}
+                      >
+                        <FolderKanban className="h-4 w-4" />
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      <p className="text-2xl font-bold text-[#171613] dark:text-white tabular-nums tracking-tight">
+                        {materials.length}
+                      </p>
+                      <div className="h-1 w-full rounded-full bg-[#EFECE5] dark:bg-[#2A2A2A] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{ width: `${materialsPct}%`, backgroundColor: themePrimary }}
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] flex items-center justify-between">
+                      <span>
+                        {completedMaterialsCount} completed • {organizedFolderGroups.length}{' '}
+                        {organizedFolderGroups.length === 1 ? 'folder' : 'folders'}
+                      </span>
+                      <ChevronRight className="h-3.5 w-3.5 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openTab('exams')}
+                    className="text-left p-4 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] hover:-translate-y-0.5 hover:shadow-sm transition-all cursor-pointer group space-y-2.5 shadow-[0_1px_2px_rgba(17,17,17,0.03)]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#7C766C] dark:text-[#9A948A]">
+                        Tests & Exams
+                      </span>
+                      <span
+                        className="w-8 h-8 rounded-xl flex items-center justify-center"
+                        style={{
+                          backgroundColor: hexToRgba(themePrimary, 0.1),
+                          color: themePrimary
+                        }}
+                      >
+                        <ClipboardList className="h-4 w-4" />
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      <p className="text-2xl font-bold text-[#171613] dark:text-white tabular-nums tracking-tight">
+                        {allExams.length}
+                      </p>
+                      <div className="h-1 w-full rounded-full bg-[#EFECE5] dark:bg-[#2A2A2A] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{ width: `${examsPct}%`, backgroundColor: themePrimary }}
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] flex items-center justify-between">
+                      <span className={liveEntryExams.length > 0 ? 'font-bold text-emerald-600 dark:text-emerald-400' : ''}>
+                        {liveEntryExams.length > 0
+                          ? `${liveEntryExams.length} live right now`
+                          : `${completedExamsCount} completed`}
+                      </span>
+                      <ChevronRight className="h-3.5 w-3.5 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openReportsTab('tests')}
+                    className="text-left p-4 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] hover:-translate-y-0.5 hover:shadow-sm transition-all cursor-pointer group space-y-2.5 shadow-[0_1px_2px_rgba(17,17,17,0.03)]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#7C766C] dark:text-[#9A948A]">
+                        Saved Reports
+                      </span>
+                      <span
+                        className="w-8 h-8 rounded-xl flex items-center justify-center"
+                        style={{
+                          backgroundColor: hexToRgba(themePrimary, 0.1),
+                          color: themePrimary
+                        }}
+                      >
+                        <FileBarChart2 className="h-4 w-4" />
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <p className="text-2xl font-bold text-[#171613] dark:text-white tabular-nums tracking-tight">
+                        {Number(studentPortalData?.myReportsCount || 0)}
+                      </p>
+                      <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+                        PDF Ready
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] flex items-center justify-between pt-1">
+                      <span>Scorecards & Monthly PDF</span>
+                      <ChevronRight className="h-3.5 w-3.5 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openTab('schedule')}
+                    className="text-left p-4 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] hover:-translate-y-0.5 hover:shadow-sm transition-all cursor-pointer group space-y-2.5 shadow-[0_1px_2px_rgba(17,17,17,0.03)]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#7C766C] dark:text-[#9A948A]">
+                        Today&apos;s Classes
+                      </span>
+                      <span
+                        className="w-8 h-8 rounded-xl flex items-center justify-center"
+                        style={{
+                          backgroundColor: hexToRgba(themePrimary, 0.1),
+                          color: themePrimary
+                        }}
+                      >
+                        <Calendar className="h-4 w-4" />
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <p className="text-2xl font-bold text-[#171613] dark:text-white tabular-nums tracking-tight">
+                        {todayClasses.length}
+                      </p>
+                      <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[#F2EFE9] dark:bg-[#262626] text-[#5E5A52] dark:text-[#A19D95]">
+                        {pinnedNoticesCount > 0 ? `${pinnedNoticesCount} pinned` : todayWeekday.slice(0, 3)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] flex items-center justify-between pt-1">
+                      <span>
+                        {allNotices.length} institute {allNotices.length === 1 ? 'notice' : 'notices'}
+                      </span>
+                      <ChevronRight className="h-3.5 w-3.5 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                    </p>
+                  </button>
                 </div>
-                <div className="p-3 rounded-xl bg-[#FCF8F5] border border-[#E5DACE] text-center">
-                  <span className="text-[10px] uppercase font-bold text-[#625F58]">Total Marks</span>
-                  <p className="text-base font-bold text-[#7C4DEF]">
-                    {activeLobbySession.totalMarks} Marks
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl bg-[#FCF8F5] border border-[#E5DACE] text-center">
-                  <span className="text-[10px] uppercase font-bold text-[#625F58]">Late Entry</span>
-                  <p className="text-base font-bold text-[#B42318]">Max 10 Mins</p>
+
+                {/* Balanced 2-Column Overview Grid */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left Column (Tests & Continue Studying) */}
+                  <div className="lg:col-span-7 space-y-5">
+                    {/* Quick Join & Upcoming Exams */}
+                    <div className="rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                      <div className="px-5 py-4 border-b border-[#F2EDE5] dark:border-[#262626] flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold flex items-center gap-2 text-[#171613] dark:text-white">
+                          <ClipboardList className="h-4 w-4" style={{ color: themePrimary }} />
+                          <span>Assigned Tests & Room Join</span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => openTab('exams')}
+                          className="text-xs font-semibold flex items-center gap-1 cursor-pointer hover:underline"
+                          style={{ color: themePrimary }}
+                        >
+                          <span>View All ({allExams.length})</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="p-4 border-b border-[#F2EDE5] dark:border-[#262626] bg-[#FAF8F4]/70 dark:bg-[#161616]/50">
+                        <form onSubmit={handleJoinExamByCode} className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={joinRoomCodeInput}
+                            onChange={e => setJoinRoomCodeInput(e.target.value.toUpperCase())}
+                            placeholder="Enter Exam Room Code (e.g. EXAM-1234)"
+                            className="flex-1 rounded-xl border border-[#EAE4DA] dark:border-[#333333] bg-white dark:bg-[#1B1B1B] text-[#171613] dark:text-white px-3.5 py-2 text-xs font-mono uppercase outline-none placeholder-[#9A9387]"
+                          />
+                          <button
+                            type="submit"
+                            className="px-4 py-2 rounded-xl text-white font-bold text-xs cursor-pointer shrink-0 hover:opacity-92 transition-opacity"
+                            style={{ backgroundColor: themePrimary }}
+                          >
+                            Join
+                          </button>
+                        </form>
+                      </div>
+
+                      {allExams.length === 0 ? (
+                        <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                          No tests assigned to your batch yet.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                          {allExams.slice(0, 3).map((ex: any) => {
+                            const pct = Number(ex.myAttempt?.percentage ?? 0);
+                            const scoreTone =
+                              pct >= 75
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                : pct >= 40
+                                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                  : 'bg-[#F5F2EC] dark:bg-[#252525] text-[#5E5A52] dark:text-[#D5D1C8] border-[#EAE4DA] dark:border-[#333333]';
+
+                            return (
+                              <div
+                                key={ex.id}
+                                className="px-5 py-3.5 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <p className="font-semibold text-[#171613] dark:text-white truncate">
+                                    {ex.title}
+                                  </p>
+                                  <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                                    {ex.subject} • {ex.questionCount} MCQs •{' '}
+                                    {ex.roomType === 'instant'
+                                      ? 'Instant Live Test'
+                                      : new Date(ex.scheduledStartAt).toLocaleString()}
+                                  </p>
+                                </div>
+                                <div className="shrink-0 flex items-center gap-2">
+                                  {ex.myAttempt?.status === 'submitted' ||
+                                  ex.myAttempt?.status === 'auto_submitted' ? (
+                                    <>
+                                      <span
+                                        className={`px-2 py-1 rounded-lg border text-[11px] font-bold tabular-nums ${scoreTone}`}
+                                      >
+                                        {pct}%
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenStudentExamReport(ex.id)}
+                                        className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#252525] border border-[#EAE4DA] dark:border-[#333333] hover:bg-[#FAF8F4] dark:hover:bg-[#2E2E2E] font-semibold text-[11px] text-[#171613] dark:text-white cursor-pointer flex items-center gap-1.5 transition-colors"
+                                      >
+                                        <Trophy className="h-3.5 w-3.5" style={{ color: themePrimary }} />
+                                        <span>Solutions</span>
+                                      </button>
+                                    </>
+                                  ) : ex.canEnterNow ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStudentStartExam(ex)}
+                                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer"
+                                    >
+                                      {ex.myAttempt?.status === 'in_progress' ? 'Resume Exam' : 'Start Live Exam'}
+                                    </button>
+                                  ) : ex.canEnterLobby || ex.isLobbyOpen ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStudentStartExam(ex)}
+                                      className="px-3.5 py-1.5 rounded-lg font-semibold text-[11px] cursor-pointer border transition-colors"
+                                      style={{
+                                        backgroundColor: hexToRgba(themePrimary, 0.08),
+                                        color: themePrimary,
+                                        borderColor: hexToRgba(themePrimary, 0.25)
+                                      }}
+                                    >
+                                      Enter Lobby
+                                    </button>
+                                  ) : (
+                                    <span className="inline-block px-2.5 py-1 rounded-lg bg-[#F5F2EC] dark:bg-[#252525] text-[#7C766C] dark:text-[#9A948A] text-[10px] font-semibold">
+                                      {ex.entryWindowClosed ? 'Window Closed' : 'Scheduled'}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Continue Studying Preview */}
+                    <div className="rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                      <div className="px-5 py-4 border-b border-[#F2EDE5] dark:border-[#262626] flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold flex items-center gap-2 text-[#171613] dark:text-white">
+                          <FileText className="h-4 w-4" style={{ color: themePrimary }} />
+                          <span>Continue Studying</span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => openTab('materials')}
+                          className="text-xs font-semibold flex items-center gap-1 cursor-pointer hover:underline"
+                          style={{ color: themePrimary }}
+                        >
+                          <span>All ({materials.length})</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {materials.length === 0 ? (
+                        <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                          No study materials assigned yet.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                          {materials.slice(0, 3).map((item: any) => {
+                            const isDone = item.myProgress?.completionStatus === 'completed';
+                            return (
+                              <div
+                                key={item.assignment.id}
+                                className="px-5 py-3.5 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] transition-colors flex items-center justify-between gap-3"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <p className="text-xs font-semibold text-[#171613] dark:text-white truncate">
+                                      {item.masterContent?.title}
+                                    </p>
+                                    {isDone && (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold shrink-0">
+                                        <CheckCircle2 className="h-3 w-3" />
+                                        Done
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                                    {item.masterContent?.subject || 'General'}
+                                    {item.masterContent?.folderName ? ` • ${item.masterContent.folderName}` : ''}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => openMaterialItem(item)}
+                                  className="px-3.5 py-1.5 rounded-lg text-white text-[11px] font-bold cursor-pointer shrink-0 hover:opacity-92 transition-opacity"
+                                  style={{ backgroundColor: themePrimary }}
+                                >
+                                  Open
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Right Column (Today's Timetable, Latest Notices, Quick Access) */}
+                  <div className="lg:col-span-5 space-y-5">
+                    {/* Today's Classes Preview */}
+                    <div className="rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                      <div className="px-5 py-4 border-b border-[#F2EDE5] dark:border-[#262626] flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold flex items-center gap-2 text-[#171613] dark:text-white">
+                          <Calendar className="h-4 w-4" style={{ color: themePrimary }} />
+                          <span>
+                            {todayClasses.length > 0
+                              ? `Today's Timetable (${todayWeekday})`
+                              : 'Weekly Class Schedule'}
+                          </span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => openTab('schedule')}
+                          className="text-xs font-semibold flex items-center gap-1 cursor-pointer hover:underline"
+                          style={{ color: themePrimary }}
+                        >
+                          <span>Full Timetable</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {allTimetable.length === 0 ? (
+                        <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                          No class slots scheduled for your batch yet.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                          {(todayClasses.length > 0 ? todayClasses : allTimetable.slice(0, 4)).map((t: any) => (
+                            <div
+                              key={t.id}
+                              className="px-5 py-3 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] transition-colors flex items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-semibold text-[#171613] dark:text-white truncate">{t.subject}</p>
+                                <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                                  {t.dayOfWeek} • {t.teacherName || 'Faculty'}
+                                </p>
+                              </div>
+                              <span
+                                className="font-mono text-[10px] font-bold px-2.5 py-1 rounded-lg shrink-0 tabular-nums"
+                                style={{
+                                  backgroundColor: hexToRgba(themePrimary, 0.1),
+                                  color: themePrimary
+                                }}
+                              >
+                                {t.startTime} - {t.endTime}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Latest Notices Preview */}
+                    <div className="rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                      <div className="px-5 py-4 border-b border-[#F2EDE5] dark:border-[#262626] flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold flex items-center gap-2 text-[#171613] dark:text-white">
+                          <Bell className="h-4 w-4" style={{ color: themePrimary }} />
+                          <span>Latest Notices</span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => openTab('schedule')}
+                          className="text-xs font-semibold flex items-center gap-1 cursor-pointer hover:underline"
+                          style={{ color: themePrimary }}
+                        >
+                          <span>All ({allNotices.length})</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {allNotices.length === 0 ? (
+                        <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                          No announcements published yet.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                          {allNotices.slice(0, 3).map((n: any) => {
+                            const isPinned = Boolean(n.isPinned);
+                            return (
+                              <div
+                                key={n.id}
+                                className="px-5 py-3 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] transition-colors text-xs space-y-1"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <p className="font-semibold text-[#171613] dark:text-white truncate flex items-center gap-1.5">
+                                    {isPinned && (
+                                      <Pin className="h-3 w-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                    )}
+                                    <span className="truncate">{n.title}</span>
+                                  </p>
+                                  <span className="text-[10px] text-[#8C867C] dark:text-[#9A948A] shrink-0">
+                                    {n.createdAt
+                                      ? new Date(n.createdAt).toLocaleDateString('en-US', {
+                                          month: 'short',
+                                          day: 'numeric'
+                                        })
+                                      : 'Recent'}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] line-clamp-2 leading-relaxed">
+                                  {n.description}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Unified Quick Access Modules Card */}
+                    <div className="rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-[#F2EDE5] dark:border-[#262626]">
+                        <h3 className="text-sm font-bold text-[#171613] dark:text-white">
+                          Quick Access
+                        </h3>
+                      </div>
+                      <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                        {isAttendanceEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => openTab('attendance')}
+                            className="w-full px-5 py-3 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] flex items-center justify-between gap-3 cursor-pointer transition-colors text-left"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span
+                                className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: hexToRgba(themePrimary, 0.1),
+                                  color: themePrimary
+                                }}
+                              >
+                                <QrCode className="h-4 w-4" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#171613] dark:text-white">
+                                  Attendance & Calendar
+                                </p>
+                                <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                                  {todayAttendanceRecord
+                                    ? 'Today verified • View monthly report'
+                                    : 'Live QR check-in & subject stats'}
+                                </p>
+                              </div>
+                            </div>
+                            <ChevronRight className="h-4 w-4 text-[#8C867C] shrink-0" />
+                          </button>
+                        )}
+
+                        {isClassroomEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => openTab('classroom')}
+                            className="w-full px-5 py-3 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] flex items-center justify-between gap-3 cursor-pointer transition-colors text-left"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span
+                                className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: hexToRgba(themePrimary, 0.1),
+                                  color: themePrimary
+                                }}
+                              >
+                                <BookOpen className="h-4 w-4" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#171613] dark:text-white">
+                                  Batch Classroom
+                                </p>
+                                <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                                  Documents, assignments & doubt comments
+                                </p>
+                              </div>
+                            </div>
+                            <ChevronRight className="h-4 w-4 text-[#8C867C] shrink-0" />
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => openReportsTab('monthly')}
+                          className="w-full px-5 py-3 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] flex items-center justify-between gap-3 cursor-pointer transition-colors text-left"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                              style={{
+                                backgroundColor: hexToRgba(themePrimary, 0.1),
+                                color: themePrimary
+                              }}
+                            >
+                              <FileBarChart2 className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#171613] dark:text-white">
+                                Monthly Performance PDF
+                              </p>
+                              <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A] truncate">
+                                Progress charts & faculty remarks
+                              </p>
+                            </div>
+                          </div>
+                          <ChevronRight className="h-4 w-4 text-[#8C867C] shrink-0" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
+            )}
 
-              {activeLobbySession.instructions && (
-                <div className="p-4 rounded-2xl bg-[#FCF8F5] border border-[#E5DACE] text-xs text-[#625F58] space-y-1">
-                  <p className="font-bold text-[#171613]">Instructions:</p>
-                  <p>{activeLobbySession.instructions}</p>
+            {/* TAB 2: ATTENDANCE & MONTHLY CALENDAR */}
+            {studentTab === 'attendance' && isAttendanceEnabled && (
+              <div className="space-y-5">
+                <div className="relative overflow-hidden rounded-2xl p-5 bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 shadow-[0_1px_2px_rgba(17,17,17,0.04)]">
+                  <div
+                    className="absolute inset-x-0 top-0 h-[3px]"
+                    style={{ backgroundColor: themePrimary }}
+                  />
+                  <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                    <div
+                      className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0"
+                      style={{
+                        backgroundColor: hexToRgba(themePrimary, 0.12),
+                        color: themePrimary
+                      }}
+                    >
+                      <QrCode className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm sm:text-base font-bold text-[#171613] dark:text-white leading-tight">
+                          Live Anti-Proxy Attendance
+                        </h3>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap">
+                          Live QR + Face + GPS
+                        </span>
+                        {todayAttendanceRecord && (
+                          <span
+                            className="px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap"
+                            style={{
+                              backgroundColor: hexToRgba(themePrimary, 0.12),
+                              color: themePrimary
+                            }}
+                          >
+                            ✓ Marked Today
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#625F58] dark:text-[#A19D95] leading-relaxed">
+                        Scan the live dynamic QR code on the teacher screen to verify presence and earn +15 XP.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAttendanceModal(true)}
+                    className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-xl text-white font-bold text-xs shrink-0 flex items-center gap-2 shadow-xs hover:opacity-92 transition-opacity cursor-pointer"
+                    style={{ backgroundColor: themePrimary }}
+                  >
+                    <Camera className="w-4 h-4" />
+                    Mark Attendance Now
+                  </button>
                 </div>
-              )}
-            </div>
-          )}
 
-          {/* BATCH CLASSROOM (SUBJECT-WISE DOCUMENTS, ASSIGNMENTS & DOUBT COMMENTS) */}
-          <StudentClassroomPanel
-            instituteId={selectedInstituteId}
-            batches={studentPortalData.batches || []}
-            themePrimary={themePrimary}
-            apiFetch={apiFetch}
-            currentUserId={studentPortalData?.member?.userId || ''}
-          />
+                <StudentCalendarAttendancePanel
+                  instituteId={selectedInstituteId}
+                  refreshKey={attendanceRefreshKey}
+                  themePrimary={themePrimary}
+                  onOpenAttendanceModal={() => setShowAttendanceModal(true)}
+                />
+              </div>
+            )}
 
-          {/* ASSIGNED LEARNING CONTENT & PERSONAL WORKSPACE BRIDGE */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <div className="lg:col-span-2 space-y-4">
+            {/* TAB 3: BATCH CLASSROOM */}
+            {studentTab === 'classroom' && isClassroomEnabled && (
+              <StudentClassroomPanel
+                instituteId={selectedInstituteId}
+                batches={studentPortalData.batches || []}
+                themePrimary={themePrimary}
+                apiFetch={apiFetch}
+                currentUserId={studentPortalData?.member?.userId || ''}
+              />
+            )}
+
+            {/* TAB 4: ASSIGNED STUDY MATERIAL & INLINE VIEWER */}
+            {studentTab === 'materials' && (
+              <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <BookOpen className="h-4 w-4 text-[#7C4DEF]" />
@@ -817,7 +1845,21 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                         {activeStudentMaterial.masterContent.title}
                       </h3>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeStudentMaterial.myProgress?.completionStatus === 'completed' ? (
+                        <span className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-1.5">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>Completed</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="px-3 py-1.5 rounded-xl bg-[#F5F2EC] dark:bg-[#252525] border border-[#EAE4DA] dark:border-[#333333] text-[#625F58] dark:text-[#A19D95] text-[11px] font-semibold flex items-center gap-1.5"
+                          title="This note is marked completed automatically when you finish its Learning Mode or submit its Practice Quiz"
+                        >
+                          <Clock className="h-3.5 w-3.5" />
+                          <span>Finish Learning Mode or Quiz to complete</span>
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleStudentAddToWorkspace(activeStudentMaterial, true)}
@@ -1001,6 +2043,14 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                             total: qs.length,
                             xpAwarded: res.xpAwardedNow
                           });
+                          setActiveStudentMaterial((prev: any) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  myProgress: { ...(prev.myProgress || {}), completionStatus: 'completed' }
+                                }
+                              : prev
+                          );
                           await loadInstituteDashboard(selectedInstituteId);
                         }}
                         className="px-5 py-2.5 rounded-xl bg-[#7C4DEF] text-white text-xs font-bold cursor-pointer hover:bg-[#6839DC] transition-all"
@@ -1142,6 +2192,14 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                         const isAllDone = lessons.every(l => nextCompleted[l.id]);
                         if (isAllDone) {
                           setLearningModeCompletedSuccess(true);
+                          setActiveStudentMaterial((prev: any) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  myProgress: { ...(prev.myProgress || {}), completionStatus: 'completed' }
+                                }
+                              : prev
+                          );
                         }
 
                         try {
@@ -1565,111 +2623,161 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                       onClick={handleSaveStudentPersonalNotes}
                       className="px-4 py-2 rounded-xl bg-[#7C4DEF] text-white text-xs font-semibold cursor-pointer"
                     >
-                      Save Personal Notes & Mark Complete
+                      Save Personal Notes
                     </button>
                   </div>
                 </div>
               )}
-            </div>
+              </div>
+            )}
 
-            {/* Right Column: Scheduled Tests, Notices & Timetable */}
-            <div className="space-y-6">
-              <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-bold flex items-center gap-2">
-                    <ClipboardList className="h-4 w-4 text-[#7C4DEF]" />
-                    <span>Assigned Tests & Exams</span>
-                  </h3>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMyReportsInitialTab('tests');
-                        setShowMyReportsModal(true);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-[#F4EEFF] dark:bg-[#7C4DEF]/20 hover:bg-[#E9DFFF] text-[#6337D6] dark:text-[#C3B1FF] text-[11px] font-bold cursor-pointer flex items-center gap-1"
+            {/* TAB 5: TESTS & EXAMS */}
+            {studentTab === 'exams' && (() => {
+              const filteredExams = allExams.filter((ex: any) => {
+                const isDone =
+                  ex.myAttempt?.status === 'submitted' ||
+                  ex.myAttempt?.status === 'auto_submitted';
+                if (examFilter === 'completed') return isDone;
+                if (examFilter === 'upcoming') return !isDone;
+                return true;
+              });
+
+              return (
+                <div className="space-y-5">
+                  {/* Top Bar: Room Code Join + Quick Reports Shortcuts */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                    <form
+                      onSubmit={handleJoinExamByCode}
+                      className="lg:col-span-7 p-4 rounded-2xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
                     >
-                      <Trophy className="h-3 w-3" />
-                      <span>My Reports</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMyReportsInitialTab('monthly');
-                        setShowMyReportsModal(true);
-                      }}
-                      className="px-2.5 py-1 rounded-lg text-white text-[11px] font-bold cursor-pointer flex items-center gap-1"
-                      style={{ backgroundColor: themePrimary }}
-                    >
-                      <FileBarChart2 className="h-3 w-3" />
-                      <span>Monthly PDF</span>
-                    </button>
-                    {(studentPortalData.exams || []).length > 0 && (
-                      <span className="text-[10px] text-[#625F58] font-bold">
-                        {(studentPortalData.exams || []).length} Total
-                      </span>
-                    )}
+                      <div className="flex-1 min-w-0">
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-[#625F58] dark:text-[#A19D95] mb-1">
+                          Join Exam by Room Code
+                        </label>
+                        <input
+                          type="text"
+                          value={joinRoomCodeInput}
+                          onChange={e => setJoinRoomCodeInput(e.target.value.toUpperCase())}
+                          placeholder="Enter Code (e.g. EXAM-1234)"
+                          className="w-full rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#1A1A1A] text-[#171613] dark:text-white px-3 py-2 text-xs font-mono uppercase outline-none"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="sm:self-end px-5 py-2 rounded-xl text-white font-bold text-xs cursor-pointer shrink-0 hover:opacity-90 transition-opacity"
+                        style={{ backgroundColor: themePrimary }}
+                      >
+                        Join Exam
+                      </button>
+                    </form>
+
+                    <div className="lg:col-span-5 p-4 rounded-2xl bg-white dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#171613] dark:text-white">
+                          Scorecards & Monthly Report
+                        </p>
+                        <p className="text-[11px] text-[#625F58] dark:text-[#A19D95]">
+                          {Number(studentPortalData?.myReportsCount || 0)} saved reports archived
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openReportsTab('tests')}
+                          className="px-3 py-2 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-[#FCF8F5] dark:bg-[#252525] hover:bg-[#F0EAE0] dark:hover:bg-[#2E2E2E] text-xs font-bold cursor-pointer flex items-center gap-1.5"
+                          style={{ color: themePrimary }}
+                        >
+                          <Trophy className="h-3.5 w-3.5" />
+                          <span>My Reports</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openReportsTab('monthly')}
+                          className="px-3 py-2 rounded-xl text-white text-xs font-bold cursor-pointer flex items-center gap-1.5 hover:opacity-90"
+                          style={{ backgroundColor: themePrimary }}
+                        >
+                          <FileBarChart2 className="h-3.5 w-3.5" />
+                          <span>Monthly PDF</span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                </div>
 
-                {/* Join by Room Code form */}
-                <form
-                  onSubmit={handleJoinExamByCode}
-                  className="p-3 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    value={joinRoomCodeInput}
-                    onChange={e => setJoinRoomCodeInput(e.target.value.toUpperCase())}
-                    placeholder="Enter Code (e.g. EXAM-1234)"
-                    className="flex-1 rounded-lg border border-[#E5DACE] dark:border-[#383838] bg-white dark:bg-[#1A1A1A] text-[#171613] dark:text-white px-2.5 py-1.5 text-xs font-mono uppercase outline-none focus:border-[#7C4DEF]"
-                  />
-                  <button
-                    type="submit"
-                    className="px-3 py-1.5 rounded-lg bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold text-xs cursor-pointer shrink-0"
-                  >
-                    Join
-                  </button>
-                </form>
+                  {/* Segmented Filter Control */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#EFECE5] dark:bg-[#202020] border border-[#EAE4DA] dark:border-[#2A2A2A]">
+                      {(
+                        [
+                          { id: 'all', label: `All Tests (${allExams.length})` },
+                          {
+                            id: 'upcoming',
+                            label: `Live & Upcoming (${allExams.filter((e: any) => e.myAttempt?.status !== 'submitted' && e.myAttempt?.status !== 'auto_submitted').length})`
+                          },
+                          { id: 'completed', label: `Completed (${completedExamsCount})` }
+                        ] as const
+                      ).map(tab => {
+                        const active = examFilter === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setExamFilter(tab.id)}
+                            style={active ? { color: themePrimary } : undefined}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                              active
+                                ? 'bg-white dark:bg-[#161616] shadow-2xs'
+                                : 'text-[#625F58] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-                {(() => {
-                  const allStudentExams = studentPortalData.exams || [];
-                  const displayedStudentExams = showAllStudentExams
-                    ? allStudentExams
-                    : allStudentExams.slice(0, 2);
-
-                  if (allStudentExams.length === 0) {
-                    return <p className="text-xs text-[#625F58]">No assigned tests yet.</p>;
-                  }
-
-                  return (
-                    <div className="space-y-2.5">
-                      {displayedStudentExams.map((ex: any) => (
+                  {filteredExams.length === 0 ? (
+                    <div className="p-8 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] text-center text-xs text-[#7C766C] dark:text-[#9A948A]">
+                      No tests match this filter yet.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {filteredExams.map((ex: any) => (
                         <div
                           key={ex.id}
-                          className="p-3.5 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] space-y-2 text-xs"
+                          className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] flex flex-col justify-between gap-3.5 text-xs shadow-[0_1px_2px_rgba(17,17,17,0.04)]"
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <span className="font-bold text-[#171613] block">{ex.title}</span>
-                              <span className="text-[10px] text-[#625F58]">
-                                {ex.subject} {ex.topic ? `• ${ex.topic}` : ''}
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <span className="font-bold text-sm text-[#171613] dark:text-white block">
+                                  {ex.title}
+                                </span>
+                                <span className="text-[11px] text-[#7C766C] dark:text-[#9A948A]">
+                                  {ex.subject} {ex.topic ? `• ${ex.topic}` : ''}
+                                </span>
+                              </div>
+                              <span
+                                className="font-mono text-[10px] px-2.5 py-1 rounded-lg font-bold shrink-0"
+                                style={{
+                                  backgroundColor: hexToRgba(themePrimary, 0.1),
+                                  color: themePrimary
+                                }}
+                              >
+                                {ex.questionCount} MCQs • {ex.totalMarks || ex.questionCount} Marks
                               </span>
                             </div>
-                            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#E9DFFF] text-[#7C4DEF] font-bold shrink-0">
-                              {ex.questionCount} MCQs • {ex.totalMarks || ex.questionCount} Marks
-                            </span>
+                            <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A]">
+                              {ex.roomType === 'instant'
+                                ? 'Instant Live Test'
+                                : `Scheduled: ${new Date(ex.scheduledStartAt).toLocaleString()}`}
+                            </p>
                           </div>
-                          <p className="text-[11px] text-[#625F58]">
-                            {ex.roomType === 'instant'
-                              ? 'Instant Live Test'
-                              : `Scheduled: ${new Date(ex.scheduledStartAt).toLocaleString()}`}
-                          </p>
 
                           {ex.myAttempt?.status === 'submitted' ||
                           ex.myAttempt?.status === 'auto_submitted' ? (
-                            <div className="space-y-2">
-                              <div className="p-2 rounded-lg bg-[#DCEDE2] border border-emerald-200 text-[#065F46] font-bold text-[11px] flex items-center justify-between">
+                            <div className="space-y-2 pt-1">
+                              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[#065F46] dark:text-emerald-300 font-semibold text-[11px] flex items-center justify-between">
                                 <span>
                                   {ex.myAttempt.status === 'auto_submitted' ? 'Auto-Submitted' : 'Submitted'} •
                                   Score: {ex.myAttempt.marksObtained ?? ex.myAttempt.score} /{' '}
@@ -1680,7 +2788,8 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                               <button
                                 type="button"
                                 onClick={() => handleOpenStudentExamReport(ex.id)}
-                                className="w-full py-1.5 px-3 rounded-lg bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5 transition-colors shadow-xs"
+                                className="w-full py-2 px-3 rounded-xl text-white font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5 transition-opacity hover:opacity-92 shadow-xs"
+                                style={{ backgroundColor: themePrimary }}
                               >
                                 <Trophy className="h-3.5 w-3.5" />
                                 <span>View Solutions, Explanations & Leaderboard</span>
@@ -1690,7 +2799,8 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                             <button
                               type="button"
                               onClick={() => handleStudentStartExam(ex)}
-                              className="w-full py-2 rounded-lg bg-[#7C4DEF] hover:bg-[#6337D6] text-white font-bold text-xs cursor-pointer shadow-xs"
+                              className="w-full py-2.5 rounded-xl text-white font-bold text-xs cursor-pointer shadow-xs hover:opacity-92"
+                              style={{ backgroundColor: themePrimary }}
                             >
                               {ex.myAttempt?.status === 'in_progress'
                                 ? 'Resume Exam Hall'
@@ -1700,220 +2810,272 @@ export default function InstituteStudentPortalView({ ctx }: { ctx: InstitutePort
                             <button
                               type="button"
                               onClick={() => handleStudentStartExam(ex)}
-                              className="w-full py-2 rounded-lg bg-[#E9DFFF] hover:bg-[#D4C3FA] text-[#7C4DEF] font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5"
+                              className="w-full py-2.5 rounded-xl font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5 border transition-colors"
+                              style={{
+                                backgroundColor: hexToRgba(themePrimary, 0.08),
+                                color: themePrimary,
+                                borderColor: hexToRgba(themePrimary, 0.25)
+                              }}
                             >
                               <Clock className="h-3.5 w-3.5" />
                               <span>Enter Waiting Lobby</span>
                             </button>
                           ) : ex.entryWindowClosed ? (
-                            <div className="p-2 rounded-lg bg-[#FBE8E6] text-[#B42318] text-[11px] font-medium">
+                            <div className="p-2.5 rounded-xl bg-[#FBE8E6] dark:bg-rose-950/40 text-[#B42318] dark:text-rose-300 text-[11px] font-medium">
                               Entry closed: first 10 minutes elapsed
                             </div>
                           ) : (
-                            <div className="p-2 rounded-lg bg-[#F0EFEC] dark:bg-[#252525] text-[#625F58] dark:text-[#A19D95] text-[11px]">
+                            <div className="p-2.5 rounded-xl bg-[#F5F2EC] dark:bg-[#252525] text-[#625F58] dark:text-[#A19D95] text-[11px]">
                               Upcoming — Lobby opens at scheduled start time
                             </div>
                           )}
                         </div>
                       ))}
-
-                      {allStudentExams.length > 2 && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAllStudentExams(prev => !prev)}
-                          className="w-full py-2 rounded-xl border border-[#E5DACE] dark:border-[#383838] bg-white dark:bg-[#252525] hover:bg-[#FCF8F5] dark:hover:bg-[#2C2C2C] text-xs font-bold text-[#7C4DEF] dark:text-[#C3B1FF] cursor-pointer flex items-center justify-center gap-1.5 transition-all shadow-xs"
-                        >
-                          <span>
-                            {showAllStudentExams
-                              ? 'Show Fewer Tests (Top 2)'
-                              : `View All Tests (${allStudentExams.length})`}
-                          </span>
-                          {showAllStudentExams ? (
-                            <ChevronUp className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
                     </div>
-                  );
-                })()}
-              </div>
-
-              <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold flex items-center gap-2">
-                    <Bell className="h-4 w-4 text-[#7C4DEF]" />
-                    <span>Institute & Batch Notices</span>
-                  </h3>
-                  {(studentPortalData.notices || []).length > 0 && (
-                    <span className="text-[10px] text-[#625F58] font-bold">
-                      {(studentPortalData.notices || []).length} Total
-                    </span>
                   )}
                 </div>
+              );
+            })()}
 
-                {(() => {
-                  const allStudentNotices = studentPortalData.notices || [];
-                  const displayedStudentNotices = showAllStudentNotices
-                    ? allStudentNotices
-                    : allStudentNotices.slice(0, 2);
+            {/* TAB 6: REPORTS & MONTHLY PDF */}
+            {studentTab === 'reports' && (
+              <StudentMyReportsModal
+                embedded={true}
+                open={true}
+                instituteId={selectedInstituteId}
+                apiFetch={apiFetch}
+                onOpenDetailedReport={examId => handleOpenStudentExamReport(examId)}
+                initialTab={reportsSubTab}
+                themePrimary={themePrimary}
+              />
+            )}
 
-                  if (allStudentNotices.length === 0) {
-                    return <p className="text-xs text-[#625F58]">No announcements published yet.</p>;
-                  }
+            {/* TAB 7: NOTICES & BATCH TIMETABLE */}
+            {studentTab === 'schedule' && (() => {
+              const distinctDays = Array.from(
+                new Set(
+                  allTimetable
+                    .map((t: any) => String(t.dayOfWeek || '').trim())
+                    .filter(Boolean)
+                )
+              ) as string[];
 
-                  return (
-                    <div className="space-y-2.5">
-                      {displayedStudentNotices.map((n: any) => {
-                        const isPinned = Boolean(n.isPinned);
-                        return (
-                          <div
-                            key={n.id}
-                            className={`p-3.5 rounded-xl border transition-all space-y-1.5 text-xs ${
-                              isPinned
-                                ? 'bg-[#FFFBEB] border-amber-300 ring-1 ring-amber-400/40 shadow-xs'
-                                : 'bg-[#FCF8F5] border-[#E5DACE]'
-                            }`}
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <p className="font-bold text-[#171613] flex items-center gap-1.5">
-                                {isPinned && <Pin className="h-3.5 w-3.5 text-amber-600 shrink-0" />}
-                                <span>{n.title}</span>
+              const filteredTimetable = allTimetable.filter((t: any) => {
+                if (timetableDayFilter === 'all') return true;
+                if (timetableDayFilter === 'today') {
+                  return String(t.dayOfWeek || '').trim().toLowerCase() === todayWeekday.toLowerCase();
+                }
+                return String(t.dayOfWeek || '').trim().toLowerCase() === timetableDayFilter.toLowerCase();
+              });
+
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Notices Column */}
+                  <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                    <div className="px-5 py-4 border-b border-[#F2EDE5] dark:border-[#262626] flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold flex items-center gap-2 text-[#171613] dark:text-white">
+                        <Bell className="h-4 w-4" style={{ color: themePrimary }} />
+                        <span>Institute & Batch Notices</span>
+                      </h3>
+                      <span className="text-[11px] font-semibold text-[#7C766C] dark:text-[#9A948A]">
+                        {allNotices.length} Total
+                      </span>
+                    </div>
+
+                    {allNotices.length === 0 ? (
+                      <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                        No announcements published yet.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                        {allNotices.map((n: any) => {
+                          const isPinned = Boolean(n.isPinned);
+                          return (
+                            <div
+                              key={n.id}
+                              className={`px-5 py-4 transition-colors space-y-1.5 text-xs ${
+                                isPinned
+                                  ? 'bg-amber-50/60 dark:bg-amber-950/20'
+                                  : 'hover:bg-[#FAF8F4] dark:hover:bg-[#222222]'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="font-semibold text-[#171613] dark:text-white flex items-center gap-1.5">
+                                  {isPinned && (
+                                    <Pin className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                  )}
+                                  <span>{n.title}</span>
+                                </p>
+                                {isPinned ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 font-bold text-[9px] uppercase tracking-wider shrink-0">
+                                    Important
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-md bg-[#F5F2EC] dark:bg-[#252525] text-[#625F58] dark:text-[#A19D95] font-medium text-[9px] shrink-0">
+                                    {n.targetScope === 'institute' ? 'Institute-wide' : 'Batch Notice'}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[#625F58] dark:text-[#B9B4AC] text-xs leading-relaxed">
+                                {n.description}
                               </p>
-                              {isPinned ? (
-                                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[9px] uppercase tracking-wider shrink-0">
-                                  Important Notice
+                              <div className="text-[10px] text-[#8C867C] dark:text-[#9A948A] flex items-center justify-between pt-0.5">
+                                <span>By {n.createdByName || 'Instructor'}</span>
+                                <span>
+                                  {n.createdAt
+                                    ? new Date(n.createdAt).toLocaleDateString('en-US', {
+                                        month: 'short',
+                                        day: 'numeric',
+                                        year: 'numeric'
+                                      })
+                                    : 'Recent'}
                                 </span>
-                              ) : (
-                                <span className="px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 font-medium text-[9px] shrink-0">
-                                  {n.targetScope === 'institute' ? 'Institute-wide' : 'Batch Notice'}
-                                </span>
-                              )}
+                              </div>
                             </div>
-                            <p className="text-[#625F58] text-[11px] leading-relaxed">{n.description}</p>
-                            <div className="text-[10px] text-[#A8A499] flex items-center justify-between pt-0.5">
-                              <span>By {n.createdByName || 'Instructor'}</span>
-                              <span>
-                                {n.createdAt
-                                  ? new Date(n.createdAt).toLocaleDateString('en-US', {
-                                      month: 'short',
-                                      day: 'numeric',
-                                      year: 'numeric'
-                                    })
-                                  : 'Recent'}
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Timetable Column */}
+                  <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#1B1B1B] border border-[#EAE4DA] dark:border-[#282828] shadow-[0_1px_2px_rgba(17,17,17,0.04)] overflow-hidden">
+                    <div className="px-5 py-4 border-b border-[#F2EDE5] dark:border-[#262626] flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold flex items-center gap-2 text-[#171613] dark:text-white">
+                        <Calendar className="h-4 w-4" style={{ color: themePrimary }} />
+                        <span>Batch Timetable</span>
+                      </h3>
+                      <span className="text-[11px] font-semibold text-[#7C766C] dark:text-[#9A948A]">
+                        {allTimetable.length} {allTimetable.length === 1 ? 'Slot' : 'Slots'}
+                      </span>
+                    </div>
+
+                    {allTimetable.length > 0 && (
+                      <div className="px-5 py-3 border-b border-[#F2EDE5] dark:border-[#262626] bg-[#FAF8F4]/70 dark:bg-[#161616]/40">
+                        <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#EFECE5] dark:bg-[#222222]">
+                          {[
+                            { id: 'all', label: 'All' },
+                            { id: 'today', label: `Today (${todayWeekday.slice(0, 3)})` },
+                            ...distinctDays.map(d => ({ id: d, label: d.slice(0, 3) }))
+                          ].map(pill => {
+                            const active = timetableDayFilter === pill.id;
+                            return (
+                              <button
+                                key={pill.id}
+                                type="button"
+                                onClick={() => setTimetableDayFilter(pill.id)}
+                                style={active ? { color: themePrimary } : undefined}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-all ${
+                                  active
+                                    ? 'bg-white dark:bg-[#161616] shadow-2xs'
+                                    : 'text-[#625F58] dark:text-[#A19D95] hover:text-[#171613] dark:hover:text-white'
+                                }`}
+                              >
+                                {pill.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {allTimetable.length === 0 ? (
+                      <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                        No class slots scheduled for your batch.
+                      </p>
+                    ) : filteredTimetable.length === 0 ? (
+                      <p className="text-xs text-[#7C766C] dark:text-[#9A948A] p-5">
+                        No classes scheduled for this day filter.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-[#F2EDE5] dark:divide-[#262626]">
+                        {filteredTimetable.map((t: any) => {
+                          const isToday =
+                            String(t.dayOfWeek || '').trim().toLowerCase() === todayWeekday.toLowerCase();
+                          return (
+                            <div
+                              key={t.id}
+                              className="px-5 py-3 hover:bg-[#FAF8F4] dark:hover:bg-[#222222] transition-colors text-xs flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="font-semibold text-[#171613] dark:text-white truncate">
+                                    {t.subject}
+                                  </p>
+                                  {isToday && (
+                                    <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                                      Today
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-[#7C766C] dark:text-[#9A948A]">
+                                  {t.dayOfWeek} • {t.teacherName || 'Faculty'}
+                                </p>
+                              </div>
+                              <span
+                                className="font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg shrink-0 tabular-nums"
+                                style={{
+                                  backgroundColor: hexToRgba(themePrimary, 0.1),
+                                  color: themePrimary
+                                }}
+                              >
+                                {t.startTime} - {t.endTime}
                               </span>
                             </div>
-                          </div>
-                        );
-                      })}
-
-                      {allStudentNotices.length > 2 && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAllStudentNotices(prev => !prev)}
-                          className="w-full py-1.5 rounded-lg border border-[#E5DACE] dark:border-[#383838] bg-white dark:bg-[#252525] hover:bg-[#FCF8F5] dark:hover:bg-[#2C2C2C] text-[11px] font-bold text-[#7C4DEF] dark:text-[#C3B1FF] cursor-pointer flex items-center justify-center gap-1 transition-all shadow-xs"
-                        >
-                          <span>
-                            {showAllStudentNotices
-                              ? 'Show Fewer Notices (Top 2)'
-                              : `View All Notices (${allStudentNotices.length})`}
-                          </span>
-                          {showAllStudentNotices ? (
-                            <ChevronUp className="h-3 w-3" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3" />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
-
-              <div className="p-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1E] border border-[#E5DACE] dark:border-[#2E2E2E] space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold flex items-center gap-2">
-                    <Calendar className="h-4 w-4 text-[#7C4DEF]" />
-                    <span>Batch Timetable</span>
-                  </h3>
-                  {(studentPortalData.timetable || []).length > 0 && (
-                    <span className="text-[10px] text-[#625F58] font-bold">
-                      {(studentPortalData.timetable || []).length} Slots
-                    </span>
-                  )}
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
+              );
+            })()}
+          </main>
 
-                {(() => {
-                  const allStudentTt = studentPortalData.timetable || [];
-                  const displayedStudentTt = showAllStudentTimetable
-                    ? allStudentTt
-                    : allStudentTt.slice(0, 7);
-
-                  if (allStudentTt.length === 0) {
-                    return <p className="text-xs text-[#625F58]">No class slots scheduled for your batch.</p>;
-                  }
-
-                  return (
-                    <div className="space-y-2">
-                      {displayedStudentTt.map((t: any) => (
-                        <div
-                          key={t.id}
-                          className="p-2.5 rounded-xl bg-[#FCF8F5] dark:bg-[#252525] border border-[#E5DACE] dark:border-[#383838] text-xs flex items-center justify-between"
-                        >
-                          <div>
-                            <p className="font-bold text-[#171613]">{t.subject}</p>
-                            <p className="text-[10px] text-[#625F58]">
-                              {t.dayOfWeek} • {t.teacherName || 'Faculty'}
-                            </p>
-                          </div>
-                          <span className="font-mono text-[11px] font-bold text-[#7C4DEF] bg-[#E9DFFF]/40 px-2 py-0.5 rounded">
-                            {t.startTime} - {t.endTime}
-                          </span>
-                        </div>
-                      ))}
-
-                      {allStudentTt.length > 7 && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAllStudentTimetable(prev => !prev)}
-                          className="w-full py-1.5 rounded-lg border border-[#E5DACE] dark:border-[#383838] bg-white dark:bg-[#252525] hover:bg-[#FCF8F5] dark:hover:bg-[#2C2C2C] text-[11px] font-bold text-[#7C4DEF] dark:text-[#C3B1FF] cursor-pointer flex items-center justify-center gap-1 transition-all shadow-xs"
-                        >
-                          <span>
-                            {showAllStudentTimetable
-                              ? 'Show Fewer (Top 7)'
-                              : `View All Timetable Slots (${allStudentTt.length})`}
-                          </span>
-                          {showAllStudentTimetable ? (
-                            <ChevronUp className="h-3 w-3" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3" />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
-            </div>
-          </div>
+          {/* Mobile Bottom Quick Navigation Bar */}
+          <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#161616]/95 backdrop-blur-md border-t border-[#EAE4DA] dark:border-[#262626] px-2 py-1.5 flex items-center justify-around">
+            {[
+              { id: 'overview' as StudentNavTab, label: 'Home', icon: LayoutDashboard },
+              { id: 'materials' as StudentNavTab, label: 'Material', icon: FolderKanban },
+              { id: 'exams' as StudentNavTab, label: 'Exams', icon: ClipboardList },
+              ...(isAttendanceEnabled
+                ? [{ id: 'attendance' as StudentNavTab, label: 'Attend', icon: QrCode }]
+                : isClassroomEnabled
+                  ? [{ id: 'classroom' as StudentNavTab, label: 'Class', icon: BookOpen }]
+                  : [{ id: 'reports' as StudentNavTab, label: 'Reports', icon: FileBarChart2 }])
+            ].map(item => {
+              const Icon = item.icon;
+              const active = studentTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => openTab(item.id)}
+                  style={active ? { color: themePrimary } : undefined}
+                  className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] cursor-pointer ${
+                    active ? 'font-bold' : 'font-medium text-[#625F58] dark:text-[#A19D95]'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-medium text-[#625F58] dark:text-[#A19D95] cursor-pointer"
+            >
+              <Menu className="h-4 w-4" />
+              <span>More</span>
+            </button>
+          </nav>
         </div>
-
-        {/* Permanent Student "My Reports" Modal */}
-        <StudentMyReportsModal
-          open={showMyReportsModal}
-          instituteId={selectedInstituteId}
-          apiFetch={apiFetch}
-          onClose={() => setShowMyReportsModal(false)}
-          onOpenDetailedReport={(examId) => handleOpenStudentExamReport(examId)}
-          initialTab={myReportsInitialTab}
-          themePrimary={themePrimary}
-        />
 
         {/* Detailed Solutions & Leaderboard Modal for Students */}
         {renderDetailedReportModal()}
 
-        {showAttendanceModal && (
+        {isAttendanceEnabled && showAttendanceModal && (
           <InstituteAttendanceStudentModal
             instituteId={selectedInstituteId}
             studentId={studentPortalData.member?.id || studentPortalData.member?.userId || ''}

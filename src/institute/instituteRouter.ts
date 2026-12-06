@@ -157,6 +157,11 @@ function sanitizeInstituteForRole(inst: Institute, role: string): any {
   if (role === 'institute_student' || role === 'teacher') {
     delete copy.defaultStudentPassword;
     delete copy.defaultTeacherPassword;
+    if (copy.featureFlags && typeof copy.featureFlags === 'object') {
+      const safeFlags = { ...copy.featureFlags };
+      delete safeFlags.parentNotifications;
+      copy.featureFlags = safeFlags;
+    }
   }
   return copy;
 }
@@ -4653,7 +4658,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
 
     return res.json({
       success: true,
-      institute: ctx.institute,
+      institute: sanitizeInstituteForRole(ctx.institute, ctx.effectiveRole),
       member,
       batches: allBatches,
       assignedMaterials,
@@ -7234,6 +7239,8 @@ ${combinedContent}
         discoverySource,
         defaultStudentPassword,
         defaultTeacherPassword,
+        enableClassroom,
+        enableAttendance,
         currentPassword,
         newPassword,
         confirmPassword
@@ -7353,8 +7360,17 @@ ${combinedContent}
         passwordChanged = true;
       }
 
+      if (enableClassroom !== undefined || enableAttendance !== undefined) {
+        inst.featureFlags = {
+          ...(inst.featureFlags || {}),
+          ...(enableClassroom !== undefined ? { enableClassroom: Boolean(enableClassroom) } : {}),
+          ...(enableAttendance !== undefined ? { enableAttendance: Boolean(enableAttendance) } : {})
+        };
+      }
+
       inst.updatedAt = new Date().toISOString();
       instituteStore.setInstitutes(institutes);
+      await instituteStore.flushCriticalSync();
 
       return res.json({
         success: true,
@@ -7649,6 +7665,8 @@ ${combinedContent}
           enableMasterQuiz: inst.featureFlags?.enableMasterQuiz ?? true,
           enableMindMaps: inst.featureFlags?.enableMindMaps ?? true,
           enableFlashcards: inst.featureFlags?.enableFlashcards ?? true,
+          enableClassroom: inst.featureFlags?.enableClassroom !== false,
+          enableAttendance: inst.featureFlags?.enableAttendance !== false,
           removeWatermark: Boolean(inst.featureFlags?.removeWatermark)
         },
         studentCount,
