@@ -491,15 +491,7 @@ export class InstituteDataStore {
       // 4. Sync Folders (Subject & Chapter Hierarchy)
       if (Array.isArray(this.data.folders) && this.data.folders.length > 0) {
         try {
-          const rows = this.data.folders.map(f => ({
-            id: String(f.id),
-            institute_id: String(f.instituteId),
-            name: String(f.name || 'Untitled Folder'),
-            subject: f.subject || null,
-            parent_folder_id: f.parentFolderId || null,
-            created_by: f.createdBy || null,
-            created_at: f.createdAt || new Date().toISOString()
-          }));
+          const rows = this.data.folders.map(f => this.serializeFolderRow(f));
           await client.from('institute_folders').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing folders:', (e as any)?.message || e);
@@ -510,27 +502,7 @@ export class InstituteDataStore {
       if (Array.isArray(this.data.masterContents) && this.data.masterContents.length > 0) {
         try {
           const validFolderIds = new Set((this.data.folders || []).map(f => f.id));
-          const rows = this.data.masterContents.map(mc => ({
-            id: String(mc.id),
-            institute_id: String(mc.instituteId),
-            folder_id: mc.folderId && validFolderIds.has(mc.folderId) ? mc.folderId : null,
-            title: String(mc.title || ''),
-            subject: mc.subject || '',
-            topic: mc.topic || '',
-            language: mc.language || 'English',
-            content_type: mc.contentType || 'notes',
-            version: Number(mc.version || 1),
-            version_history: Array.isArray(mc.versionHistory) ? mc.versionHistory : [],
-            source_note_id: mc.sourceNoteId || null,
-            payload: mc.contentPayload || mc.payload || {},
-            status: mc.status || 'published',
-            ai_generation_count: Number(mc.aiGenerationCount || 1),
-            credits_charged: Number(mc.creditsCharged || 1),
-            created_by: String(mc.createdByUserId || mc.createdBy || ''),
-            created_by_name: mc.createdByName || '',
-            created_at: mc.createdAt || new Date().toISOString(),
-            updated_at: mc.updatedAt || new Date().toISOString()
-          }));
+          const rows = this.data.masterContents.map(mc => this.serializeMasterContentRow(mc, validFolderIds));
           await client.from('institute_master_contents').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing masterContents:', (e as any)?.message || e);
@@ -540,20 +512,7 @@ export class InstituteDataStore {
       // 6. Sync Assignments (Batch Distribution Links)
       if (Array.isArray(this.data.assignments) && this.data.assignments.length > 0) {
         try {
-          const rows = this.data.assignments.map(a => ({
-            id: String(a.id),
-            institute_id: String(a.instituteId),
-            master_content_id: String(a.masterContentId || a.id),
-            master_content_version: Number(a.masterContentVersion || 1),
-            batch_ids: Array.isArray(a.batchIds) ? a.batchIds : [],
-            student_user_ids: Array.isArray(a.studentUserIds) ? a.studentUserIds : [],
-            due_date: a.dueDate || null,
-            instructions: a.instructions || '',
-            published: Boolean(a.published !== false),
-            assigned_by: String(a.assignedByUserId || a.assignedBy || ''),
-            assigned_by_name: a.assignedByName || '',
-            created_at: a.createdAt || new Date().toISOString()
-          }));
+          const rows = this.data.assignments.map(a => this.serializeAssignmentRow(a));
           await client.from('institute_assignments').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
         } catch (e) {
           console.warn('[InstituteStore Sync] Error syncing assignments:', (e as any)?.message || e);
@@ -563,39 +522,11 @@ export class InstituteDataStore {
       // 7. Sync Student Progress (Private Annotations & Progress)
       if (Array.isArray(this.data.studentProgress) && this.data.studentProgress.length > 0) {
         try {
-          const rows = this.data.studentProgress.map(p => ({
-            id: String(p.id),
-            institute_id: String(p.instituteId),
-            student_user_id: String(p.studentUserId),
-            assignment_id: String(p.assignmentId),
-            master_content_id: String(p.masterContentId),
-            status: p.status || 'not_started',
-            progress_percent: Number(p.progressPercent || 0),
-            personal_notes: p.personalNotes || '',
-            added_to_workspace: Boolean(p.addedToWorkspace),
-            workspace_note_id: p.workspaceNoteId || null,
-            last_accessed_at: p.lastAccessedAt || new Date().toISOString(),
-            completed_at: p.completedAt || null,
-            created_at: p.createdAt || new Date().toISOString(),
-            updated_at: p.updatedAt || new Date().toISOString()
-          }));
+          const { fullRows, baseRows } = this.serializeStudentProgressRows(this.data.studentProgress);
           const { error: progErr } = await client
             .from('institute_student_progress')
-            .upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+            .upsert(sanitizeForPostgres(fullRows), { onConflict: 'id' });
           if (progErr && this.isMissingTableOrColumnError(progErr)) {
-            const baseRows = this.data.studentProgress.map(p => ({
-              id: String(p.id),
-              institute_id: String(p.instituteId),
-              student_user_id: String(p.studentUserId),
-              assignment_id: String(p.assignmentId),
-              master_content_id: String(p.masterContentId),
-              status: p.status || 'not_started',
-              progress_percent: Number(p.progressPercent || 0),
-              personal_notes: p.personalNotes || '',
-              added_to_workspace: Boolean(p.addedToWorkspace),
-              last_accessed_at: p.lastAccessedAt || new Date().toISOString(),
-              completed_at: p.completedAt || null
-            }));
             await client.from('institute_student_progress').upsert(sanitizeForPostgres(baseRows), { onConflict: 'id' });
           }
         } catch (e) {
@@ -1515,6 +1446,61 @@ export class InstituteDataStore {
     return false;
   }
 
+  public async deleteMasterContentFromCloud(instituteId: string, contentId: string): Promise<boolean> {
+    this.reloadIfChanged();
+    let didChange = false;
+    const content = (this.data.masterContents || []).find(
+      c =>
+        (c.id === contentId || c.sourceNoteId === contentId || (c as any).originalNoteId === contentId) &&
+        c.instituteId === instituteId &&
+        c.status !== 'archived'
+    );
+    const resolvedId = content?.id || contentId;
+    if (content) {
+      content.status = 'archived';
+      content.updatedAt = new Date().toISOString();
+      didChange = true;
+    }
+
+    if (Array.isArray(this.data.assignments)) {
+      const before = this.data.assignments.length;
+      this.data.assignments = this.data.assignments.filter(
+        a =>
+          !(
+            a.instituteId === instituteId &&
+            (a.masterContentId === contentId || a.id === contentId || a.masterContentId === resolvedId)
+          )
+      );
+      if (this.data.assignments.length !== before) {
+        didChange = true;
+      }
+    }
+
+    if (didChange) {
+      this.writeLocalDiskCache();
+    }
+
+    const client = USE_SUPABASE ? this.getSupabaseClient() : null;
+    if (client) {
+      const targetIds = Array.from(new Set([contentId, resolvedId].filter(Boolean)));
+      await Promise.allSettled([
+        client
+          .from('institute_master_contents')
+          .update({ status: 'archived', updated_at: new Date().toISOString() })
+          .eq('institute_id', instituteId)
+          .in('id', targetIds),
+        client
+          .from('institute_assignments')
+          .delete()
+          .eq('institute_id', instituteId)
+          .in('master_content_id', targetIds)
+      ]);
+      didChange = true;
+    }
+
+    return didChange;
+  }
+
   public deleteAssignment(instituteId: string, assignmentId: string): boolean {
     this.reloadIfChanged();
     const initialLen = (this.data.assignments || []).length;
@@ -1534,6 +1520,43 @@ export class InstituteDataStore {
       return true;
     }
     return false;
+  }
+
+  public async deleteAssignmentFromCloud(instituteId: string, assignmentId: string): Promise<boolean> {
+    this.reloadIfChanged();
+    const initialLen = (this.data.assignments || []).length;
+    this.data.assignments = (this.data.assignments || []).filter(
+      a => !(a.instituteId === instituteId && (a.id === assignmentId || a.masterContentId === assignmentId))
+    );
+    const removedLocal = this.data.assignments.length !== initialLen;
+    if (removedLocal) {
+      this.writeLocalDiskCache();
+    }
+
+    const client = USE_SUPABASE ? this.getSupabaseClient() : null;
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: byId, error: err1 } = await client
+          .from('institute_assignments')
+          .delete()
+          .match({ institute_id: instituteId, id: assignmentId })
+          .select('id');
+        if (!err1 && Array.isArray(byId) && byId.length > 0) deletedInCloud = true;
+        if (!deletedInCloud) {
+          const { data: byContent, error: err2 } = await client
+            .from('institute_assignments')
+            .delete()
+            .match({ institute_id: instituteId, master_content_id: assignmentId })
+            .select('id');
+          if (!err2 && Array.isArray(byContent) && byContent.length > 0) deletedInCloud = true;
+        }
+      } catch (e: any) {
+        console.warn('[InstituteStore] deleteAssignmentFromCloud warning:', e?.message || e);
+      }
+    }
+
+    return removedLocal || deletedInCloud;
   }
 
   public unassignMasterContent(instituteId: string, masterContentId: string): boolean {
@@ -1557,12 +1580,174 @@ export class InstituteDataStore {
     return false;
   }
 
+  public async unassignMasterContentFromCloud(instituteId: string, masterContentId: string): Promise<boolean> {
+    this.reloadIfChanged();
+    const initialLen = (this.data.assignments || []).length;
+    this.data.assignments = (this.data.assignments || []).filter(
+      a => !(a.instituteId === instituteId && (a.masterContentId === masterContentId || a.id === masterContentId))
+    );
+    const removedLocal = this.data.assignments.length !== initialLen;
+    if (removedLocal) {
+      this.writeLocalDiskCache();
+    }
+
+    const client = USE_SUPABASE ? this.getSupabaseClient() : null;
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: delRows, error } = await client
+          .from('institute_assignments')
+          .delete()
+          .match({ institute_id: instituteId, master_content_id: masterContentId })
+          .select('id');
+        if (!error && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInCloud = true;
+        }
+      } catch (e: any) {
+        console.warn('[InstituteStore] unassignMasterContentFromCloud warning:', e?.message || e);
+      }
+    }
+
+    return removedLocal || deletedInCloud;
+  }
+
+  public async flushLearningMaterialsToSupabase(instituteId: string): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client || !instituteId) return;
+
+    const instFolders = (this.data.folders || []).filter(f => f.instituteId === instituteId);
+    const validFolderIds = new Set(instFolders.map(f => f.id));
+    const instContents = (this.data.masterContents || []).filter(mc => mc.instituteId === instituteId);
+    const instAssignments = (this.data.assignments || []).filter(a => a.instituteId === instituteId);
+    const instProgress = (this.data.studentProgress || []).filter(p => p.instituteId === instituteId);
+
+    if (instFolders.length > 0) {
+      try {
+        const rows = instFolders.map(f => this.serializeFolderRow(f));
+        const { error } = await client.from('institute_folders').upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+        if (error) console.warn('[InstituteStore] flush folders warning:', error.message);
+      } catch (e: any) {
+        console.warn('[InstituteStore] flush folders error:', e?.message || e);
+      }
+    }
+
+    if (instContents.length > 0) {
+      try {
+        const rows = instContents.map(mc => this.serializeMasterContentRow(mc, validFolderIds));
+        const { error } = await client
+          .from('institute_master_contents')
+          .upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+        if (error) {
+          console.warn('[InstituteStore] flush masterContents warning:', error.message);
+        }
+      } catch (e: any) {
+        console.warn('[InstituteStore] flush masterContents error:', e?.message || e);
+      }
+    }
+
+    if (instAssignments.length > 0) {
+      try {
+        const rows = instAssignments.map(a => this.serializeAssignmentRow(a));
+        const { error } = await client
+          .from('institute_assignments')
+          .upsert(sanitizeForPostgres(rows), { onConflict: 'id' });
+        if (error) {
+          console.warn('[InstituteStore] flush assignments warning:', error.message);
+        }
+      } catch (e: any) {
+        console.warn('[InstituteStore] flush assignments error:', e?.message || e);
+      }
+    }
+
+    if (instProgress.length > 0) {
+      try {
+        const { fullRows, baseRows } = this.serializeStudentProgressRows(instProgress);
+        const { error: progErr } = await client
+          .from('institute_student_progress')
+          .upsert(sanitizeForPostgres(fullRows), { onConflict: 'id' });
+        if (progErr && this.isMissingTableOrColumnError(progErr)) {
+          await client
+            .from('institute_student_progress')
+            .upsert(sanitizeForPostgres(baseRows), { onConflict: 'id' });
+        } else if (progErr) {
+          console.warn('[InstituteStore] flush studentProgress warning:', progErr.message);
+        }
+      } catch (e: any) {
+        console.warn('[InstituteStore] flush studentProgress error:', e?.message || e);
+      }
+    }
+  }
+
+  public async refreshLearningMaterialsFromSupabase(instituteId: string): Promise<void> {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client || !instituteId) return;
+
+    try {
+      const [foldersRes, mcRes, assignRes, progRes] = await Promise.all([
+        client.from('institute_folders').select('*').eq('institute_id', instituteId),
+        client.from('institute_master_contents').select('*').eq('institute_id', instituteId),
+        client.from('institute_assignments').select('*').eq('institute_id', instituteId),
+        client.from('institute_student_progress').select('*').eq('institute_id', instituteId)
+      ]);
+
+      let changed = false;
+
+      if (!foldersRes.error && Array.isArray(foldersRes.data)) {
+        const otherFolders = (this.data.folders || []).filter(f => f.instituteId !== instituteId);
+        const cloudFolders = foldersRes.data.map((f: any) => this.mapSupabaseFolderRow(f));
+        this.data.folders = [...cloudFolders, ...otherFolders];
+        changed = true;
+      }
+
+      const instMasterMap = new Map<string, any>();
+      if (!mcRes.error && Array.isArray(mcRes.data)) {
+        const otherContents = (this.data.masterContents || []).filter(mc => mc.instituteId !== instituteId);
+        const cloudContents = mcRes.data.map((mc: any) => {
+          const mapped = this.mapSupabaseMasterContentRow(mc);
+          instMasterMap.set(mapped.id, mapped);
+          return mapped;
+        });
+        this.data.masterContents = [...cloudContents, ...otherContents];
+        changed = true;
+      } else {
+        for (const mc of this.data.masterContents || []) {
+          if (mc.instituteId === instituteId) instMasterMap.set(mc.id, mc);
+        }
+      }
+
+      if (!assignRes.error && Array.isArray(assignRes.data)) {
+        const otherAssignments = (this.data.assignments || []).filter(a => a.instituteId !== instituteId);
+        const cloudAssignments = assignRes.data.map((a: any) => this.mapSupabaseAssignmentRow(a, instMasterMap));
+        this.data.assignments = [...cloudAssignments, ...otherAssignments];
+        changed = true;
+      }
+
+      if (!progRes.error && Array.isArray(progRes.data)) {
+        const otherProgress = (this.data.studentProgress || []).filter(p => p.instituteId !== instituteId);
+        const cloudProgress = progRes.data.map((p: any) => this.mapSupabaseStudentProgressRow(p));
+        this.data.studentProgress = [...cloudProgress, ...otherProgress];
+        changed = true;
+      }
+
+      if (changed) {
+        this.writeLocalDiskCache();
+      }
+    } catch (e: any) {
+      console.warn('[InstituteStore] refreshLearningMaterialsFromSupabase warning:', e?.message || e);
+    }
+  }
+
   public getAssignments(): InstituteAssignment[] {
     this.reloadIfChanged();
     const list = this.data.assignments || [];
     for (const a of list) {
       if (!Array.isArray(a.batchIds)) a.batchIds = [];
       if (!Array.isArray(a.studentUserIds)) a.studentUserIds = [];
+      if (!a.status) {
+        a.status = (a as any).published === false ? 'archived' : 'active';
+      }
     }
     return list;
   }
@@ -2298,6 +2483,198 @@ export class InstituteDataStore {
     };
   }
 
+  private mapSupabaseFolderRow(f: any): InstituteFolder {
+    return {
+      id: String(f.id),
+      instituteId: String(f.institute_id),
+      name: String(f.name || 'Untitled Folder'),
+      subject: f.subject || '',
+      topic: f.topic || '',
+      parentFolderId: f.parent_folder_id || null,
+      createdByUserId: String(f.created_by || f.created_by_user_id || ''),
+      createdBy: f.created_by || undefined,
+      status: f.status === 'archived' ? 'archived' : 'active',
+      createdAt: f.created_at || new Date().toISOString(),
+      updatedAt: f.updated_at || f.created_at || new Date().toISOString()
+    };
+  }
+
+  private mapSupabaseMasterContentRow(mc: any): InstituteMasterContent {
+    const payload = mc.payload || mc.content_payload || {};
+    return {
+      id: String(mc.id),
+      instituteId: String(mc.institute_id),
+      folderId: mc.folder_id || null,
+      title: String(mc.title || ''),
+      subject: mc.subject || '',
+      topic: mc.topic || '',
+      language: mc.language || 'English',
+      contentType: mc.content_type || 'note',
+      version: Number(mc.version || 1),
+      versionHistory: Array.isArray(mc.version_history) ? mc.version_history : [],
+      sourceNoteId: mc.source_note_id || null,
+      contentPayload: payload,
+      payload,
+      createdByUserId: String(mc.created_by || mc.created_by_user_id || ''),
+      createdByName: mc.created_by_name || '',
+      aiGenerationCount: Number(mc.ai_generation_count || 1),
+      creditsCharged: Number(mc.credits_charged || 1),
+      status: mc.status || 'published',
+      createdAt: mc.created_at || new Date().toISOString(),
+      updatedAt: mc.updated_at || mc.created_at || new Date().toISOString()
+    } as any;
+  }
+
+  private mapSupabaseAssignmentRow(a: any, masterMap?: Map<string, any>): InstituteAssignment {
+    const mc = masterMap?.get(a.master_content_id);
+    const resolvedStatus: 'active' | 'archived' =
+      a.status === 'archived' || a.status === 'revoked' || a.published === false
+        ? 'archived'
+        : 'active';
+    const batchIds = Array.isArray(a.batch_ids) ? a.batch_ids : [];
+    const studentUserIds = Array.isArray(a.student_user_ids)
+      ? a.student_user_ids
+      : Array.isArray(a.student_ids)
+        ? a.student_ids
+        : [];
+    return {
+      id: String(a.id),
+      instituteId: String(a.institute_id),
+      masterContentId: String(a.master_content_id),
+      masterContentVersion: Number(a.master_content_version || 1),
+      contentType: a.content_type || mc?.contentType || 'note',
+      title: String(a.title || mc?.title || 'Study Material'),
+      targetType: batchIds.length > 0 ? 'batch' : 'student',
+      batchIds,
+      studentUserIds,
+      assignedByUserId: String(a.assigned_by || a.assigned_by_user_id || ''),
+      assignedByName: a.assigned_by_name || '',
+      instructions: a.instructions || '',
+      status: resolvedStatus,
+      published: resolvedStatus === 'active',
+      dueDate: a.due_date || a.due_at || null,
+      createdAt: a.created_at || a.assigned_at || new Date().toISOString()
+    };
+  }
+
+  private mapSupabaseStudentProgressRow(p: any): InstituteStudentProgress {
+    const resolvedCompletion = (p.completion_status || p.status || 'not_started') as
+      | 'not_started'
+      | 'in_progress'
+      | 'completed';
+    return {
+      id: String(p.id),
+      instituteId: String(p.institute_id),
+      studentUserId: String(p.student_user_id || p.student_id || ''),
+      assignmentId: String(p.assignment_id || ''),
+      masterContentId: String(p.master_content_id || ''),
+      status: resolvedCompletion,
+      completionStatus: resolvedCompletion,
+      progressPercent: Number(p.progress_percent || 0),
+      personalNotes: p.personal_notes || '',
+      addedToWorkspace: Boolean(p.added_to_workspace),
+      workspaceNoteId: p.workspace_note_id || undefined,
+      attemptsCount: Number(p.attempts_count || 0),
+      attemptHistory: Array.isArray(p.attempt_history) ? p.attempt_history : [],
+      flashcardMasteredIds: Array.isArray(p.flashcard_mastered_ids) ? p.flashcard_mastered_ids : [],
+      learningPathCompletedLessons: Array.isArray(p.learning_path_completed_lessons)
+        ? p.learning_path_completed_lessons
+        : [],
+      xpAwardedTotal: Number(p.xp_awarded_total || 0),
+      timeSpentSeconds: Number(p.time_spent_seconds || 0),
+      lastAccessedAt: p.last_accessed_at || new Date().toISOString(),
+      completedAt: p.completed_at || undefined,
+      createdAt: p.created_at || undefined,
+      updatedAt: p.updated_at || undefined
+    } as any;
+  }
+
+  private serializeFolderRow(f: any) {
+    return {
+      id: String(f.id),
+      institute_id: String(f.instituteId),
+      name: String(f.name || 'Untitled Folder'),
+      subject: f.subject || null,
+      parent_folder_id: f.parentFolderId || null,
+      created_by: f.createdBy || f.createdByUserId || null,
+      created_at: f.createdAt || new Date().toISOString()
+    };
+  }
+
+  private serializeMasterContentRow(mc: any, validFolderIds: Set<string>) {
+    return {
+      id: String(mc.id),
+      institute_id: String(mc.instituteId),
+      folder_id: mc.folderId && validFolderIds.has(mc.folderId) ? mc.folderId : null,
+      title: String(mc.title || ''),
+      subject: mc.subject || '',
+      topic: mc.topic || '',
+      language: mc.language || 'English',
+      content_type: mc.contentType || 'note',
+      version: Number(mc.version || 1),
+      version_history: Array.isArray(mc.versionHistory) ? mc.versionHistory : [],
+      source_note_id: mc.sourceNoteId || null,
+      payload: mc.contentPayload || mc.payload || {},
+      status: mc.status || 'published',
+      ai_generation_count: Number(mc.aiGenerationCount || 1),
+      credits_charged: Number(mc.creditsCharged || 1),
+      created_by: String(mc.createdByUserId || mc.createdBy || ''),
+      created_by_name: mc.createdByName || '',
+      created_at: mc.createdAt || new Date().toISOString(),
+      updated_at: mc.updatedAt || new Date().toISOString()
+    };
+  }
+
+  private serializeAssignmentRow(a: any) {
+    return {
+      id: String(a.id),
+      institute_id: String(a.instituteId),
+      master_content_id: String(a.masterContentId || a.id),
+      master_content_version: Number(a.masterContentVersion || 1),
+      batch_ids: Array.isArray(a.batchIds) ? a.batchIds : [],
+      student_user_ids: Array.isArray(a.studentUserIds) ? a.studentUserIds : [],
+      due_date: a.dueDate || null,
+      instructions: a.instructions || '',
+      published: Boolean(a.status !== 'archived' && a.status !== 'revoked' && a.published !== false),
+      assigned_by: String(a.assignedByUserId || a.assignedBy || ''),
+      assigned_by_name: a.assignedByName || '',
+      created_at: a.createdAt || new Date().toISOString()
+    };
+  }
+
+  private serializeStudentProgressRows(list: any[]) {
+    const fullRows = list.map(p => ({
+      id: String(p.id),
+      institute_id: String(p.instituteId),
+      student_user_id: String(p.studentUserId),
+      assignment_id: String(p.assignmentId),
+      master_content_id: String(p.masterContentId),
+      status: p.completionStatus || p.status || 'not_started',
+      progress_percent: Number(p.progressPercent || 0),
+      personal_notes: p.personalNotes || '',
+      added_to_workspace: Boolean(p.addedToWorkspace),
+      workspace_note_id: p.workspaceNoteId || null,
+      last_accessed_at: p.lastAccessedAt || new Date().toISOString(),
+      completed_at: p.completedAt || null,
+      created_at: p.createdAt || new Date().toISOString(),
+      updated_at: p.updatedAt || new Date().toISOString()
+    }));
+    const baseRows = list.map(p => ({
+      id: String(p.id),
+      institute_id: String(p.instituteId),
+      student_user_id: String(p.studentUserId),
+      assignment_id: String(p.assignmentId),
+      master_content_id: String(p.masterContentId),
+      status: p.completionStatus || p.status || 'not_started',
+      progress_percent: Number(p.progressPercent || 0),
+      personal_notes: p.personalNotes || '',
+      added_to_workspace: Boolean(p.addedToWorkspace),
+      last_accessed_at: p.lastAccessedAt || new Date().toISOString(),
+      completed_at: p.completedAt || null
+    }));
+    return { fullRows, baseRows };
+  }
+
   private applyHydratedSystemConfigs(configRows: any[] | null | undefined, validInstituteIds?: Set<string>): void {
     if (!Array.isArray(configRows) || configRows.length === 0) return;
 
@@ -2520,76 +2897,32 @@ export class InstituteDataStore {
       }
 
       if (Array.isArray(foldersRes.data)) {
-        this.data.folders = foldersRes.data.map((f: any) => ({
-          id: f.id,
-          instituteId: f.institute_id,
-          name: f.name,
-          subject: f.subject || undefined,
-          parentFolderId: f.parent_folder_id || undefined,
-          createdBy: f.created_by || undefined,
-          createdAt: f.created_at
-        }));
+        this.data.folders = foldersRes.data.map((f: any) => this.mapSupabaseFolderRow(f));
       }
 
+      const masterContentMap = new Map<string, any>();
       if (Array.isArray(mcRes.data)) {
-        this.data.masterContents = mcRes.data.map((mc: any) => ({
-          id: mc.id,
-          instituteId: mc.institute_id,
-          folderId: mc.folder_id || undefined,
-          title: mc.title,
-          subject: mc.subject || '',
-          topic: mc.topic || '',
-          language: mc.language || 'English',
-          contentType: mc.content_type || 'notes',
-          version: Number(mc.version || 1),
-          versionHistory: Array.isArray(mc.version_history) ? mc.version_history : [],
-          sourceNoteId: mc.source_note_id || undefined,
-          contentPayload: mc.payload || mc.content_payload || {},
-          payload: mc.payload || mc.content_payload || {},
-          createdByUserId: mc.created_by || mc.created_by_user_id || '',
-          createdByName: mc.created_by_name || '',
-          aiGenerationCount: Number(mc.ai_generation_count || 1),
-          creditsCharged: Number(mc.credits_charged || 1),
-          status: mc.status || 'published',
-          createdAt: mc.created_at,
-          updatedAt: mc.updated_at
-        } as any));
+        this.data.masterContents = mcRes.data.map((mc: any) => {
+          const mapped = this.mapSupabaseMasterContentRow(mc);
+          masterContentMap.set(mapped.id, mapped);
+          return mapped;
+        });
+      } else {
+        for (const mc of this.data.masterContents || []) {
+          masterContentMap.set(mc.id, mc);
+        }
       }
 
       if (Array.isArray(assignRes.data)) {
-        this.data.assignments = assignRes.data.map((a: any) => ({
-          id: a.id,
-          instituteId: a.institute_id,
-          masterContentId: a.master_content_id,
-          masterContentVersion: Number(a.master_content_version || 1),
-          batchIds: Array.isArray(a.batch_ids) ? a.batch_ids : [],
-          studentUserIds: Array.isArray(a.student_user_ids) ? a.student_user_ids : (Array.isArray(a.student_ids) ? a.student_ids : []),
-          assignedByUserId: a.assigned_by || a.assigned_by_user_id || '',
-          assignedByName: a.assigned_by_name || '',
-          instructions: a.instructions || '',
-          published: a.published !== false,
-          dueDate: a.due_date || a.due_at || undefined,
-          createdAt: a.created_at || a.assigned_at
-        } as any));
+        this.data.assignments = assignRes.data.map((a: any) =>
+          this.mapSupabaseAssignmentRow(a, masterContentMap)
+        );
       }
 
       if (Array.isArray(progRes.data)) {
-        this.data.studentProgress = progRes.data.map((p: any) => ({
-          id: p.id,
-          instituteId: p.institute_id,
-          studentUserId: p.student_user_id || p.student_id,
-          assignmentId: p.assignment_id || '',
-          masterContentId: p.master_content_id,
-          status: p.status || 'not_started',
-          progressPercent: Number(p.progress_percent || 0),
-          personalNotes: p.personal_notes || '',
-          addedToWorkspace: Boolean(p.added_to_workspace),
-          workspaceNoteId: p.workspace_note_id || undefined,
-          lastAccessedAt: p.last_accessed_at,
-          completedAt: p.completed_at || undefined,
-          createdAt: p.created_at,
-          updatedAt: p.updated_at
-        } as any));
+        this.data.studentProgress = progRes.data.map((p: any) =>
+          this.mapSupabaseStudentProgressRow(p)
+        );
       }
 
       if (Array.isArray(examsRes.data)) {

@@ -1815,7 +1815,10 @@ export function registerInstituteRoutes(app: Express, deps: InstituteRouterDepen
     if (!ctx) return;
 
     const { institute, effectiveRole, userId, member } = ctx;
-    await instituteStore.refreshMemberCrmMetaFromSupabase();
+    await Promise.all([
+      instituteStore.refreshMemberCrmMetaFromSupabase(),
+      instituteStore.refreshLearningMaterialsFromSupabase(institute.id)
+    ]);
     const allMembers = instituteStore
       .getMembers()
       .filter(m => m.instituteId === institute.id && m.status !== 'deleted');
@@ -4022,6 +4025,8 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
         instituteStore.setAssignments(assignments);
       }
 
+      await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
+
       return res.json({
         success: true,
         duplicate: false,
@@ -4149,6 +4154,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
 
     item.updatedAt = nowIso;
     instituteStore.setMasterContents(masterContents);
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
 
     return res.json({
       success: true,
@@ -4180,6 +4186,8 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       });
     }
 
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
+
     return res.json({ success: true, masterContent: updated });
   });
 
@@ -4193,7 +4201,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     if (!ctx) return;
 
     const { contentId } = req.params;
-    instituteStore.deleteMasterContent(ctx.institute.id, contentId);
+    await instituteStore.deleteMasterContentFromCloud(ctx.institute.id, contentId);
 
     return res.json({ success: true, message: 'Study note and all its assignments deleted successfully.' });
   });
@@ -4208,7 +4216,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     if (!ctx) return;
 
     const { assignmentId } = req.params;
-    instituteStore.deleteAssignment(ctx.institute.id, assignmentId);
+    await instituteStore.deleteAssignmentFromCloud(ctx.institute.id, assignmentId);
 
     return res.json({ success: true, message: 'Study note unassigned from batch successfully.' });
   });
@@ -4222,7 +4230,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     if (!ctx) return;
 
     const { assignmentId } = req.params;
-    instituteStore.deleteAssignment(ctx.institute.id, assignmentId);
+    await instituteStore.deleteAssignmentFromCloud(ctx.institute.id, assignmentId);
 
     return res.json({ success: true, message: 'Study note unassigned from batch successfully.' });
   });
@@ -4237,7 +4245,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     if (!ctx) return;
 
     const { contentId } = req.params;
-    const unassigned = instituteStore.unassignMasterContent(ctx.institute.id, contentId);
+    const unassigned = await instituteStore.unassignMasterContentFromCloud(ctx.institute.id, contentId);
 
     return res.json({ success: true, unassigned, message: 'Study note unassigned from all batches.' });
   });
@@ -4348,6 +4356,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
 
     assignments.unshift(assignment);
     instituteStore.setAssignments(assignments);
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
 
     return res.json({
       success: true,
@@ -4371,7 +4380,10 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     if (!ctx) return;
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    await instituteStore.refreshExamReportsFromSupabase();
+    await Promise.all([
+      instituteStore.refreshExamReportsFromSupabase(),
+      instituteStore.refreshLearningMaterialsFromSupabase(ctx.institute.id)
+    ]);
     const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
     if (autoCount > 0) {
       await instituteStore.flushExamReportsToSupabase();
@@ -4405,7 +4417,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     const assignments = instituteStore.getAssignments().filter(
       a =>
         a.instituteId === ctx.institute.id &&
-        a.status === 'active' &&
+        (a.status === 'active' || (!a.status && (a as any).published !== false)) &&
         ((Array.isArray(a.studentUserIds) && a.studentUserIds.some(id => candidateStudentIds.has(id))) ||
           (Array.isArray(a.batchIds) && a.batchIds.some(bId => studentBatchIds.has(bId))))
     );
@@ -4826,6 +4838,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     }
 
     instituteStore.setStudentProgress(progressList);
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
 
     // If student clicked "Add to Workspace" and there is a canonical Note or we can provide a workspace-compatible Note reference
     let workspaceNoteRef: any = null;

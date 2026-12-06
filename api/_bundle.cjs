@@ -4225,15 +4225,7 @@ var InstituteDataStore = class {
     }
     if (Array.isArray(this.data.folders) && this.data.folders.length > 0) {
       try {
-        const rows = this.data.folders.map((f) => ({
-          id: String(f.id),
-          institute_id: String(f.instituteId),
-          name: String(f.name || "Untitled Folder"),
-          subject: f.subject || null,
-          parent_folder_id: f.parentFolderId || null,
-          created_by: f.createdBy || null,
-          created_at: f.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
+        const rows = this.data.folders.map((f) => this.serializeFolderRow(f));
         await client.from("institute_folders").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing folders:", e?.message || e);
@@ -4242,27 +4234,7 @@ var InstituteDataStore = class {
     if (Array.isArray(this.data.masterContents) && this.data.masterContents.length > 0) {
       try {
         const validFolderIds = new Set((this.data.folders || []).map((f) => f.id));
-        const rows = this.data.masterContents.map((mc) => ({
-          id: String(mc.id),
-          institute_id: String(mc.instituteId),
-          folder_id: mc.folderId && validFolderIds.has(mc.folderId) ? mc.folderId : null,
-          title: String(mc.title || ""),
-          subject: mc.subject || "",
-          topic: mc.topic || "",
-          language: mc.language || "English",
-          content_type: mc.contentType || "notes",
-          version: Number(mc.version || 1),
-          version_history: Array.isArray(mc.versionHistory) ? mc.versionHistory : [],
-          source_note_id: mc.sourceNoteId || null,
-          payload: mc.contentPayload || mc.payload || {},
-          status: mc.status || "published",
-          ai_generation_count: Number(mc.aiGenerationCount || 1),
-          credits_charged: Number(mc.creditsCharged || 1),
-          created_by: String(mc.createdByUserId || mc.createdBy || ""),
-          created_by_name: mc.createdByName || "",
-          created_at: mc.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-          updated_at: mc.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
+        const rows = this.data.masterContents.map((mc) => this.serializeMasterContentRow(mc, validFolderIds));
         await client.from("institute_master_contents").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing masterContents:", e?.message || e);
@@ -4270,20 +4242,7 @@ var InstituteDataStore = class {
     }
     if (Array.isArray(this.data.assignments) && this.data.assignments.length > 0) {
       try {
-        const rows = this.data.assignments.map((a) => ({
-          id: String(a.id),
-          institute_id: String(a.instituteId),
-          master_content_id: String(a.masterContentId || a.id),
-          master_content_version: Number(a.masterContentVersion || 1),
-          batch_ids: Array.isArray(a.batchIds) ? a.batchIds : [],
-          student_user_ids: Array.isArray(a.studentUserIds) ? a.studentUserIds : [],
-          due_date: a.dueDate || null,
-          instructions: a.instructions || "",
-          published: Boolean(a.published !== false),
-          assigned_by: String(a.assignedByUserId || a.assignedBy || ""),
-          assigned_by_name: a.assignedByName || "",
-          created_at: a.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
+        const rows = this.data.assignments.map((a) => this.serializeAssignmentRow(a));
         await client.from("institute_assignments").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
       } catch (e) {
         console.warn("[InstituteStore Sync] Error syncing assignments:", e?.message || e);
@@ -4291,37 +4250,9 @@ var InstituteDataStore = class {
     }
     if (Array.isArray(this.data.studentProgress) && this.data.studentProgress.length > 0) {
       try {
-        const rows = this.data.studentProgress.map((p) => ({
-          id: String(p.id),
-          institute_id: String(p.instituteId),
-          student_user_id: String(p.studentUserId),
-          assignment_id: String(p.assignmentId),
-          master_content_id: String(p.masterContentId),
-          status: p.status || "not_started",
-          progress_percent: Number(p.progressPercent || 0),
-          personal_notes: p.personalNotes || "",
-          added_to_workspace: Boolean(p.addedToWorkspace),
-          workspace_note_id: p.workspaceNoteId || null,
-          last_accessed_at: p.lastAccessedAt || (/* @__PURE__ */ new Date()).toISOString(),
-          completed_at: p.completedAt || null,
-          created_at: p.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-          updated_at: p.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-        }));
-        const { error: progErr } = await client.from("institute_student_progress").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        const { fullRows, baseRows } = this.serializeStudentProgressRows(this.data.studentProgress);
+        const { error: progErr } = await client.from("institute_student_progress").upsert(sanitizeForPostgres2(fullRows), { onConflict: "id" });
         if (progErr && this.isMissingTableOrColumnError(progErr)) {
-          const baseRows = this.data.studentProgress.map((p) => ({
-            id: String(p.id),
-            institute_id: String(p.instituteId),
-            student_user_id: String(p.studentUserId),
-            assignment_id: String(p.assignmentId),
-            master_content_id: String(p.masterContentId),
-            status: p.status || "not_started",
-            progress_percent: Number(p.progressPercent || 0),
-            personal_notes: p.personalNotes || "",
-            added_to_workspace: Boolean(p.addedToWorkspace),
-            last_accessed_at: p.lastAccessedAt || (/* @__PURE__ */ new Date()).toISOString(),
-            completed_at: p.completedAt || null
-          }));
           await client.from("institute_student_progress").upsert(sanitizeForPostgres2(baseRows), { onConflict: "id" });
         }
       } catch (e) {
@@ -5105,6 +5036,41 @@ var InstituteDataStore = class {
     }
     return false;
   }
+  async deleteMasterContentFromCloud(instituteId, contentId) {
+    this.reloadIfChanged();
+    let didChange = false;
+    const content = (this.data.masterContents || []).find(
+      (c) => (c.id === contentId || c.sourceNoteId === contentId || c.originalNoteId === contentId) && c.instituteId === instituteId && c.status !== "archived"
+    );
+    const resolvedId = content?.id || contentId;
+    if (content) {
+      content.status = "archived";
+      content.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      didChange = true;
+    }
+    if (Array.isArray(this.data.assignments)) {
+      const before = this.data.assignments.length;
+      this.data.assignments = this.data.assignments.filter(
+        (a) => !(a.instituteId === instituteId && (a.masterContentId === contentId || a.id === contentId || a.masterContentId === resolvedId))
+      );
+      if (this.data.assignments.length !== before) {
+        didChange = true;
+      }
+    }
+    if (didChange) {
+      this.writeLocalDiskCache();
+    }
+    const client = USE_SUPABASE ? this.getSupabaseClient() : null;
+    if (client) {
+      const targetIds = Array.from(new Set([contentId, resolvedId].filter(Boolean)));
+      await Promise.allSettled([
+        client.from("institute_master_contents").update({ status: "archived", updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("institute_id", instituteId).in("id", targetIds),
+        client.from("institute_assignments").delete().eq("institute_id", instituteId).in("master_content_id", targetIds)
+      ]);
+      didChange = true;
+    }
+    return didChange;
+  }
   deleteAssignment(instituteId, assignmentId) {
     this.reloadIfChanged();
     const initialLen = (this.data.assignments || []).length;
@@ -5122,6 +5088,32 @@ var InstituteDataStore = class {
       return true;
     }
     return false;
+  }
+  async deleteAssignmentFromCloud(instituteId, assignmentId) {
+    this.reloadIfChanged();
+    const initialLen = (this.data.assignments || []).length;
+    this.data.assignments = (this.data.assignments || []).filter(
+      (a) => !(a.instituteId === instituteId && (a.id === assignmentId || a.masterContentId === assignmentId))
+    );
+    const removedLocal = this.data.assignments.length !== initialLen;
+    if (removedLocal) {
+      this.writeLocalDiskCache();
+    }
+    const client = USE_SUPABASE ? this.getSupabaseClient() : null;
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: byId, error: err1 } = await client.from("institute_assignments").delete().match({ institute_id: instituteId, id: assignmentId }).select("id");
+        if (!err1 && Array.isArray(byId) && byId.length > 0) deletedInCloud = true;
+        if (!deletedInCloud) {
+          const { data: byContent, error: err2 } = await client.from("institute_assignments").delete().match({ institute_id: instituteId, master_content_id: assignmentId }).select("id");
+          if (!err2 && Array.isArray(byContent) && byContent.length > 0) deletedInCloud = true;
+        }
+      } catch (e) {
+        console.warn("[InstituteStore] deleteAssignmentFromCloud warning:", e?.message || e);
+      }
+    }
+    return removedLocal || deletedInCloud;
   }
   unassignMasterContent(instituteId, masterContentId) {
     this.reloadIfChanged();
@@ -5141,12 +5133,145 @@ var InstituteDataStore = class {
     }
     return false;
   }
+  async unassignMasterContentFromCloud(instituteId, masterContentId) {
+    this.reloadIfChanged();
+    const initialLen = (this.data.assignments || []).length;
+    this.data.assignments = (this.data.assignments || []).filter(
+      (a) => !(a.instituteId === instituteId && (a.masterContentId === masterContentId || a.id === masterContentId))
+    );
+    const removedLocal = this.data.assignments.length !== initialLen;
+    if (removedLocal) {
+      this.writeLocalDiskCache();
+    }
+    const client = USE_SUPABASE ? this.getSupabaseClient() : null;
+    let deletedInCloud = false;
+    if (client) {
+      try {
+        const { data: delRows, error } = await client.from("institute_assignments").delete().match({ institute_id: instituteId, master_content_id: masterContentId }).select("id");
+        if (!error && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInCloud = true;
+        }
+      } catch (e) {
+        console.warn("[InstituteStore] unassignMasterContentFromCloud warning:", e?.message || e);
+      }
+    }
+    return removedLocal || deletedInCloud;
+  }
+  async flushLearningMaterialsToSupabase(instituteId) {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client || !instituteId) return;
+    const instFolders = (this.data.folders || []).filter((f) => f.instituteId === instituteId);
+    const validFolderIds = new Set(instFolders.map((f) => f.id));
+    const instContents = (this.data.masterContents || []).filter((mc) => mc.instituteId === instituteId);
+    const instAssignments = (this.data.assignments || []).filter((a) => a.instituteId === instituteId);
+    const instProgress = (this.data.studentProgress || []).filter((p) => p.instituteId === instituteId);
+    if (instFolders.length > 0) {
+      try {
+        const rows = instFolders.map((f) => this.serializeFolderRow(f));
+        const { error } = await client.from("institute_folders").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        if (error) console.warn("[InstituteStore] flush folders warning:", error.message);
+      } catch (e) {
+        console.warn("[InstituteStore] flush folders error:", e?.message || e);
+      }
+    }
+    if (instContents.length > 0) {
+      try {
+        const rows = instContents.map((mc) => this.serializeMasterContentRow(mc, validFolderIds));
+        const { error } = await client.from("institute_master_contents").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        if (error) {
+          console.warn("[InstituteStore] flush masterContents warning:", error.message);
+        }
+      } catch (e) {
+        console.warn("[InstituteStore] flush masterContents error:", e?.message || e);
+      }
+    }
+    if (instAssignments.length > 0) {
+      try {
+        const rows = instAssignments.map((a) => this.serializeAssignmentRow(a));
+        const { error } = await client.from("institute_assignments").upsert(sanitizeForPostgres2(rows), { onConflict: "id" });
+        if (error) {
+          console.warn("[InstituteStore] flush assignments warning:", error.message);
+        }
+      } catch (e) {
+        console.warn("[InstituteStore] flush assignments error:", e?.message || e);
+      }
+    }
+    if (instProgress.length > 0) {
+      try {
+        const { fullRows, baseRows } = this.serializeStudentProgressRows(instProgress);
+        const { error: progErr } = await client.from("institute_student_progress").upsert(sanitizeForPostgres2(fullRows), { onConflict: "id" });
+        if (progErr && this.isMissingTableOrColumnError(progErr)) {
+          await client.from("institute_student_progress").upsert(sanitizeForPostgres2(baseRows), { onConflict: "id" });
+        } else if (progErr) {
+          console.warn("[InstituteStore] flush studentProgress warning:", progErr.message);
+        }
+      } catch (e) {
+        console.warn("[InstituteStore] flush studentProgress error:", e?.message || e);
+      }
+    }
+  }
+  async refreshLearningMaterialsFromSupabase(instituteId) {
+    if (!USE_SUPABASE) return;
+    const client = this.getSupabaseClient();
+    if (!client || !instituteId) return;
+    try {
+      const [foldersRes, mcRes, assignRes, progRes] = await Promise.all([
+        client.from("institute_folders").select("*").eq("institute_id", instituteId),
+        client.from("institute_master_contents").select("*").eq("institute_id", instituteId),
+        client.from("institute_assignments").select("*").eq("institute_id", instituteId),
+        client.from("institute_student_progress").select("*").eq("institute_id", instituteId)
+      ]);
+      let changed = false;
+      if (!foldersRes.error && Array.isArray(foldersRes.data)) {
+        const otherFolders = (this.data.folders || []).filter((f) => f.instituteId !== instituteId);
+        const cloudFolders = foldersRes.data.map((f) => this.mapSupabaseFolderRow(f));
+        this.data.folders = [...cloudFolders, ...otherFolders];
+        changed = true;
+      }
+      const instMasterMap = /* @__PURE__ */ new Map();
+      if (!mcRes.error && Array.isArray(mcRes.data)) {
+        const otherContents = (this.data.masterContents || []).filter((mc) => mc.instituteId !== instituteId);
+        const cloudContents = mcRes.data.map((mc) => {
+          const mapped = this.mapSupabaseMasterContentRow(mc);
+          instMasterMap.set(mapped.id, mapped);
+          return mapped;
+        });
+        this.data.masterContents = [...cloudContents, ...otherContents];
+        changed = true;
+      } else {
+        for (const mc of this.data.masterContents || []) {
+          if (mc.instituteId === instituteId) instMasterMap.set(mc.id, mc);
+        }
+      }
+      if (!assignRes.error && Array.isArray(assignRes.data)) {
+        const otherAssignments = (this.data.assignments || []).filter((a) => a.instituteId !== instituteId);
+        const cloudAssignments = assignRes.data.map((a) => this.mapSupabaseAssignmentRow(a, instMasterMap));
+        this.data.assignments = [...cloudAssignments, ...otherAssignments];
+        changed = true;
+      }
+      if (!progRes.error && Array.isArray(progRes.data)) {
+        const otherProgress = (this.data.studentProgress || []).filter((p) => p.instituteId !== instituteId);
+        const cloudProgress = progRes.data.map((p) => this.mapSupabaseStudentProgressRow(p));
+        this.data.studentProgress = [...cloudProgress, ...otherProgress];
+        changed = true;
+      }
+      if (changed) {
+        this.writeLocalDiskCache();
+      }
+    } catch (e) {
+      console.warn("[InstituteStore] refreshLearningMaterialsFromSupabase warning:", e?.message || e);
+    }
+  }
   getAssignments() {
     this.reloadIfChanged();
     const list = this.data.assignments || [];
     for (const a of list) {
       if (!Array.isArray(a.batchIds)) a.batchIds = [];
       if (!Array.isArray(a.studentUserIds)) a.studentUserIds = [];
+      if (!a.status) {
+        a.status = a.published === false ? "archived" : "active";
+      }
     }
     return list;
   }
@@ -5748,6 +5873,178 @@ var InstituteDataStore = class {
       createdAt: r.created_at || (/* @__PURE__ */ new Date()).toISOString()
     };
   }
+  mapSupabaseFolderRow(f) {
+    return {
+      id: String(f.id),
+      instituteId: String(f.institute_id),
+      name: String(f.name || "Untitled Folder"),
+      subject: f.subject || "",
+      topic: f.topic || "",
+      parentFolderId: f.parent_folder_id || null,
+      createdByUserId: String(f.created_by || f.created_by_user_id || ""),
+      createdBy: f.created_by || void 0,
+      status: f.status === "archived" ? "archived" : "active",
+      createdAt: f.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: f.updated_at || f.created_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  mapSupabaseMasterContentRow(mc) {
+    const payload = mc.payload || mc.content_payload || {};
+    return {
+      id: String(mc.id),
+      instituteId: String(mc.institute_id),
+      folderId: mc.folder_id || null,
+      title: String(mc.title || ""),
+      subject: mc.subject || "",
+      topic: mc.topic || "",
+      language: mc.language || "English",
+      contentType: mc.content_type || "note",
+      version: Number(mc.version || 1),
+      versionHistory: Array.isArray(mc.version_history) ? mc.version_history : [],
+      sourceNoteId: mc.source_note_id || null,
+      contentPayload: payload,
+      payload,
+      createdByUserId: String(mc.created_by || mc.created_by_user_id || ""),
+      createdByName: mc.created_by_name || "",
+      aiGenerationCount: Number(mc.ai_generation_count || 1),
+      creditsCharged: Number(mc.credits_charged || 1),
+      status: mc.status || "published",
+      createdAt: mc.created_at || (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: mc.updated_at || mc.created_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  mapSupabaseAssignmentRow(a, masterMap) {
+    const mc = masterMap?.get(a.master_content_id);
+    const resolvedStatus = a.status === "archived" || a.status === "revoked" || a.published === false ? "archived" : "active";
+    const batchIds = Array.isArray(a.batch_ids) ? a.batch_ids : [];
+    const studentUserIds = Array.isArray(a.student_user_ids) ? a.student_user_ids : Array.isArray(a.student_ids) ? a.student_ids : [];
+    return {
+      id: String(a.id),
+      instituteId: String(a.institute_id),
+      masterContentId: String(a.master_content_id),
+      masterContentVersion: Number(a.master_content_version || 1),
+      contentType: a.content_type || mc?.contentType || "note",
+      title: String(a.title || mc?.title || "Study Material"),
+      targetType: batchIds.length > 0 ? "batch" : "student",
+      batchIds,
+      studentUserIds,
+      assignedByUserId: String(a.assigned_by || a.assigned_by_user_id || ""),
+      assignedByName: a.assigned_by_name || "",
+      instructions: a.instructions || "",
+      status: resolvedStatus,
+      published: resolvedStatus === "active",
+      dueDate: a.due_date || a.due_at || null,
+      createdAt: a.created_at || a.assigned_at || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  mapSupabaseStudentProgressRow(p) {
+    const resolvedCompletion = p.completion_status || p.status || "not_started";
+    return {
+      id: String(p.id),
+      instituteId: String(p.institute_id),
+      studentUserId: String(p.student_user_id || p.student_id || ""),
+      assignmentId: String(p.assignment_id || ""),
+      masterContentId: String(p.master_content_id || ""),
+      status: resolvedCompletion,
+      completionStatus: resolvedCompletion,
+      progressPercent: Number(p.progress_percent || 0),
+      personalNotes: p.personal_notes || "",
+      addedToWorkspace: Boolean(p.added_to_workspace),
+      workspaceNoteId: p.workspace_note_id || void 0,
+      attemptsCount: Number(p.attempts_count || 0),
+      attemptHistory: Array.isArray(p.attempt_history) ? p.attempt_history : [],
+      flashcardMasteredIds: Array.isArray(p.flashcard_mastered_ids) ? p.flashcard_mastered_ids : [],
+      learningPathCompletedLessons: Array.isArray(p.learning_path_completed_lessons) ? p.learning_path_completed_lessons : [],
+      xpAwardedTotal: Number(p.xp_awarded_total || 0),
+      timeSpentSeconds: Number(p.time_spent_seconds || 0),
+      lastAccessedAt: p.last_accessed_at || (/* @__PURE__ */ new Date()).toISOString(),
+      completedAt: p.completed_at || void 0,
+      createdAt: p.created_at || void 0,
+      updatedAt: p.updated_at || void 0
+    };
+  }
+  serializeFolderRow(f) {
+    return {
+      id: String(f.id),
+      institute_id: String(f.instituteId),
+      name: String(f.name || "Untitled Folder"),
+      subject: f.subject || null,
+      parent_folder_id: f.parentFolderId || null,
+      created_by: f.createdBy || f.createdByUserId || null,
+      created_at: f.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  serializeMasterContentRow(mc, validFolderIds) {
+    return {
+      id: String(mc.id),
+      institute_id: String(mc.instituteId),
+      folder_id: mc.folderId && validFolderIds.has(mc.folderId) ? mc.folderId : null,
+      title: String(mc.title || ""),
+      subject: mc.subject || "",
+      topic: mc.topic || "",
+      language: mc.language || "English",
+      content_type: mc.contentType || "note",
+      version: Number(mc.version || 1),
+      version_history: Array.isArray(mc.versionHistory) ? mc.versionHistory : [],
+      source_note_id: mc.sourceNoteId || null,
+      payload: mc.contentPayload || mc.payload || {},
+      status: mc.status || "published",
+      ai_generation_count: Number(mc.aiGenerationCount || 1),
+      credits_charged: Number(mc.creditsCharged || 1),
+      created_by: String(mc.createdByUserId || mc.createdBy || ""),
+      created_by_name: mc.createdByName || "",
+      created_at: mc.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+      updated_at: mc.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  serializeAssignmentRow(a) {
+    return {
+      id: String(a.id),
+      institute_id: String(a.instituteId),
+      master_content_id: String(a.masterContentId || a.id),
+      master_content_version: Number(a.masterContentVersion || 1),
+      batch_ids: Array.isArray(a.batchIds) ? a.batchIds : [],
+      student_user_ids: Array.isArray(a.studentUserIds) ? a.studentUserIds : [],
+      due_date: a.dueDate || null,
+      instructions: a.instructions || "",
+      published: Boolean(a.status !== "archived" && a.status !== "revoked" && a.published !== false),
+      assigned_by: String(a.assignedByUserId || a.assignedBy || ""),
+      assigned_by_name: a.assignedByName || "",
+      created_at: a.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  serializeStudentProgressRows(list) {
+    const fullRows = list.map((p) => ({
+      id: String(p.id),
+      institute_id: String(p.instituteId),
+      student_user_id: String(p.studentUserId),
+      assignment_id: String(p.assignmentId),
+      master_content_id: String(p.masterContentId),
+      status: p.completionStatus || p.status || "not_started",
+      progress_percent: Number(p.progressPercent || 0),
+      personal_notes: p.personalNotes || "",
+      added_to_workspace: Boolean(p.addedToWorkspace),
+      workspace_note_id: p.workspaceNoteId || null,
+      last_accessed_at: p.lastAccessedAt || (/* @__PURE__ */ new Date()).toISOString(),
+      completed_at: p.completedAt || null,
+      created_at: p.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+      updated_at: p.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+    }));
+    const baseRows = list.map((p) => ({
+      id: String(p.id),
+      institute_id: String(p.instituteId),
+      student_user_id: String(p.studentUserId),
+      assignment_id: String(p.assignmentId),
+      master_content_id: String(p.masterContentId),
+      status: p.completionStatus || p.status || "not_started",
+      progress_percent: Number(p.progressPercent || 0),
+      personal_notes: p.personalNotes || "",
+      added_to_workspace: Boolean(p.addedToWorkspace),
+      last_accessed_at: p.lastAccessedAt || (/* @__PURE__ */ new Date()).toISOString(),
+      completed_at: p.completedAt || null
+    }));
+    return { fullRows, baseRows };
+  }
   applyHydratedSystemConfigs(configRows, validInstituteIds) {
     if (!Array.isArray(configRows) || configRows.length === 0) return;
     const parseConfigVal = (val) => {
@@ -5952,73 +6249,29 @@ var InstituteDataStore = class {
         this.reconcileBatchesAfterHydrate();
       }
       if (Array.isArray(foldersRes.data)) {
-        this.data.folders = foldersRes.data.map((f) => ({
-          id: f.id,
-          instituteId: f.institute_id,
-          name: f.name,
-          subject: f.subject || void 0,
-          parentFolderId: f.parent_folder_id || void 0,
-          createdBy: f.created_by || void 0,
-          createdAt: f.created_at
-        }));
+        this.data.folders = foldersRes.data.map((f) => this.mapSupabaseFolderRow(f));
       }
+      const masterContentMap = /* @__PURE__ */ new Map();
       if (Array.isArray(mcRes.data)) {
-        this.data.masterContents = mcRes.data.map((mc) => ({
-          id: mc.id,
-          instituteId: mc.institute_id,
-          folderId: mc.folder_id || void 0,
-          title: mc.title,
-          subject: mc.subject || "",
-          topic: mc.topic || "",
-          language: mc.language || "English",
-          contentType: mc.content_type || "notes",
-          version: Number(mc.version || 1),
-          versionHistory: Array.isArray(mc.version_history) ? mc.version_history : [],
-          sourceNoteId: mc.source_note_id || void 0,
-          contentPayload: mc.payload || mc.content_payload || {},
-          payload: mc.payload || mc.content_payload || {},
-          createdByUserId: mc.created_by || mc.created_by_user_id || "",
-          createdByName: mc.created_by_name || "",
-          aiGenerationCount: Number(mc.ai_generation_count || 1),
-          creditsCharged: Number(mc.credits_charged || 1),
-          status: mc.status || "published",
-          createdAt: mc.created_at,
-          updatedAt: mc.updated_at
-        }));
+        this.data.masterContents = mcRes.data.map((mc) => {
+          const mapped = this.mapSupabaseMasterContentRow(mc);
+          masterContentMap.set(mapped.id, mapped);
+          return mapped;
+        });
+      } else {
+        for (const mc of this.data.masterContents || []) {
+          masterContentMap.set(mc.id, mc);
+        }
       }
       if (Array.isArray(assignRes.data)) {
-        this.data.assignments = assignRes.data.map((a) => ({
-          id: a.id,
-          instituteId: a.institute_id,
-          masterContentId: a.master_content_id,
-          masterContentVersion: Number(a.master_content_version || 1),
-          batchIds: Array.isArray(a.batch_ids) ? a.batch_ids : [],
-          studentUserIds: Array.isArray(a.student_user_ids) ? a.student_user_ids : Array.isArray(a.student_ids) ? a.student_ids : [],
-          assignedByUserId: a.assigned_by || a.assigned_by_user_id || "",
-          assignedByName: a.assigned_by_name || "",
-          instructions: a.instructions || "",
-          published: a.published !== false,
-          dueDate: a.due_date || a.due_at || void 0,
-          createdAt: a.created_at || a.assigned_at
-        }));
+        this.data.assignments = assignRes.data.map(
+          (a) => this.mapSupabaseAssignmentRow(a, masterContentMap)
+        );
       }
       if (Array.isArray(progRes.data)) {
-        this.data.studentProgress = progRes.data.map((p) => ({
-          id: p.id,
-          instituteId: p.institute_id,
-          studentUserId: p.student_user_id || p.student_id,
-          assignmentId: p.assignment_id || "",
-          masterContentId: p.master_content_id,
-          status: p.status || "not_started",
-          progressPercent: Number(p.progress_percent || 0),
-          personalNotes: p.personal_notes || "",
-          addedToWorkspace: Boolean(p.added_to_workspace),
-          workspaceNoteId: p.workspace_note_id || void 0,
-          lastAccessedAt: p.last_accessed_at,
-          completedAt: p.completed_at || void 0,
-          createdAt: p.created_at,
-          updatedAt: p.updated_at
-        }));
+        this.data.studentProgress = progRes.data.map(
+          (p) => this.mapSupabaseStudentProgressRow(p)
+        );
       }
       if (Array.isArray(examsRes.data)) {
         this.data.exams = examsRes.data.map((e) => ({
@@ -12665,7 +12918,10 @@ function registerInstituteRoutes(app2, deps) {
     ]);
     if (!ctx) return;
     const { institute, effectiveRole, userId, member } = ctx;
-    await instituteStore.refreshMemberCrmMetaFromSupabase();
+    await Promise.all([
+      instituteStore.refreshMemberCrmMetaFromSupabase(),
+      instituteStore.refreshLearningMaterialsFromSupabase(institute.id)
+    ]);
     const allMembers = instituteStore.getMembers().filter((m) => m.instituteId === institute.id && m.status !== "deleted");
     const globalBatches = instituteStore.getBatches();
     const allBatches = globalBatches.filter((b) => b.instituteId === institute.id);
@@ -14387,6 +14643,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
         assignments.unshift(asgItem);
         instituteStore.setAssignments(assignments);
       }
+      await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
       return res.json({
         success: true,
         duplicate: false,
@@ -14492,6 +14749,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     }
     item.updatedAt = nowIso;
     instituteStore.setMasterContents(masterContents);
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
     return res.json({
       success: true,
       masterContent: item
@@ -14514,6 +14772,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
         error: "Study note not found or target folder does not exist in this institute."
       });
     }
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
     return res.json({ success: true, masterContent: updated });
   });
   app2.delete("/api/institute/:instituteId/content/:contentId", async (req, res) => {
@@ -14524,7 +14783,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     ]);
     if (!ctx) return;
     const { contentId } = req.params;
-    instituteStore.deleteMasterContent(ctx.institute.id, contentId);
+    await instituteStore.deleteMasterContentFromCloud(ctx.institute.id, contentId);
     return res.json({ success: true, message: "Study note and all its assignments deleted successfully." });
   });
   app2.delete("/api/institute/:instituteId/assignments/:assignmentId", async (req, res) => {
@@ -14535,7 +14794,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     ]);
     if (!ctx) return;
     const { assignmentId } = req.params;
-    instituteStore.deleteAssignment(ctx.institute.id, assignmentId);
+    await instituteStore.deleteAssignmentFromCloud(ctx.institute.id, assignmentId);
     return res.json({ success: true, message: "Study note unassigned from batch successfully." });
   });
   app2.post("/api/institute/:instituteId/assignments/:assignmentId/unassign", async (req, res) => {
@@ -14546,7 +14805,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     ]);
     if (!ctx) return;
     const { assignmentId } = req.params;
-    instituteStore.deleteAssignment(ctx.institute.id, assignmentId);
+    await instituteStore.deleteAssignmentFromCloud(ctx.institute.id, assignmentId);
     return res.json({ success: true, message: "Study note unassigned from batch successfully." });
   });
   app2.post("/api/institute/:instituteId/content/:contentId/unassign", async (req, res) => {
@@ -14557,7 +14816,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     ]);
     if (!ctx) return;
     const { contentId } = req.params;
-    const unassigned = instituteStore.unassignMasterContent(ctx.institute.id, contentId);
+    const unassigned = await instituteStore.unassignMasterContentFromCloud(ctx.institute.id, contentId);
     return res.json({ success: true, unassigned, message: "Study note unassigned from all batches." });
   });
   app2.post("/api/institute/:instituteId/assignments", async (req, res) => {
@@ -14638,6 +14897,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     };
     assignments.unshift(assignment);
     instituteStore.setAssignments(assignments);
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
     return res.json({
       success: true,
       duplicate: false,
@@ -14655,7 +14915,10 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     ]);
     if (!ctx) return;
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-    await instituteStore.refreshExamReportsFromSupabase();
+    await Promise.all([
+      instituteStore.refreshExamReportsFromSupabase(),
+      instituteStore.refreshLearningMaterialsFromSupabase(ctx.institute.id)
+    ]);
     const autoCount = instituteStore.autoSubmitExpiredExamAttempts();
     if (autoCount > 0) {
       await instituteStore.flushExamReportsToSupabase();
@@ -14670,7 +14933,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
     const studentBatchIds = new Set(member?.batchIds || []);
     const allBatches = instituteStore.getBatches().filter((b) => b.instituteId === ctx.institute.id && studentBatchIds.has(b.id));
     const assignments = instituteStore.getAssignments().filter(
-      (a) => a.instituteId === ctx.institute.id && a.status === "active" && (Array.isArray(a.studentUserIds) && a.studentUserIds.some((id) => candidateStudentIds.has(id)) || Array.isArray(a.batchIds) && a.batchIds.some((bId) => studentBatchIds.has(bId)))
+      (a) => a.instituteId === ctx.institute.id && (a.status === "active" || !a.status && a.published !== false) && (Array.isArray(a.studentUserIds) && a.studentUserIds.some((id) => candidateStudentIds.has(id)) || Array.isArray(a.batchIds) && a.batchIds.some((bId) => studentBatchIds.has(bId)))
     );
     const masterMap = /* @__PURE__ */ new Map();
     for (const mc of instituteStore.getMasterContents()) {
@@ -14981,6 +15244,7 @@ Return ONLY valid JSON: {"title":"${resolvedTitle}","description":"Comprehensive
       }
     }
     instituteStore.setStudentProgress(progressList);
+    await instituteStore.flushLearningMaterialsToSupabase(ctx.institute.id);
     let workspaceNoteRef = null;
     if (prog.addedToWorkspace) {
       if (masterContent.sourceNoteId) {
