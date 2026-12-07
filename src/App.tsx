@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import EliteHomeView from './components/EliteHomeView';
 import type { WorkspaceTab } from './components/workspace/EliteWorkspace';
 
-const EliteHomeView = lazy(() => import('./components/EliteHomeView'));
 const GenerationScreen = lazy(() => import('./components/GenerationScreen'));
 const WeakTopicsModal = lazy(() => import('./components/workspace/WeakTopicsModal'));
 const AccountModal = lazy(() => import('./components/AccountModal'));
@@ -381,7 +381,9 @@ export default function App() {
     }
 
     // Check Institute Mode route: /institute or stored B2B session
+    // Mount InstitutePortalView immediately so its chunk downloads in parallel with /api/auth/current
     if (path === '/institute' || path.startsWith('/institute/') || (path === '/' && localStorage.getItem('elite_portal_mode') === 'b2b')) {
+      setActivePage('institute');
       initSession('institute');
       return;
     }
@@ -1694,47 +1696,45 @@ export default function App() {
 
       {/* 1. INITIAL HOME SCREEN (Matches Screen 1: Simple, Universal Input, Recent, NO Sidebar) */}
       {activePage === 'home' && (
-        <Suspense fallback={<RouteSuspenseFallback />}>
-          <EliteHomeView
-            user={currentUser}
-            onGenerate={handleStartGeneration}
-            onSelectRecent={handleSelectRecentNote}
-            onLogout={handleLogout}
-            onOpenAccount={handleOpenAccount}
-            onOpenCredits={handleOpenCredits}
-            onOpenHistory={() => {
-              window.history.pushState({}, '', '/history');
-              setActivePage('history');
-            }}
-            onOpenFolders={() => {
-              window.history.pushState({}, '', '/folders');
-              setActivePage('folders');
-            }}
-            onOpenMasterQuiz={() => {
-              window.history.pushState({}, '', '/master-quiz');
-              setActivePage('master-quiz');
-            }}
-            onOpenGamification={() => setGamificationModalOpen(true)}
-            onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
-            onOpenAdmin={() => {
-              console.log(`[ADMIN PANEL CLICK]\ncurrentView=${activePage}`);
-              console.log(`[ADMIN PANEL NAVIGATION]\ntarget=admin`);
-              console.log(`[ADMIN AUTH]\nisAdmin=${currentUser.role === 'admin'}`);
-              window.history.pushState({}, '', '/admin');
-              setActivePage('admin');
-            }}
-            onOpenInstitute={() => {
-              localStorage.setItem('elite_portal_mode', 'b2b');
-              window.history.pushState({}, '', '/institute');
-              setActivePage('institute');
-            }}
+        <EliteHomeView
+          user={currentUser}
+          onGenerate={handleStartGeneration}
+          onSelectRecent={handleSelectRecentNote}
+          onLogout={handleLogout}
+          onOpenAccount={handleOpenAccount}
+          onOpenCredits={handleOpenCredits}
+          onOpenHistory={() => {
+            window.history.pushState({}, '', '/history');
+            setActivePage('history');
+          }}
+          onOpenFolders={() => {
+            window.history.pushState({}, '', '/folders');
+            setActivePage('folders');
+          }}
+          onOpenMasterQuiz={() => {
+            window.history.pushState({}, '', '/master-quiz');
+            setActivePage('master-quiz');
+          }}
+          onOpenGamification={() => setGamificationModalOpen(true)}
+          onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
+          onOpenAdmin={() => {
+            console.log(`[ADMIN PANEL CLICK]\ncurrentView=${activePage}`);
+            console.log(`[ADMIN PANEL NAVIGATION]\ntarget=admin`);
+            console.log(`[ADMIN AUTH]\nisAdmin=${currentUser.role === 'admin'}`);
+            window.history.pushState({}, '', '/admin');
+            setActivePage('admin');
+          }}
+          onOpenInstitute={() => {
+            localStorage.setItem('elite_portal_mode', 'b2b');
+            window.history.pushState({}, '', '/institute');
+            setActivePage('institute');
+          }}
 
-            onOpenAuth={() => {
-              setAuthMode('login');
-              setActivePage('auth');
-            }}
-          />
-        </Suspense>
+          onOpenAuth={() => {
+            setAuthMode('login');
+            setActivePage('auth');
+          }}
+        />
       )}
 
       {/* 2. HISTORY VIEW */}

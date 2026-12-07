@@ -332,8 +332,41 @@ function showFetchHtmlErrorBanner() {
   document.body.appendChild(banner);
 }
 
+function isStaleChunkError(err: unknown): boolean {
+  const msg =
+    typeof err === 'string'
+      ? err
+      : (err as any)?.message || String(err || '');
+  return /valid JavaScript MIME type|Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk/i.test(
+    msg
+  );
+}
+
+function tryRecoverFromStaleChunk(): boolean {
+  try {
+    const key = 'elx_chunk_reload_at';
+    const last = Number(sessionStorage.getItem(key) || '0');
+    if (!Number.isFinite(last) || Date.now() - last > 15_000) {
+      sessionStorage.setItem(key, String(Date.now()));
+      window.location.reload();
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event: Event) => {
+    event.preventDefault();
+    tryRecoverFromStaleChunk();
+  });
+}
+
 // Global fail-safe: prevent any uncaught top-level error from causing a blank white screen
 window.addEventListener('error', (event) => {
+  if (isStaleChunkError(event.error || event.message) && tryRecoverFromStaleChunk()) {
+    return;
+  }
   captureClientException(event.error || new Error(event.message || 'Unhandled window error'), {
     source: 'window.error',
     filename: event.filename,
@@ -357,6 +390,10 @@ window.addEventListener('error', (event) => {
 });
 
 window.addEventListener('unhandledrejection', (event) => {
+  if (isStaleChunkError(event.reason) && tryRecoverFromStaleChunk()) {
+    event.preventDefault();
+    return;
+  }
   captureClientException(event.reason || new Error('Unhandled Promise rejection'), {
     source: 'window.unhandledrejection',
   });

@@ -11,6 +11,13 @@ interface State {
   errorInfo: ErrorInfo | null;
 }
 
+function isStaleChunkError(error: unknown): boolean {
+  const msg = (error as any)?.message || String(error || '');
+  return /valid JavaScript MIME type|Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk/i.test(
+    msg
+  );
+}
+
 export default class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
@@ -24,6 +31,17 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error("Uncaught error caught by ErrorBoundary:", error, errorInfo);
+    if (isStaleChunkError(error) && typeof window !== 'undefined') {
+      try {
+        const key = 'elx_chunk_reload_at';
+        const last = Number(sessionStorage.getItem(key) || '0');
+        if (!Number.isFinite(last) || Date.now() - last > 15_000) {
+          sessionStorage.setItem(key, String(Date.now()));
+          window.location.reload();
+          return;
+        }
+      } catch {}
+    }
     captureClientException(error, {
       componentStack: errorInfo?.componentStack,
       source: 'ErrorBoundary',
