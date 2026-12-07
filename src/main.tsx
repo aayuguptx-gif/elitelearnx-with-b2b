@@ -3,11 +3,21 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import ErrorBoundary from './components/ErrorBoundary.tsx';
 import './index.css';
-import 'katex/dist/katex.min.css';
 import './utils/api';
 import { initClientSentry, captureClientException } from './utils/sentryClient';
 
-initClientSentry();
+if (typeof window !== 'undefined') {
+  const scheduleSentry = () => {
+    try {
+      initClientSentry();
+    } catch (_) {}
+  };
+  if (typeof (window as any).requestIdleCallback === 'function') {
+    (window as any).requestIdleCallback(scheduleSentry, { timeout: 2500 });
+  } else {
+    setTimeout(scheduleSentry, 1500);
+  }
+}
 
 // =========================================================================
 // Universal Image Anti-Theft & Right-Click Lock

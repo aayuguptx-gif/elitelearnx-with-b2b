@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
-import EliteHomeView from './components/EliteHomeView';
-import GenerationScreen from './components/GenerationScreen';
 import type { WorkspaceTab } from './components/workspace/EliteWorkspace';
-import WeakTopicsModal from './components/workspace/WeakTopicsModal';
-import AccountModal from './components/AccountModal';
-import CreditsPlanModal from './components/CreditsPlanModal';
-import GamificationModal from './components/GamificationModal';
-import OnboardingFlow from './components/OnboardingFlow';
-import NotFoundView from './components/NotFoundView';
 
+const EliteHomeView = lazy(() => import('./components/EliteHomeView'));
+const GenerationScreen = lazy(() => import('./components/GenerationScreen'));
+const WeakTopicsModal = lazy(() => import('./components/workspace/WeakTopicsModal'));
+const AccountModal = lazy(() => import('./components/AccountModal'));
+const CreditsPlanModal = lazy(() => import('./components/CreditsPlanModal'));
+const GamificationModal = lazy(() => import('./components/GamificationModal'));
+const OnboardingFlow = lazy(() => import('./components/OnboardingFlow'));
+const NotFoundView = lazy(() => import('./components/NotFoundView'));
 const EliteWorkspace = lazy(() => import('./components/workspace/EliteWorkspace'));
 const HistoryView = lazy(() => import('./components/HistoryView'));
 const SharedNotePage = lazy(() => import('./components/SharedNotePage'));
@@ -59,7 +59,6 @@ import { supabase } from './lib/supabase';
 import { clearAllUserStorage, clearAuthStorage } from './utils/clientStorage';
 import { triggerSupabaseDataSync } from './utils/supabaseSync';
 import { getDisplayTitle, isUrlOrLink } from './utils/titleFormatter';
-import { extractTextFromWeb } from './utils/sourceExtractor';
 import { classifyError } from './utils/errorMapper';
 import { exitBrowserFullscreen, isBrowserFullscreen } from './utils/fullscreenManager';
 import { isB2bInstituteNote } from './utils/b2bUtils';
@@ -654,6 +653,7 @@ export default function App() {
           setGenerationStepText('Reading and parsing article content');
           const webUrlToFetch = (content as any).webUrl || (content as any).url || content.topicOrText || content.title || '';
           try {
+            const { extractTextFromWeb } = await import('./utils/sourceExtractor');
             const webRes = await extractTextFromWeb(webUrlToFetch, token);
             rawExtractedText = webRes.text;
             if (webRes.title && !isUrlOrLink(webRes.title)) {
@@ -1199,19 +1199,27 @@ export default function App() {
         </Suspense>
         {user && (
           <>
-            <GamificationModal
-              isOpen={gamificationModalOpen}
-              onClose={() => setGamificationModalOpen(false)}
-              user={user}
-              onUpdateUser={(updated) => setUser(updated)}
-            />
-            <WeakTopicsModal
-              isOpen={weakTopicsModalOpen}
-              onClose={() => setWeakTopicsModalOpen(false)}
-              user={user}
-              onNavigateToNote={handleOpenNoteById}
-              onUpdateUser={(updated) => setUser(updated)}
-            />
+            {gamificationModalOpen && (
+              <Suspense fallback={null}>
+                <GamificationModal
+                  isOpen={gamificationModalOpen}
+                  onClose={() => setGamificationModalOpen(false)}
+                  user={user}
+                  onUpdateUser={(updated) => setUser(updated)}
+                />
+              </Suspense>
+            )}
+            {weakTopicsModalOpen && (
+              <Suspense fallback={null}>
+                <WeakTopicsModal
+                  isOpen={weakTopicsModalOpen}
+                  onClose={() => setWeakTopicsModalOpen(false)}
+                  user={user}
+                  onNavigateToNote={handleOpenNoteById}
+                  onUpdateUser={(updated) => setUser(updated)}
+                />
+              </Suspense>
+            )}
           </>
         )}
       </div>
@@ -1673,56 +1681,60 @@ export default function App() {
       
       {/* 0. TURBO AI-INSPIRED ONBOARDING FLOW */}
       {activePage === 'onboarding' && currentUser && (
-        <OnboardingFlow
-          user={currentUser}
-          onComplete={(updatedUser) => {
-            setUser(updatedUser);
-            setActivePage('home');
-          }}
-        />
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          <OnboardingFlow
+            user={currentUser}
+            onComplete={(updatedUser) => {
+              setUser(updatedUser);
+              setActivePage('home');
+            }}
+          />
+        </Suspense>
       )}
 
       {/* 1. INITIAL HOME SCREEN (Matches Screen 1: Simple, Universal Input, Recent, NO Sidebar) */}
       {activePage === 'home' && (
-        <EliteHomeView
-          user={currentUser}
-          onGenerate={handleStartGeneration}
-          onSelectRecent={handleSelectRecentNote}
-          onLogout={handleLogout}
-          onOpenAccount={handleOpenAccount}
-          onOpenCredits={handleOpenCredits}
-          onOpenHistory={() => {
-            window.history.pushState({}, '', '/history');
-            setActivePage('history');
-          }}
-          onOpenFolders={() => {
-            window.history.pushState({}, '', '/folders');
-            setActivePage('folders');
-          }}
-          onOpenMasterQuiz={() => {
-            window.history.pushState({}, '', '/master-quiz');
-            setActivePage('master-quiz');
-          }}
-          onOpenGamification={() => setGamificationModalOpen(true)}
-          onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
-          onOpenAdmin={() => {
-            console.log(`[ADMIN PANEL CLICK]\ncurrentView=${activePage}`);
-            console.log(`[ADMIN PANEL NAVIGATION]\ntarget=admin`);
-            console.log(`[ADMIN AUTH]\nisAdmin=${currentUser.role === 'admin'}`);
-            window.history.pushState({}, '', '/admin');
-            setActivePage('admin');
-          }}
-          onOpenInstitute={() => {
-            localStorage.setItem('elite_portal_mode', 'b2b');
-            window.history.pushState({}, '', '/institute');
-            setActivePage('institute');
-          }}
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          <EliteHomeView
+            user={currentUser}
+            onGenerate={handleStartGeneration}
+            onSelectRecent={handleSelectRecentNote}
+            onLogout={handleLogout}
+            onOpenAccount={handleOpenAccount}
+            onOpenCredits={handleOpenCredits}
+            onOpenHistory={() => {
+              window.history.pushState({}, '', '/history');
+              setActivePage('history');
+            }}
+            onOpenFolders={() => {
+              window.history.pushState({}, '', '/folders');
+              setActivePage('folders');
+            }}
+            onOpenMasterQuiz={() => {
+              window.history.pushState({}, '', '/master-quiz');
+              setActivePage('master-quiz');
+            }}
+            onOpenGamification={() => setGamificationModalOpen(true)}
+            onOpenWeakTopics={() => setWeakTopicsModalOpen(true)}
+            onOpenAdmin={() => {
+              console.log(`[ADMIN PANEL CLICK]\ncurrentView=${activePage}`);
+              console.log(`[ADMIN PANEL NAVIGATION]\ntarget=admin`);
+              console.log(`[ADMIN AUTH]\nisAdmin=${currentUser.role === 'admin'}`);
+              window.history.pushState({}, '', '/admin');
+              setActivePage('admin');
+            }}
+            onOpenInstitute={() => {
+              localStorage.setItem('elite_portal_mode', 'b2b');
+              window.history.pushState({}, '', '/institute');
+              setActivePage('institute');
+            }}
 
-          onOpenAuth={() => {
-            setAuthMode('login');
-            setActivePage('auth');
-          }}
-        />
+            onOpenAuth={() => {
+              setAuthMode('login');
+              setActivePage('auth');
+            }}
+          />
+        </Suspense>
       )}
 
       {/* 2. HISTORY VIEW */}
@@ -1763,22 +1775,24 @@ export default function App() {
 
       {/* 3. PROCESSING / LOADING SCREEN */}
       {activePage === 'generating' && (
-        <GenerationScreen
-          topicTitle={generationTopic}
-          progress={generationProgress}
-          currentStepText={generationStepText}
-          error={generationError}
-          onNavigateHome={handleNavigateHome}
-          onRetry={() => {
-            if (lastGenerationContent) {
-              handleStartGeneration(lastGenerationContent);
-            }
-          }}
-          onCancel={() => {
-            setGenerationError(null);
-            setActivePage('home');
-          }}
-        />
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          <GenerationScreen
+            topicTitle={generationTopic}
+            progress={generationProgress}
+            currentStepText={generationStepText}
+            error={generationError}
+            onNavigateHome={handleNavigateHome}
+            onRetry={() => {
+              if (lastGenerationContent) {
+                handleStartGeneration(lastGenerationContent);
+              }
+            }}
+            onCancel={() => {
+              setGenerationError(null);
+              setActivePage('home');
+            }}
+          />
+        </Suspense>
       )}
 
       {/* 4. MAIN LEARNING WORKSPACE (Matches Screens 3, 4, 5, 6, 7, 8: Minimal Rail & Tools) */}
@@ -2007,47 +2021,65 @@ export default function App() {
 
       {/* 2d. 404 NOT FOUND PAGE */}
       {activePage === '404' && (
-        <NotFoundView
-          onNavigateHome={handleNavigateHome}
-        />
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          <NotFoundView
+            onNavigateHome={handleNavigateHome}
+          />
+        </Suspense>
       )}
 
 
 
       {/* Standalone Account & Profile Settings Modal */}
-      <AccountModal
-        isOpen={accountModalOpen}
-        onClose={() => setAccountModalOpen(false)}
-        user={currentUser}
-        onUpdateUser={(updated) => setUser(updated)}
-        initialTab={accountModalTab}
-        onLogout={handleLogout}
-      />
+      {accountModalOpen && (
+        <Suspense fallback={null}>
+          <AccountModal
+            isOpen={accountModalOpen}
+            onClose={() => setAccountModalOpen(false)}
+            user={currentUser}
+            onUpdateUser={(updated) => setUser(updated)}
+            initialTab={accountModalTab}
+            onLogout={handleLogout}
+          />
+        </Suspense>
+      )}
 
       {/* Standalone Credits & Plan Modal */}
-      <CreditsPlanModal
-        isOpen={creditsModalOpen}
-        onClose={() => setCreditsModalOpen(false)}
-        user={currentUser}
-        onUpdateUser={(updated) => setUser(updated)}
-      />
+      {creditsModalOpen && (
+        <Suspense fallback={null}>
+          <CreditsPlanModal
+            isOpen={creditsModalOpen}
+            onClose={() => setCreditsModalOpen(false)}
+            user={currentUser}
+            onUpdateUser={(updated) => setUser(updated)}
+          />
+        </Suspense>
+      )}
 
       {/* Mastery & XP Progress Modal */}
-      <GamificationModal
-        isOpen={gamificationModalOpen}
-        onClose={() => setGamificationModalOpen(false)}
-        user={currentUser}
-        onUpdateUser={(updated) => setUser(updated)}
-      />
+      {gamificationModalOpen && (
+        <Suspense fallback={null}>
+          <GamificationModal
+            isOpen={gamificationModalOpen}
+            onClose={() => setGamificationModalOpen(false)}
+            user={currentUser}
+            onUpdateUser={(updated) => setUser(updated)}
+          />
+        </Suspense>
+      )}
 
       {/* Weak Topics Diagnostic Modal */}
-      <WeakTopicsModal
-        isOpen={weakTopicsModalOpen}
-        onClose={() => setWeakTopicsModalOpen(false)}
-        user={currentUser}
-        onNavigateToNote={handleOpenNoteById}
-        onUpdateUser={(updated) => setUser(updated)}
-      />
+      {weakTopicsModalOpen && (
+        <Suspense fallback={null}>
+          <WeakTopicsModal
+            isOpen={weakTopicsModalOpen}
+            onClose={() => setWeakTopicsModalOpen(false)}
+            user={currentUser}
+            onNavigateToNote={handleOpenNoteById}
+            onUpdateUser={(updated) => setUser(updated)}
+          />
+        </Suspense>
+      )}
 
     </div>
   );

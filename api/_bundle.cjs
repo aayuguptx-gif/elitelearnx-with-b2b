@@ -30,7 +30,8 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var handler_exports = {};
 __export(handler_exports, {
   default: () => handler,
-  extractScopedInstituteId: () => extractScopedInstituteId
+  extractScopedInstituteId: () => extractScopedInstituteId,
+  needsInstituteStoreHydration: () => needsInstituteStoreHydration
 });
 module.exports = __toCommonJS(handler_exports);
 
@@ -44847,8 +44848,11 @@ if (process.env.VERCEL && !process.env.DISABLE_LOCAL_DISK_DB) {
   process.env.DISABLE_LOCAL_DISK_DB = "true";
 }
 process.env.SKIP_SERVER_AUTO_START = "true";
-var activeHydration = null;
-var lastHydratedAt = 0;
+var HYDRATION_TTL_MS = 6e5;
+var activeServerDbHydration = null;
+var lastServerDbHydratedAt = 0;
+var activeInstituteHydration = null;
+var lastInstituteHydratedAt = 0;
 var NON_INSTITUTE_ROUTE_PREFIXES = /* @__PURE__ */ new Set([
   "auth",
   "register",
@@ -44876,47 +44880,83 @@ function extractScopedInstituteId(url) {
   }
   return candidate;
 }
-async function ensureHydrated() {
-  const runHydrationAttempt = async () => {
-    await Promise.allSettled([
-      serverDb.hydrateFromSupabaseOnStartup(),
-      instituteStore.hydrateFromSupabaseOnStartup()
-    ]);
-  };
+function needsInstituteStoreHydration(url) {
+  if (!url) return true;
+  const path11 = url.split("?")[0].toLowerCase();
+  return path11.startsWith("/api/institute") || path11.startsWith("/api/platform") || path11.startsWith("/api/admin") || path11.startsWith("/api/auth") || path11.startsWith("/api/cron") || path11.startsWith("/api/payments");
+}
+async function ensureServerDbHydrated() {
   const now = Date.now();
-  const needsInitial = !serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase;
-  const isStale = now - lastHydratedAt > 3e5;
+  const needsInitial = !serverDb.hydratedFromSupabase;
+  const isStale = now - lastServerDbHydratedAt > HYDRATION_TTL_MS;
   if (needsInitial || isStale) {
-    if (!activeHydration) {
-      activeHydration = (async () => {
+    if (!activeServerDbHydration) {
+      activeServerDbHydration = (async () => {
         try {
-          await runHydrationAttempt();
-          if (!serverDb.hydratedFromSupabase || !instituteStore.hydratedFromSupabase) {
-            await new Promise((resolve) => setTimeout(resolve, 300));
-            await runHydrationAttempt();
+          await serverDb.hydrateFromSupabaseOnStartup();
+          if (!serverDb.hydratedFromSupabase) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            await serverDb.hydrateFromSupabaseOnStartup();
           }
-          if (serverDb.hydratedFromSupabase && instituteStore.hydratedFromSupabase) {
-            lastHydratedAt = Date.now();
+          if (serverDb.hydratedFromSupabase) {
+            lastServerDbHydratedAt = Date.now();
           }
         } catch (err) {
-          console.error("[Vercel API] Hydration warning:", err?.message || err);
+          console.error("[Vercel API] ServerDb hydration warning:", err?.message || err);
         } finally {
-          activeHydration = null;
+          activeServerDbHydration = null;
         }
       })();
     }
-    await activeHydration;
+    await activeServerDbHydration;
+  }
+}
+async function ensureInstituteStoreHydrated() {
+  const now = Date.now();
+  const needsInitial = !instituteStore.hydratedFromSupabase;
+  const isStale = now - lastInstituteHydratedAt > HYDRATION_TTL_MS;
+  if (needsInitial || isStale) {
+    if (!activeInstituteHydration) {
+      activeInstituteHydration = (async () => {
+        try {
+          await instituteStore.hydrateFromSupabaseOnStartup();
+          if (!instituteStore.hydratedFromSupabase) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            await instituteStore.hydrateFromSupabaseOnStartup();
+          }
+          if (instituteStore.hydratedFromSupabase) {
+            lastInstituteHydratedAt = Date.now();
+          }
+        } catch (err) {
+          console.error("[Vercel API] InstituteStore hydration warning:", err?.message || err);
+        } finally {
+          activeInstituteHydration = null;
+        }
+      })();
+    }
+    await activeInstituteHydration;
+  }
+}
+async function ensureHydrated(url) {
+  if (needsInstituteStoreHydration(url)) {
+    await Promise.all([ensureServerDbHydrated(), ensureInstituteStoreHydrated()]);
+  } else {
+    await ensureServerDbHydrated();
   }
 }
 async function handler(req, res) {
-  await ensureHydrated();
-  const scopedInstId = extractScopedInstituteId(req.url);
-  if (scopedInstId) {
-    await instituteStore.refreshInstituteScopeFromSupabase(scopedInstId).catch(() => false);
+  const pathOnly = (req.url || "").split("?")[0].toLowerCase();
+  if (pathOnly !== "/api/health") {
+    await ensureHydrated(req.url);
+    const scopedInstId = extractScopedInstituteId(req.url);
+    if (scopedInstId) {
+      await instituteStore.refreshInstituteScopeFromSupabase(scopedInstId).catch(() => false);
+    }
   }
   return app(req, res);
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  extractScopedInstituteId
+  extractScopedInstituteId,
+  needsInstituteStoreHydration
 });

@@ -1,5 +1,6 @@
 import React from 'react';
 import katex from 'katex';
+import 'katex/dist/katex.min.css';
 
 /**
  * Checks if a candidate string looks like math syntax or an equation.
