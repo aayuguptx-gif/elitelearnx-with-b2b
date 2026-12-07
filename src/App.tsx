@@ -117,6 +117,23 @@ export default function App() {
       user ? { id: user.id, role: user.roleType || user.role } : null
     );
   }, [user]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const defaultTitle = cms.siteTitle || `${brandName} — AI Notes, Quizzes, Flashcards & Coaching Institute OS`;
+    if (activePage !== 'static') {
+      document.title = defaultTitle;
+      return;
+    }
+    const titleMap: Record<StaticPageKey, string> = {
+      privacy: `Privacy Policy — ${brandName}`,
+      terms: `Terms & Conditions — ${brandName}`,
+      refund: `Refund & Cancellation Policy — ${brandName}`,
+      about: `About Us — ${brandName}`,
+      contact: `Contact & Support — ${brandName}`,
+    };
+    document.title = titleMap[staticPageKey] || defaultTitle;
+  }, [activePage, staticPageKey, brandName, cms.siteTitle]);
   const [loading, setLoading] = useState(false);
   const [activeNote, setActiveNote] = useState<Note | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
@@ -1211,28 +1228,69 @@ export default function App() {
       { key: 'contact', label: 'Contact' },
     ];
     return (
-      <div className="min-h-screen bg-[#0D0D12] text-zinc-200 font-sans antialiased selection:bg-purple-500/30">
-        <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#0D0D12]/90 backdrop-blur-md">
+      <div className="min-h-screen bg-[#FCF8F5] dark:bg-[#121110] text-[#171613] dark:text-[#F3F1EC] font-sans antialiased selection:bg-[#E9DFFF] flex flex-col">
+        <header className="sticky top-0 z-20 border-b border-[#E5DACE] dark:border-[#2A2926] bg-[#FCF8F5]/90 dark:bg-[#121110]/90 backdrop-blur-md">
           <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
-            <button
-              type="button"
-              onClick={() => {
-                if (!user && localStorage.getItem('token')) {
-                  window.history.pushState({}, '', '/');
-                  initSession();
-                  return;
-                }
-                handleNavigateHome();
-              }}
-              className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-300 hover:text-white transition-colors cursor-pointer"
-            >
-              <ArrowLeft className="h-4 w-4 text-purple-400" />
-              <span>Back to {brandName}</span>
-            </button>
-            <nav className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!user && localStorage.getItem('token')) {
+                    window.history.pushState({}, '', '/');
+                    initSession();
+                    return;
+                  }
+                  handleNavigateHome();
+                }}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#E5DACE] dark:border-[#2A2926] bg-[#FFFFFF] dark:bg-[#1E1D1A] px-3 py-1.5 text-xs font-bold text-[#171613] dark:text-white hover:border-[#7C4DEF] hover:text-[#7C4DEF] transition-colors cursor-pointer shadow-xs"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 text-[#7C4DEF]" />
+                <span>Back to {brandName}</span>
+              </button>
+            </div>
+
+            <nav className="flex flex-wrap items-center gap-1.5 text-xs">
+              {navItems.map((item) => {
+                const isActive = staticPageKey === item.key;
+                return (
+                  <a
+                    key={item.key}
+                    href={`/${item.key}`}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      handleNavigateStatic(item.key);
+                    }}
+                    className={
+                      isActive
+                        ? 'rounded-lg bg-[#7C4DEF] px-3 py-1.5 font-bold text-white shadow-xs'
+                        : 'rounded-lg px-3 py-1.5 font-semibold text-[#625F58] dark:text-[#A19D95] hover:bg-[#FFFFFF] dark:hover:bg-[#1E1D1A] hover:text-[#171613] dark:hover:text-white transition-colors'
+                    }
+                  >
+                    {item.label}
+                  </a>
+                );
+              })}
+            </nav>
+          </div>
+        </header>
+
+        <main className="flex-1">
+          <Suspense fallback={<RouteSuspenseFallback />}>
+            <StaticPages page={staticPageKey} cms={cms} onNavigate={handleNavigateStatic} />
+          </Suspense>
+        </main>
+
+        <footer className="border-t border-[#E5DACE] dark:border-[#2A2926] bg-[#FFFFFF]/60 dark:bg-[#181714] py-6 px-4 sm:px-6">
+          <div className="mx-auto flex max-w-4xl flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#625F58] dark:text-[#A19D95]">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-[#171613] dark:text-white">{brandName}</span>
+              <span>&middot;</span>
+              <span>&copy; {new Date().getFullYear()} All rights reserved.</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               {navItems.map((item) => (
                 <a
-                  key={item.key}
+                  key={`footer-${item.key}`}
                   href={`/${item.key}`}
                   onClick={(e) => {
                     e.preventDefault();
@@ -1240,21 +1298,16 @@ export default function App() {
                   }}
                   className={
                     staticPageKey === item.key
-                      ? 'font-bold text-purple-400'
-                      : 'text-zinc-400 hover:text-white transition-colors'
+                      ? 'font-bold text-[#7C4DEF]'
+                      : 'hover:text-[#171613] dark:hover:text-white hover:underline transition-colors'
                   }
                 >
                   {item.label}
                 </a>
               ))}
-            </nav>
+            </div>
           </div>
-        </header>
-        <main>
-          <Suspense fallback={<RouteSuspenseFallback />}>
-            <StaticPages page={staticPageKey} cms={cms} onNavigate={handleNavigateStatic} />
-          </Suspense>
-        </main>
+        </footer>
       </div>
     );
   }

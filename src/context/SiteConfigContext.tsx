@@ -14,12 +14,12 @@ export const DEFAULT_CMS_CONTENT: CmsContent = {
   faviconUrl: '',
   brandPrimaryColor: '#7C4DEF',
   brandSecondaryColor: '#6337D6',
-  siteTitle: 'EliteLearnX AI Notes | Turn YouTube Videos Into Study Material',
-  metaDescription: 'Turn any YouTube video, PDF, or audio lecture into premium study notes, quizzes, flashcards, mind maps, and ultra-realistic handwritten notes automatically.',
-  metaKeywords: 'AI notes, study notes generator, YouTube to notes, flashcards, mind map, handwritten notes, EliteLearnX',
-  ogTitle: 'EliteLearnX | AI-First Academic Learning Ecosystem',
-  ogDescription: 'Turn any lecture, video or document into comprehensive study notes, interactive mind maps, and exam-grade assessments in seconds.',
-  ogImageUrl: '/assets/aistudio/WhatsApp_Image_2026-10-24_at_18.04.31_c6b188ca.png',
+  siteTitle: 'EliteLearnX — AI Notes, Quizzes, Flashcards & Coaching Institute OS',
+  metaDescription: 'Turn any YouTube video, PDF, or audio lecture into exam-ready study notes, handwritten replicas, interactive quizzes, flashcards, and mind maps — plus a full B2B Coaching Institute OS.',
+  metaKeywords: 'AI notes, study notes generator, YouTube to notes, flashcards, mind map, handwritten notes, coaching institute software, EliteLearnX',
+  ogTitle: 'EliteLearnX — AI Notes, Quizzes & Coaching Institute OS',
+  ogDescription: 'Turn any YouTube lecture, PDF or audio into exam-ready notes, handwritten replicas, quizzes, flashcards & mind maps in seconds.',
+  ogImageUrl: 'https://www.elitelearnx.com/og-preview.png',
   heroTitle: 'What do you want to learn?',
   heroSubtitle: 'Paste a topic, text, YouTube link, or upload your study documents...',
   inputPlaceholder: 'Paste your topic, text, YouTube link...',
@@ -213,8 +213,12 @@ export const SiteConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setOrUpdateMetaTag('meta[name="twitter:description"]', 'name', 'twitter:description', config.ogDescription || config.metaDescription || '');
     }
     if (config.ogImageUrl) {
-      setOrUpdateMetaTag('meta[property="og:image"]', 'property', 'og:image', config.ogImageUrl);
-      setOrUpdateMetaTag('meta[name="twitter:image"]', 'name', 'twitter:image', config.ogImageUrl);
+      const normalizedOgImage =
+        config.ogImageUrl.startsWith('/') && typeof window !== 'undefined' && window.location?.origin
+          ? `${window.location.origin}${config.ogImageUrl}`
+          : config.ogImageUrl;
+      setOrUpdateMetaTag('meta[property="og:image"]', 'property', 'og:image', normalizedOgImage);
+      setOrUpdateMetaTag('meta[name="twitter:image"]', 'name', 'twitter:image', normalizedOgImage);
     }
   }, []);
 
